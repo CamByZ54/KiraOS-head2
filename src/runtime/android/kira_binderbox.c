@@ -2477,6 +2477,164 @@ static int kira_bbox_ipc_pool_admit(uint64_t used_bytes,
     return KIRA_BBOX_OK;
 }
 
+typedef struct {
+    uint32_t txn_flags;
+    uint32_t caller_uid;
+    uint32_t expected_uid;
+    uint32_t caller_pid;
+    uint32_t expected_pid;
+    uint32_t obj_count;
+    uint32_t handle_count;
+    uint32_t ipc_rate;
+    uint32_t ipc_quota;
+    uint8_t  syscall_denied;
+} kira_bbox_txn_lsm_sample_t;
+
+_Static_assert(sizeof(kira_bbox_txn_lsm_sample_t) < 64U,
+               "kira_bbox_txn_lsm_sample_t must remain < 64 B on stack");
+
+/*
+ * Contract: kira_bbox_lsm_txn_anomaly_i8
+ *   requires:   none (sample == NULL fails closed to 127).
+ *   ensures:    returns pure integer INT8 anomaly score in [0..126] when txn_flags are valid,
+ *               caller UID/PID match policy, object/handle counts are within bounds, syscall is
+ *               permitted, and ipc_rate < ipc_quota; returns 127 (fail-closed) on any violation.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
+static int8_t kira_bbox_lsm_txn_anomaly_i8(const kira_bbox_txn_lsm_sample_t *s) {
+    if (!s || s->syscall_denied != 0U) {
+        return 127;
+    }
+    if ((s->txn_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U) {
+        return 127;
+    }
+    if (s->caller_uid != s->expected_uid || s->caller_pid == 0U ||
+        (s->expected_pid != 0U && s->caller_pid != s->expected_pid)) {
+        return 127;
+    }
+    if (s->obj_count > KIRA_BBOX_MAX_OBJECTS ||
+        s->handle_count > KIRA_BBOX_MAX_OBJECTS) {
+        return 127;
+    }
+    if (s->ipc_quota == 0U || s->ipc_rate >= s->ipc_quota) {
+        return 127;
+    }
+
+    uint64_t rate_part = ((uint64_t)s->ipc_rate * 64ULL) / (uint64_t)s->ipc_quota;
+    uint64_t obj_part = ((uint64_t)s->obj_count * 31ULL) / (uint64_t)KIRA_BBOX_MAX_OBJECTS;
+    uint64_t hnd_part = ((uint64_t)s->handle_count * 31ULL) / (uint64_t)KIRA_BBOX_MAX_OBJECTS;
+    uint64_t total = rate_part + obj_part + hnd_part;
+    return (total > 126ULL) ? (int8_t)126 : (int8_t)total;
+}
+
+/*
+ * Contract: kira_bbox_lsm_txn_guard_admit
+ *   requires:   none (out_score_i8 may be NULL).
+ *   ensures:    evaluates kira_bbox_lsm_txn_anomaly_i8(s); writes *out_score_i8 if non-NULL;
+ *               returns KIRA_BBOX_ERR_ANOMALY when score == 127 (fail-closed), else KIRA_BBOX_OK.
+ *   terminates: O(1).
+ *   effects:    writes *out_score_i8 if non-NULL (0 float, 0 B .bss).
+ */
+static int kira_bbox_lsm_txn_guard_admit(const kira_bbox_txn_lsm_sample_t *s,
+                                         int8_t *out_score_i8) {
+    int8_t score = kira_bbox_lsm_txn_anomaly_i8(s);
+    if (out_score_i8 != NULL) {
+        *out_score_i8 = score;
+    }
+    return (score == 127) ? KIRA_BBOX_ERR_ANOMALY : KIRA_BBOX_OK;
+}
+
+typedef struct {
+    kira_huge_buf_t buf;
+    size_t          arena_bytes;
+    size_t          used_bytes;
+    uint32_t        seg_align;
+    uint32_t        seg_count;
+} kira_bbox_reply_arena_t;
+
+_Static_assert(sizeof(kira_bbox_reply_arena_t) < 64U,
+               "kira_bbox_reply_arena_t must remain < 64 B on stack");
+
+/*
+ * Contract: kira_bbox_reply_arena_free
+ *   requires:   arena == NULL or valid/zeroed kira_bbox_reply_arena_t.
+ *   ensures:    releases backing HugePage/heap buffer via kira_huge_free and zeros *arena.
+ *   terminates: O(1).
+ *   effects:    frees memory owned by *arena and zeros *arena (0 B .bss).
+ */
+static void kira_bbox_reply_arena_free(kira_bbox_reply_arena_t *arena) {
+    if (!arena) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_bbox_reply_arena_alloc
+ *   requires:   out != NULL, 0 < min_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES,
+ *               seg_align >= KIRA_BBOX_PAGE_4K and seg_align is a power of two.
+ *   ensures:    rounds arena_bytes up to a multiple of KIRA_HUGEPAGE_SIZE (2 MiB) with no
+ *               artificial 4 MiB cap, allocates via kira_huge_alloc_tier(KIRA_HUGE_TIER_2M),
+ *               and verifies buffer validity and 2 MiB alignment when mapped.
+ *   terminates: O(1) syscall/allocator bound.
+ *   effects:    allocates caller-owned HugePage reply/scatter arena into *out (0 B .bss).
+ */
+static int kira_bbox_reply_arena_alloc(size_t min_bytes,
+                                       uint32_t seg_align,
+                                       kira_bbox_reply_arena_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!out || min_bytes == 0U || seg_align < KIRA_BBOX_PAGE_4K ||
+        !kira_huge_truss_is_pow2((size_t)seg_align)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    size_t aligned = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0U || aligned > KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, &out->buf) ||
+        !kira_huge_truss_buf_valid(&out->buf, aligned) ||
+        (out->buf.mapped_len >= KIRA_HUGEPAGE_SIZE &&
+         !kira_huge_truss_is_aligned(out->buf.ptr, KIRA_HUGEPAGE_SIZE))) {
+        kira_bbox_reply_arena_free(out);
+        return KIRA_BBOX_ERR_NOMEM;
+    }
+    out->arena_bytes = aligned;
+    out->used_bytes = 0U;
+    out->seg_align = seg_align;
+    out->seg_count = 0U;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_reply_arena_reset_pages
+ *   requires:   arena != NULL and arena->buf passes kira_huge_truss_buf_valid.
+ *   ensures:    resets used_bytes and seg_count to 0 and releases physical pages via
+ *               MADV_DONTNEED when mapped (or zeros heap fallback).
+ *   terminates: O(1) syscall or O(arena_bytes) memset.
+ *   effects:    discards/zeros reply arena pages and resets usage counters (0 B .bss).
+ */
+static int kira_bbox_reply_arena_reset_pages(kira_bbox_reply_arena_t *arena) {
+    if (!arena || arena->arena_bytes == 0U ||
+        arena->arena_bytes > KIRA_BBOX_MAX_PARCEL_BYTES ||
+        !kira_huge_truss_buf_valid(&arena->buf, arena->arena_bytes)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (arena->buf.mapped_len > 0U) {
+        if (!kira_huge_dontneed(arena->buf.ptr, arena->buf.mapped_len)) {
+            memset(arena->buf.ptr, 0, arena->arena_bytes);
+        }
+    } else {
+        memset(arena->buf.ptr, 0, arena->arena_bytes);
+    }
+    arena->used_bytes = 0U;
+    arena->seg_count = 0U;
+    return KIRA_BBOX_OK;
+}
+
 /*
  * Contract: kira_binderbox_layer3_selftest
  *   requires:   none.
@@ -3178,6 +3336,94 @@ int kira_binderbox_layer3_selftest(void) {
             kira_bbox_ipc_pool_admit(UINT64_MAX - 10ULL, 32ULL, UINT64_MAX, &p) != KIRA_BBOX_ERR_OVERFLOW ||
             p != 127) {
             return -62;
+        }
+    }
+
+    /* 15. Zero-float INT8 LSM txn anomaly guard & 2 MiB MADV_HUGEPAGE reply/scatter arena */
+    {
+        kira_bbox_txn_lsm_sample_t s;
+        memset(&s, 0, sizeof(s));
+        s.txn_flags = KIRA_BBOX_TF_ACCEPT_FDS;
+        s.caller_uid = 10042U;
+        s.expected_uid = 10042U;
+        s.caller_pid = 4242U;
+        s.expected_pid = 4242U;
+        s.obj_count = 4U;
+        s.handle_count = 2U;
+        s.ipc_rate = 16U;
+        s.ipc_quota = 128U;
+
+        int8_t lsm_s = -1;
+        if (kira_bbox_lsm_txn_guard_admit(&s, &lsm_s) != KIRA_BBOX_OK ||
+            lsm_s < 0 || lsm_s > 126) {
+            return -63;
+        }
+        if (kira_bbox_lsm_txn_guard_admit(NULL, &lsm_s) != KIRA_BBOX_ERR_ANOMALY ||
+            lsm_s != 127) {
+            return -64;
+        }
+
+        kira_bbox_txn_lsm_sample_t bad = s;
+        bad.txn_flags = 0x80000000U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -65;
+        }
+        bad = s;
+        bad.caller_uid = 10099U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -66;
+        }
+        bad = s;
+        bad.caller_pid = 9999U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -67;
+        }
+        bad = s;
+        bad.obj_count = KIRA_BBOX_MAX_OBJECTS + 1U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -68;
+        }
+        bad = s;
+        bad.handle_count = KIRA_BBOX_MAX_OBJECTS + 1U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -69;
+        }
+        bad = s;
+        bad.ipc_rate = bad.ipc_quota;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -70;
+        }
+        bad = s;
+        bad.ipc_quota = 0U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -71;
+        }
+        bad = s;
+        bad.syscall_denied = 1U;
+        if (kira_bbox_lsm_txn_anomaly_i8(&bad) != 127) {
+            return -72;
+        }
+
+        kira_bbox_reply_arena_t rarena;
+        size_t req_6m = (size_t)6U * 1024U * 1024U;
+        if (kira_bbox_reply_arena_alloc(req_6m, KIRA_BBOX_PAGE_16K, &rarena) != KIRA_BBOX_OK ||
+            rarena.arena_bytes != req_6m ||
+            rarena.seg_align != KIRA_BBOX_PAGE_16K ||
+            (rarena.buf.mapped_len >= KIRA_HUGEPAGE_SIZE &&
+             !kira_huge_truss_is_aligned(rarena.buf.ptr, KIRA_HUGEPAGE_SIZE))) {
+            kira_bbox_reply_arena_free(&rarena);
+            return -73;
+        }
+        rarena.used_bytes = 4096U;
+        rarena.seg_count = 2U;
+        if (kira_bbox_reply_arena_reset_pages(&rarena) != KIRA_BBOX_OK ||
+            rarena.used_bytes != 0U || rarena.seg_count != 0U) {
+            kira_bbox_reply_arena_free(&rarena);
+            return -74;
+        }
+        kira_bbox_reply_arena_free(&rarena);
+        if (rarena.buf.ptr != NULL || rarena.arena_bytes != 0U) {
+            return -75;
         }
     }
 

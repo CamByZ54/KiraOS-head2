@@ -2399,6 +2399,229 @@ int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
                               KIRA_PICKER_MAX_LEASES, NULL, sock_seqpacket, uri);
 }
 
+#define KIRA_PORTAL_AUDIT_RING_MAGIC 0x4B504152U /* "KPAR" */
+
+typedef struct {
+    uint64_t seq;
+    uint64_t timestamp_ns;
+    uint32_t rights_mask;
+    uint32_t expected_seal;
+    uint32_t actual_seal;
+    uint32_t open_flags;
+    uint32_t leaked_fd_count;
+    uint32_t symlink_escapes;
+    int8_t   anomaly_score_i8;
+    uint8_t  reserved[19];
+    uint32_t crc32c;
+} kira_portal_audit_ring_slot_t;
+
+_Static_assert(sizeof(kira_portal_audit_ring_slot_t) == 64U,
+               "kira_portal_audit_ring_slot_t == 64B");
+
+typedef struct {
+    kira_huge_buf_t arena;
+    size_t          slot_cap;
+    size_t          slot_head;
+    uint64_t        next_seq;
+    uint32_t        magic;
+} kira_portal_audit_ring_t;
+
+/*
+ * Truss contract: kira_portal_lsm_broker_guard_i8
+ *   requires:   true.
+ *   ensures:    returns 127 (fail-closed) if O_NOFOLLOW is unset, symlink_escapes > 0,
+ *               expected_seal != actual_seal, or (rights_mask & ~allowed_rights_mask) != 0;
+ *               otherwise returns deterministic INT8 leak score clamped to [0, 126].
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t kira_portal_lsm_broker_guard_i8(uint32_t open_flags,
+                                              uint32_t symlink_escapes,
+                                              uint32_t leaked_fd_count,
+                                              uint32_t expected_seal,
+                                              uint32_t actual_seal,
+                                              uint32_t rights_mask,
+                                              uint32_t allowed_rights_mask) {
+    if ((open_flags & (uint32_t)O_NOFOLLOW) == 0U ||
+        symlink_escapes > 0U ||
+        expected_seal != actual_seal ||
+        (rights_mask & ~allowed_rights_mask) != 0U) {
+        return (int8_t)127;
+    }
+    uint32_t score = (leaked_fd_count > 15U) ? 126U : (leaked_fd_count * 8U);
+    if (score > 126U) {
+        score = 126U;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Truss contract: kira_portal_audit_ring_destroy
+ *   requires:   ring may be NULL or an initialized/zeroed kira_portal_audit_ring_t.
+ *   ensures:    releases ring->arena via kira_huge_free and zeroes *ring.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps backing arena and clears *ring.
+ */
+static void kira_portal_audit_ring_destroy(kira_portal_audit_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->arena);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Truss contract: kira_portal_audit_ring_init
+ *   requires:   ring != NULL.
+ *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE staging ring via kira_huge_alloc_tier
+ *               with uncapped multi-MiB sizing (no 4 MiB ceiling), sets slot_cap, next_seq = 1,
+ *               and magic on success; returns -EINVAL/-EOVERFLOW/-ENOMEM on failure.
+ *   terminates: always (O(1)).
+ *   effects:    allocates hugepage-tier arena and writes *ring.
+ */
+static int kira_portal_audit_ring_init(kira_portal_audit_ring_t *ring, size_t min_slots) {
+    if (ring == NULL) {
+        return -EINVAL;
+    }
+    memset(ring, 0, sizeof(*ring));
+    size_t req_bytes = KIRA_HUGEPAGE_SIZE;
+    if (min_slots > 0U) {
+        if (min_slots > SIZE_MAX / sizeof(kira_portal_audit_ring_slot_t)) {
+            return -EOVERFLOW;
+        }
+        size_t wanted = min_slots * sizeof(kira_portal_audit_ring_slot_t);
+        if (wanted > req_bytes) {
+            req_bytes = wanted;
+        }
+    }
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, &ring->arena) ||
+        !kira_huge_truss_buf_valid(&ring->arena, req_bytes)) {
+        kira_portal_audit_ring_destroy(ring);
+        return -ENOMEM;
+    }
+    size_t backing = (ring->arena.mapped_len > 0U) ? ring->arena.mapped_len : req_bytes;
+    ring->slot_cap = backing / sizeof(kira_portal_audit_ring_slot_t);
+    if (ring->slot_cap == 0U) {
+        kira_portal_audit_ring_destroy(ring);
+        return -ENOMEM;
+    }
+    ring->next_seq = 1ULL;
+    ring->magic = KIRA_PORTAL_AUDIT_RING_MAGIC;
+    return 0;
+}
+
+/*
+ * Truss contract: kira_portal_audit_ring_push
+ *   requires:   ring != NULL, ring initialized with valid aligned arena.
+ *   ensures:    records a 64 B CRC32C-sealed lease/audit entry scored by
+ *               kira_portal_lsm_broker_guard_i8; returns the INT8 score [0..127]
+ *               or negative errno on invalid/overflow state.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    mutates ring->arena, ring->slot_head, and ring->next_seq.
+ */
+static int kira_portal_audit_ring_push(kira_portal_audit_ring_t *ring,
+                                       uint64_t timestamp_ns,
+                                       uint32_t open_flags,
+                                       uint32_t symlink_escapes,
+                                       uint32_t leaked_fd_count,
+                                       uint32_t expected_seal,
+                                       uint32_t actual_seal,
+                                       uint32_t rights_mask,
+                                       uint32_t allowed_rights_mask) {
+    if (ring == NULL || ring->magic != KIRA_PORTAL_AUDIT_RING_MAGIC ||
+        ring->arena.ptr == NULL || ring->slot_cap == 0U || ring->next_seq == 0ULL) {
+        return -EINVAL;
+    }
+    if (!kira_huge_truss_is_aligned(ring->arena.ptr, _Alignof(kira_portal_audit_ring_slot_t))) {
+        return -EINVAL;
+    }
+    if (ring->arena.mapped_len > 0U &&
+        (!kira_huge_truss_range_valid(ring->arena.ptr, ring->arena.mapped_len) ||
+         ring->slot_cap > ring->arena.mapped_len / sizeof(kira_portal_audit_ring_slot_t))) {
+        return -EINVAL;
+    }
+    if (ring->slot_head == SIZE_MAX || ring->next_seq == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
+
+    int8_t score = kira_portal_lsm_broker_guard_i8(open_flags, symlink_escapes,
+                                                   leaked_fd_count, expected_seal,
+                                                   actual_seal, rights_mask,
+                                                   allowed_rights_mask);
+    kira_portal_audit_ring_slot_t slot;
+    memset(&slot, 0, sizeof(slot));
+    slot.seq = ring->next_seq;
+    ring->next_seq++;
+    slot.timestamp_ns = timestamp_ns;
+    slot.rights_mask = rights_mask;
+    slot.expected_seal = expected_seal;
+    slot.actual_seal = actual_seal;
+    slot.open_flags = open_flags;
+    slot.leaked_fd_count = leaked_fd_count;
+    slot.symlink_escapes = symlink_escapes;
+    slot.anomaly_score_i8 = score;
+    slot.crc32c = kira_l3_crc32c(0U, &slot, offsetof(kira_portal_audit_ring_slot_t, crc32c));
+
+    kira_portal_audit_ring_slot_t *slots = (kira_portal_audit_ring_slot_t *)ring->arena.ptr;
+    slots[ring->slot_head % ring->slot_cap] = slot;
+    ring->slot_head++;
+    return (int)score;
+}
+
+/*
+ * Truss contract: kira_portal_audit_ring_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff 2 MiB and >4 MiB hugepage staging allocation, overflow checks,
+ *               CRC32C entry staging, and INT8 LSM fail-closed guard checks all pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    temporarily allocates and frees hugepage-tier staging rings.
+ */
+static int kira_portal_audit_ring_selftest(void) {
+    kira_portal_audit_ring_t ring;
+    if (kira_portal_audit_ring_init(NULL, 0U) != -EINVAL ||
+        kira_portal_audit_ring_init(&ring, SIZE_MAX) != -EOVERFLOW) {
+        return -EPROTO;
+    }
+    if (kira_portal_audit_ring_init(&ring, 0U) != 0) {
+        return -ENOMEM;
+    }
+    if (ring.slot_cap < (KIRA_HUGEPAGE_SIZE / sizeof(kira_portal_audit_ring_slot_t)) ||
+        !kira_huge_truss_buf_valid(&ring.arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_portal_audit_ring_destroy(&ring);
+        return -EPROTO;
+    }
+    const uint32_t allowed = 0x0FU;
+    if (kira_portal_audit_ring_push(&ring, 1ULL, (uint32_t)O_NOFOLLOW, 0U, 0U,
+                                    0x5AU, 0x5AU, 0x03U, allowed) != 0 ||
+        kira_portal_audit_ring_push(&ring, 2ULL, (uint32_t)O_NOFOLLOW, 0U, 3U,
+                                    0x5AU, 0x5AU, 0x03U, allowed) != 24 ||
+        kira_portal_audit_ring_push(&ring, 3ULL, (uint32_t)O_NOFOLLOW, 0U, 20U,
+                                    0x5AU, 0x5AU, 0x03U, allowed) != 126 ||
+        kira_portal_audit_ring_push(&ring, 4ULL, 0U, 0U, 0U,
+                                    0x5AU, 0x5AU, 0x03U, allowed) != 127 ||
+        kira_portal_audit_ring_push(&ring, 5ULL, (uint32_t)O_NOFOLLOW, 1U, 0U,
+                                    0x5AU, 0x5AU, 0x03U, allowed) != 127 ||
+        kira_portal_audit_ring_push(&ring, 6ULL, (uint32_t)O_NOFOLLOW, 0U, 0U,
+                                    0x5AU, 0x5BU, 0x03U, allowed) != 127 ||
+        kira_portal_audit_ring_push(&ring, 7ULL, (uint32_t)O_NOFOLLOW, 0U, 0U,
+                                    0x5AU, 0x5AU, 0x10U, allowed) != 127) {
+        kira_portal_audit_ring_destroy(&ring);
+        return -EPROTO;
+    }
+    kira_portal_audit_ring_destroy(&ring);
+
+    /* Confirm uncapped multi-MiB allocation beyond 4 MiB succeeds. */
+    if (kira_portal_audit_ring_init(&ring, 81920U) != 0) {
+        return -ENOMEM;
+    }
+    int ok = (ring.arena.mapped_len >= 5U * 1024U * 1024U &&
+              ring.slot_cap >= 81920U &&
+              kira_huge_truss_buf_valid(&ring.arena,
+                                        81920U * sizeof(kira_portal_audit_ring_slot_t)));
+    kira_portal_audit_ring_destroy(&ring);
+    return ok ? 0 : -EPROTO;
+}
+
 /*
  * Truss contract: kira_portal_run_selftest
  *   requires:   true.
@@ -2842,6 +3065,11 @@ int kira_portal_run_selftest(void) {
             }
         }
         g_picker_state.cmsg_trunc_hits = saved_cmsg_hits;
+    }
+
+    rc = kira_portal_audit_ring_selftest();
+    if (rc != 0) {
+        goto cleanup;
     }
 
     rc = 0;

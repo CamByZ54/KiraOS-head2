@@ -3419,6 +3419,128 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
 }
 
 /* -------------------------------------------------------------------------
+ * 2 MiB MADV_HUGEPAGE BPF filter staging & zero-float INT8 LSM anomaly guard
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract:
+ *   requires:   insns readable for insn_count elements; out_buf != NULL; out_fprog != NULL
+ *   ensures:    on KIRA_SECCOMP_OK, *out_buf holds a >= 2 MiB (no 4 MiB cap) MADV_HUGEPAGE-backed
+ *               copy of insns via kira_huge_alloc_tier and *out_fprog points into out_buf->ptr;
+ *               fails closed and zeroes outputs on invalid args, overflow, or allocation failure
+ *   terminates: always (O(insn_count))
+ *   effects:    allocates backing storage in *out_buf and writes *out_fprog
+ */
+static int kira_seccomp_stage_fprog_2m(const struct sock_filter *insns,
+                                       size_t insn_count,
+                                       size_t min_stage_bytes,
+                                       kira_huge_buf_t *out_buf,
+                                       struct sock_fprog *out_fprog) {
+    if (out_buf != NULL) {
+        out_buf->ptr = NULL;
+        out_buf->mapped_len = 0U;
+        out_buf->hugepage_hint = false;
+    }
+    if (out_fprog != NULL) {
+        out_fprog->len = 0U;
+        out_fprog->filter = NULL;
+    }
+    if (insns == NULL || out_buf == NULL || out_fprog == NULL ||
+        insn_count == 0U || insn_count > (size_t)UINT16_MAX) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (insn_count > SIZE_MAX / sizeof(struct sock_filter)) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+
+    const size_t payload_bytes = insn_count * sizeof(struct sock_filter);
+    size_t stage_bytes = (min_stage_bytes > payload_bytes)
+                             ? min_stage_bytes
+                             : payload_bytes;
+    if (stage_bytes < KIRA_HUGEPAGE_SIZE) {
+        stage_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+
+    if (!kira_huge_alloc_tier(stage_bytes, KIRA_HUGE_TIER_2M, true, out_buf)) {
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(out_buf, stage_bytes)) {
+        kira_huge_free(out_buf);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    memcpy(out_buf->ptr, insns, payload_bytes);
+    out_fprog->len = (unsigned short)insn_count;
+    out_fprog->filter = (struct sock_filter *)out_buf->ptr;
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns 127 (fail-closed) if filter_len is 0 or exceeds BPF_MAXINSNS,
+ *               or if blocked_syscalls > total_syscalls; otherwise returns a zero-float
+ *               risk score in [0..126] reflecting blocked-syscall spikes and
+ *               execve/ptrace/io_uring anomaly counts
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static int8_t kira_seccomp_lsm_guard_score_i8(size_t filter_len,
+                                              uint32_t total_syscalls,
+                                              uint32_t blocked_syscalls,
+                                              uint32_t execve_anomalies,
+                                              uint32_t ptrace_anomalies,
+                                              uint32_t io_uring_anomalies) {
+    if (filter_len == 0U || filter_len > (size_t)BPF_MAXINSNS) {
+        return 127;
+    }
+    if (blocked_syscalls > total_syscalls) {
+        return 127;
+    }
+
+    int32_t score = 0;
+
+    if (total_syscalls > 0U && blocked_syscalls > 0U) {
+        const uint64_t b100 = (uint64_t)blocked_syscalls * 100ULL;
+        const uint64_t tot = (uint64_t)total_syscalls;
+        if (b100 >= tot * 50ULL) {
+            score += 45;
+        } else if (b100 >= tot * 25ULL) {
+            score += 25;
+        } else if (b100 >= tot * 10ULL) {
+            score += 10;
+        }
+    }
+
+    uint32_t active_classes = 0U;
+    if (execve_anomalies > 0U) {
+        score += (execve_anomalies >= 2U) ? 45 : 25;
+        active_classes++;
+    }
+    if (ptrace_anomalies > 0U) {
+        score += (ptrace_anomalies >= 2U) ? 50 : 30;
+        active_classes++;
+    }
+    if (io_uring_anomalies > 0U) {
+        score += (io_uring_anomalies >= 2U) ? 45 : 25;
+        active_classes++;
+    }
+    if (active_classes >= 3U) {
+        score += 25;
+    } else if (active_classes == 2U) {
+        score += 15;
+    }
+
+    if (score < 0) {
+        return 0;
+    }
+    if (score > 126) {
+        return 126;
+    }
+    return (int8_t)score;
+}
+
+/* -------------------------------------------------------------------------
  * Built-in self-test (arena-backed, zero >=64 KiB stack frames)
  * ------------------------------------------------------------------------- */
 
@@ -3923,6 +4045,48 @@ int kira_seccomp_selftest(void) {
             bad_audit.records = orig_records;
         }
         kira_seccomp_audit_arena_free(&bad_audit);
+    }
+
+    /* Verify 2 MiB+ MADV_HUGEPAGE BPF filter staging (no 4 MiB cap) and INT8 LSM guard */
+    {
+        kira_huge_buf_t staged_buf;
+        struct sock_fprog staged_fprog;
+        const size_t six_mib = (size_t)6U * 1024U * 1024U;
+        if (kira_seccomp_stage_fprog_2m(NULL, madv_count, 0U, &staged_buf, &staged_fprog) !=
+                KIRA_SECCOMP_ERR_ARGS ||
+            kira_seccomp_stage_fprog_2m(madv_insns, 0U, 0U, &staged_buf, &staged_fprog) !=
+                KIRA_SECCOMP_ERR_ARGS ||
+            kira_seccomp_stage_fprog_2m(madv_insns, (size_t)UINT16_MAX + 1U, 0U,
+                                        &staged_buf, &staged_fprog) !=
+                KIRA_SECCOMP_ERR_ARGS) {
+            return KIRA_SECCOMP_ERR_ARGS;
+        }
+        if (kira_seccomp_stage_fprog_2m(madv_insns, madv_count, six_mib,
+                                        &staged_buf, &staged_fprog) != KIRA_SECCOMP_OK) {
+            return KIRA_SECCOMP_ERR_NOMEM;
+        }
+        if (staged_fprog.len != (unsigned short)madv_count ||
+            staged_fprog.filter != (struct sock_filter *)staged_buf.ptr ||
+            (staged_buf.mapped_len != 0U && staged_buf.mapped_len < six_mib) ||
+            memcmp(staged_fprog.filter, madv_insns,
+                   madv_count * sizeof(struct sock_filter)) != 0) {
+            kira_huge_free(&staged_buf);
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
+        kira_huge_free(&staged_buf);
+
+        if (kira_seccomp_lsm_guard_score_i8(0U, 10U, 0U, 0U, 0U, 0U) != 127 ||
+            kira_seccomp_lsm_guard_score_i8((size_t)BPF_MAXINSNS + 1U, 10U, 0U, 0U, 0U, 0U) != 127 ||
+            kira_seccomp_lsm_guard_score_i8(16U, 5U, 6U, 0U, 0U, 0U) != 127 ||
+            kira_seccomp_lsm_guard_score_i8(16U, 100U, 0U, 0U, 0U, 0U) != 0) {
+            return KIRA_SECCOMP_ERR_EVAL;
+        }
+        int8_t spike_score = kira_seccomp_lsm_guard_score_i8(16U, 100U, 60U, 0U, 0U, 0U);
+        int8_t multi_score = kira_seccomp_lsm_guard_score_i8(16U, 100U, 30U, 1U, 1U, 1U);
+        if (spike_score < 40 || spike_score > 126 ||
+            multi_score < 100 || multi_score > 126) {
+            return KIRA_SECCOMP_ERR_EVAL;
+        }
     }
 
     return KIRA_SECCOMP_OK;

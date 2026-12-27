@@ -3676,6 +3676,151 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
 }
 
 /*
+ * Contract: kira_ll_rule_stage_alloc_huge
+ *   requires:   out_buf != NULL, rule_count > 0, rule_stride > 0.
+ *   ensures:    on KIRA_LL_OK, allocates a >= 2 MiB MADV_HUGEPAGE staging buffer
+ *               via kira_huge_alloc_tier sized for rule_count * rule_stride
+ *               (with overflow check and no artificial 4 MiB cap) and optionally
+ *               stores the aligned byte span in *out_bytes; on error, returns
+ *               negative KIRA_LL_ERR_* and leaves *out_buf zeroed.
+ *   terminates: always (O(1) overflow check + mmap/madvise).
+ *   effects:    allocates memory/mapping in *out_buf and writes optional *out_bytes.
+ */
+static int kira_ll_rule_stage_alloc_huge(size_t rule_count,
+                                         size_t rule_stride,
+                                         kira_huge_buf_t *out_buf,
+                                         size_t *out_bytes) {
+    if (out_bytes != NULL) {
+        *out_bytes = 0U;
+    }
+    if (out_buf == NULL || rule_count == 0U || rule_stride == 0U) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    memset(out_buf, 0, sizeof(*out_buf));
+
+    if (rule_count > SIZE_MAX / rule_stride) {
+        return KIRA_LL_ERR_BUFSIZE;
+    }
+    size_t needed = rule_count * rule_stride;
+    size_t req_bytes = (needed < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : needed;
+
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, out_buf) ||
+        !kira_huge_truss_buf_valid(out_buf, req_bytes)) {
+        kira_huge_free(out_buf);
+        return KIRA_LL_ERR_BUFSIZE;
+    }
+
+    size_t effective_bytes = (out_buf->mapped_len > 0U) ? out_buf->mapped_len : req_bytes;
+    if (!kira_huge_truss_range_valid(out_buf->ptr, effective_bytes)) {
+        kira_huge_free(out_buf);
+        return KIRA_LL_ERR_BUFSIZE;
+    }
+    if (out_bytes != NULL) {
+        *out_bytes = effective_bytes;
+    }
+    return KIRA_LL_OK;
+}
+
+/*
+ * Contract: kira_ll_rule_stage_free_huge
+ *   requires:   buf == NULL or valid kira_huge_buf_t initialized by staging helper.
+ *   ensures:    releases backing 2 MiB MADV_HUGEPAGE mapping/heap buffer and zeroes *buf.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps/frees *buf.
+ */
+static void kira_ll_rule_stage_free_huge(kira_huge_buf_t *buf) {
+    if (buf == NULL) {
+        return;
+    }
+    kira_huge_free(buf);
+}
+
+/*
+ * Contract: kira_ll_access_anomaly_guard_i8
+ *   requires:   ev may be NULL; ruleset_rule_count is the active rule count;
+ *               max_allowed_rules > 0 sets the upper bound (0 defaults to KIRA_LL_MAX_PATH_RULES);
+ *               exec_allowed indicates whether KIRA_LL_FS_EXECUTE is allowlisted.
+ *   ensures:    zero-float INT8 guard returning [0..126] for scored events or 127
+ *               fail-closed on NULL/malformed event, ABI mismatch when strict,
+ *               unbounded ruleset, denied traversal, or exec-outside-allowlist.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static int8_t kira_ll_access_anomaly_guard_i8(const kira_ll_syscall_event_t *ev,
+                                              size_t ruleset_rule_count,
+                                              size_t max_allowed_rules,
+                                              bool exec_allowed) {
+    if (ev == NULL) {
+        return (int8_t)127;
+    }
+
+    size_t rule_limit = (max_allowed_rules > 0U) ? max_allowed_rules : (size_t)KIRA_LL_MAX_PATH_RULES;
+    if (ruleset_rule_count > rule_limit) {
+        return (int8_t)127;
+    }
+
+    bool valid_op = ((int)ev->op >= (int)KIRA_LL_OP_PATH_ACCESS &&
+                     (int)ev->op <= (int)KIRA_LL_OP_RULESET_LOAD);
+    bool valid_decision = (ev->decision == KIRA_LL_ALLOW ||
+                           ev->decision == KIRA_LL_DENY ||
+                           ev->decision == KIRA_LL_DENY_TRAVERSAL ||
+                           ev->decision == KIRA_LL_DENY_INVALID);
+    if (!valid_op || !valid_decision || ev->syscall_errno < 0) {
+        return (int8_t)127;
+    }
+
+    /* Fail closed on denied traversal or exec-outside-allowlist. */
+    if (ev->traversal_detected || ev->decision == KIRA_LL_DENY_TRAVERSAL) {
+        return (int8_t)127;
+    }
+    if ((ev->op == KIRA_LL_OP_PATH_ACCESS || ev->op == KIRA_LL_OP_RULESET_LOAD) &&
+        (ev->req_rights & KIRA_LL_FS_EXECUTE) != 0ULL && !exec_allowed) {
+        return (int8_t)127;
+    }
+
+    /* Fail closed on out-of-range or mismatched ABI when required. */
+    int32_t score = 0;
+    bool abi_oob = (ev->abi_version < (int32_t)KIRA_LL_ABI_MIN ||
+                    ev->abi_version > (int32_t)KIRA_LL_ABI_MAX);
+    bool abi_mismatch = abi_oob ||
+                        (((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
+                          ev->abi_version < (int32_t)KIRA_LL_ABI_V4)) ||
+                        (((ev->op == KIRA_LL_OP_IOCTL_DEV ||
+                           (ev->req_rights & KIRA_LL_FS_IOCTL_DEV) != 0ULL) &&
+                          ev->abi_version < (int32_t)KIRA_LL_ABI_V5)) ||
+                        ((ev->op == KIRA_LL_OP_IPC_SCOPE &&
+                          ev->abi_version < (int32_t)KIRA_LL_ABI_V6));
+    if (abi_mismatch) {
+        if (ev->require_landlock || abi_oob) {
+            return (int8_t)127;
+        }
+        score += 48;
+    }
+
+    if (ev->symlink_eloop) {
+        score += 40;
+    }
+    if (ev->decision == KIRA_LL_DENY_INVALID) {
+        score += 45;
+    } else if (ev->decision == KIRA_LL_DENY) {
+        score += 20;
+    }
+    if ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) && ev->port == 0U) {
+        return (int8_t)127;
+    }
+    if (ev->op == KIRA_LL_OP_NET_BIND && ev->port < 1024U) {
+        score += 20;
+    }
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 126) {
+        return (int8_t)126;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_ll_enforcement_selftest
  *   requires:   true.
  *   ensures:    verifies kernel ABI probe, O_NOFOLLOW/O_PATH confinement,
@@ -3929,6 +4074,53 @@ int kira_ll_enforcement_selftest(void) {
         }
 
         kira_ll_rproof_ring_release();
+    }
+
+    /* 6. Verify 2 MiB MADV_HUGEPAGE rule-table staging (> 4 MiB, no artificial cap)
+     *    and zero-float INT8 access anomaly guard fail-closed paths */
+    {
+        kira_huge_buf_t stage_buf = { 0 };
+        size_t stage_bytes = 0U;
+        if (kira_ll_rule_stage_alloc_huge(0U, sizeof(kira_ll_path_rule_t), &stage_buf, &stage_bytes) != KIRA_LL_ERR_ARGS) {
+            return -13;
+        }
+        /* Request > 4 MiB (e.g. 6 MiB) to confirm no artificial 4 MiB cap */
+        if (kira_ll_rule_stage_alloc_huge(6U * 1024U, 1024U, &stage_buf, &stage_bytes) != KIRA_LL_OK ||
+            stage_buf.ptr == NULL || stage_bytes < (size_t)6U * 1024U * 1024U) {
+            kira_ll_rule_stage_free_huge(&stage_buf);
+            return -14;
+        }
+        kira_ll_rule_stage_free_huge(&stage_buf);
+
+        if (kira_ll_access_anomaly_guard_i8(NULL, 0U, 0U, true) != (int8_t)127) {
+            return -15;
+        }
+        if (kira_ll_access_anomaly_guard_i8(&ev_ok, 0U, 0U, false) != (int8_t)0) {
+            return -16;
+        }
+        /* Denied traversal -> 127 */
+        if (kira_ll_access_anomaly_guard_i8(&ev_bad, 1U, 0U, true) != (int8_t)127) {
+            return -17;
+        }
+        /* Unbounded ruleset -> 127 */
+        if (kira_ll_access_anomaly_guard_i8(&ev_ok, (size_t)KIRA_LL_MAX_PATH_RULES + 1U, 0U, true) != (int8_t)127) {
+            return -18;
+        }
+        /* Strict ABI mismatch -> 127 */
+        if (kira_ll_access_anomaly_guard_i8(&ev_downgrade, 1U, 0U, true) != (int8_t)127) {
+            return -19;
+        }
+        /* Exec outside allowlist -> 127 */
+        kira_ll_syscall_event_t ev_exec;
+        memset(&ev_exec, 0, sizeof(ev_exec));
+        ev_exec.op = KIRA_LL_OP_PATH_ACCESS;
+        ev_exec.decision = KIRA_LL_ALLOW;
+        ev_exec.req_rights = KIRA_LL_FS_EXECUTE;
+        ev_exec.abi_version = (int32_t)KIRA_LL_ABI_V6;
+        if (kira_ll_access_anomaly_guard_i8(&ev_exec, 1U, 0U, false) != (int8_t)127 ||
+            kira_ll_access_anomaly_guard_i8(&ev_exec, 1U, 0U, true) != (int8_t)0) {
+            return -20;
+        }
     }
 
 #ifdef __linux__

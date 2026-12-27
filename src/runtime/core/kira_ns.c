@@ -3783,6 +3783,141 @@ int8_t kira_ns_score_snapshot_risk_i8(const kira_ns_snapshot_t *host_snap,
 }
 
 /*
+ * Contract: kira_ns_stage_spec_cgroup_buf
+ *   requires:   requested_bytes > 0 && out != NULL.
+ *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE-advised staging buffer for namespace
+ *               specs/cgroup payloads via kira_huge_alloc_tier with no artificial 4 MiB cap;
+ *               returns 0 on success, -EINVAL on NULL/zero args, or -ENOMEM on overflow/OOM.
+ *   terminates: always (O(1) alignment and allocation).
+ *   effects:    allocates hugepage-advised virtual memory and writes *out.
+ */
+static int kira_ns_stage_spec_cgroup_buf(size_t requested_bytes,
+                                         kira_huge_buf_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (out == NULL || requested_bytes == 0U) {
+        return -EINVAL;
+    }
+
+    size_t min_bytes = (requested_bytes < KIRA_HUGEPAGE_SIZE)
+                           ? KIRA_HUGEPAGE_SIZE
+                           : requested_bytes;
+    size_t alloc_bytes = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (alloc_bytes == 0U || alloc_bytes > SIZE_MAX - KIRA_HUGEPAGE_SIZE) {
+        return -ENOMEM;
+    }
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, out) ||
+        !kira_huge_truss_buf_valid(out, alloc_bytes)) {
+        kira_huge_free(out);
+        return -ENOMEM;
+    }
+
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_escape_guard_i8
+ *   requires:   none (all out-of-range inputs fail closed with 127).
+ *   ensures:    computes zero-float INT8 LSM/namespace-escape anomaly score in [0..126]
+ *               evaluating unprivileged userns flag anomalies, missing mount/PID/net
+ *               isolation, seccomp/NNP/LSM posture, and UID/GID map range validity;
+ *               returns 127 fail-closed on unknown flag/LSM bits, invalid seccomp_mode,
+ *               or invalid/overflowing UID/GID map ranges.
+ *   terminates: always (O(1) integer arithmetic).
+ *   effects:    none (pure).
+ */
+static int8_t kira_ns_escape_guard_i8(uint32_t ns_flags,
+                                      bool unpriv_userns_allowed,
+                                      bool setgroups_denied,
+                                      uint32_t uid_inside,
+                                      uint32_t uid_outside,
+                                      uint32_t uid_len,
+                                      uint32_t gid_inside,
+                                      uint32_t gid_outside,
+                                      uint32_t gid_len,
+                                      uint32_t seccomp_mode,
+                                      bool no_new_privs,
+                                      uint32_t active_lsm_mask) {
+    const uint32_t valid_lsm_mask =
+        KIRA_LSM_CAPABILITY | KIRA_LSM_APPARMOR | KIRA_LSM_SELINUX |
+        KIRA_LSM_YAMA | KIRA_LSM_LOCKDOWN | KIRA_LSM_LANDLOCK;
+
+    if ((ns_flags & ~KIRA_NS_POLICY_HARDENED) != 0U ||
+        seccomp_mode > 2U ||
+        (active_lsm_mask & ~valid_lsm_mask) != 0U) {
+        return (int8_t)127;
+    }
+
+    if ((ns_flags & KIRA_NS_FLAG_USER) != 0U) {
+        if (uid_len == 0U ||
+            uid_inside > UINT32_MAX - uid_len ||
+            uid_outside > UINT32_MAX - uid_len) {
+            return (int8_t)127;
+        }
+        if (gid_len == 0U ||
+            gid_inside > UINT32_MAX - gid_len ||
+            gid_outside > UINT32_MAX - gid_len) {
+            return (int8_t)127;
+        }
+    } else {
+        if ((uid_len > 0U &&
+             (uid_inside > UINT32_MAX - uid_len ||
+              uid_outside > UINT32_MAX - uid_len)) ||
+            (gid_len > 0U &&
+             (gid_inside > UINT32_MAX - gid_len ||
+              gid_outside > UINT32_MAX - gid_len))) {
+            return (int8_t)127;
+        }
+    }
+
+    int32_t score = 0;
+
+    if ((ns_flags & KIRA_NS_FLAG_USER) != 0U) {
+        if (!unpriv_userns_allowed) {
+            score += 26;
+        }
+        if (!setgroups_denied) {
+            score += 16;
+        }
+    } else {
+        score += 14;
+    }
+
+    if ((ns_flags & KIRA_NS_FLAG_MNT) == 0U) {
+        score += 18;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_PID) == 0U) {
+        score += 14;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_NET) == 0U) {
+        score += 10;
+    }
+
+    if (seccomp_mode == 0U) {
+        score += 12;
+    }
+    if (!no_new_privs) {
+        score += 8;
+    }
+
+    if (active_lsm_mask == 0U) {
+        score += 14;
+    } else if ((active_lsm_mask &
+                (KIRA_LSM_LANDLOCK | KIRA_LSM_APPARMOR | KIRA_LSM_SELINUX)) == 0U) {
+        score += 6;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 126) {
+        score = 126;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_ns_hardening_selftest
  *   requires:   true.
  *   ensures:    verifies id_map overflow rejection, setgroups=deny ordering before gid_map,
@@ -4236,6 +4371,51 @@ int kira_ns_hardening_selftest(void) {
     }
 
     kira_ns_mount_table_free(&priv_mounts);
+
+    /* 10. 2 MiB MADV_HUGEPAGE spec/cgroup staging & escape anomaly guard */
+    kira_huge_buf_t stage_buf;
+    if (kira_ns_stage_spec_cgroup_buf(1024U, NULL) != -EINVAL ||
+        kira_ns_stage_spec_cgroup_buf(0U, &stage_buf) != -EINVAL ||
+        kira_ns_stage_spec_cgroup_buf(5U * 1024U * 1024U, &stage_buf) != 0 ||
+        !kira_huge_truss_buf_valid(&stage_buf, 5U * 1024U * 1024U) ||
+        (stage_buf.mapped_len > 0U && stage_buf.mapped_len < 6U * 1024U * 1024U)) {
+        kira_huge_free(&stage_buf);
+        return -1;
+    }
+    kira_huge_free(&stage_buf);
+
+    uint32_t strong_lsm = KIRA_LSM_CAPABILITY | KIRA_LSM_LANDLOCK | KIRA_LSM_YAMA;
+    int8_t g_ok = kira_ns_escape_guard_i8(KIRA_NS_POLICY_HARDENED, true, true,
+                                          0U, 1000U, 1U, 0U, 1000U, 1U,
+                                          2U, true, strong_lsm);
+    int8_t g_uniso = kira_ns_escape_guard_i8(KIRA_NS_FLAG_USER, true, true,
+                                             0U, 1000U, 1U, 0U, 1000U, 1U,
+                                             2U, true, strong_lsm);
+    int8_t g_unpriv = kira_ns_escape_guard_i8(KIRA_NS_POLICY_HARDENED, false, true,
+                                              0U, 1000U, 1U, 0U, 1000U, 1U,
+                                              2U, true, strong_lsm);
+    int8_t g_bad_uid = kira_ns_escape_guard_i8(KIRA_NS_POLICY_HARDENED, true, true,
+                                               UINT32_MAX, 1000U, 1U, 0U, 1000U, 1U,
+                                               2U, true, strong_lsm);
+    int8_t g_bad_gid = kira_ns_escape_guard_i8(KIRA_NS_POLICY_HARDENED, true, true,
+                                               0U, 1000U, 1U, 0U, 1000U, 0U,
+                                               2U, true, strong_lsm);
+    int8_t g_bad_flag = kira_ns_escape_guard_i8(KIRA_NS_POLICY_HARDENED | (1U << 30),
+                                                true, true,
+                                                0U, 1000U, 1U, 0U, 1000U, 1U,
+                                                2U, true, strong_lsm);
+    int8_t g_bad_seccomp = kira_ns_escape_guard_i8(KIRA_NS_POLICY_HARDENED, true, true,
+                                                   0U, 1000U, 1U, 0U, 1000U, 1U,
+                                                   3U, true, strong_lsm);
+    if (g_ok != 0 ||
+        g_uniso <= 0 || g_uniso > 126 ||
+        g_unpriv < 26 || g_unpriv > 126 ||
+        g_bad_uid != (int8_t)127 ||
+        g_bad_gid != (int8_t)127 ||
+        g_bad_flag != (int8_t)127 ||
+        g_bad_seccomp != (int8_t)127) {
+        return -1;
+    }
 
     return 0;
 }

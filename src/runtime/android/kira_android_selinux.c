@@ -3300,6 +3300,83 @@ int8_t kira_selinux_lsm_syscall_guard_i8(const kira_selinux_te_arena_t *te_arena
     return score;
 }
 
+/*
+ * Contract: kira_selinux_stage_policy_table_2m
+ *   requires:   out != NULL, requested_bytes > 0, no size_t overflow rounding up to 2 MiB.
+ *   ensures:    allocates a zero-initialized 2 MiB-aligned MADV_HUGEPAGE policy-table
+ *               staging buffer via kira_huge_alloc_tier with no 4 MiB ceiling, and
+ *               verifies kira_huge_truss_buf_valid postconditions. Returns false
+ *               (leaving *out cleared when non-NULL) on invalid size or allocation failure.
+ *   terminates: O(1) bounded syscall/allocation path.
+ *   effects:    allocates backing memory in *out on true return (caller frees with kira_huge_free).
+ */
+static bool kira_selinux_stage_policy_table_2m(size_t requested_bytes,
+                                               kira_huge_buf_t *out) {
+    if (out != NULL) {
+        out->ptr = NULL;
+        out->mapped_len = 0U;
+        out->hugepage_hint = false;
+    }
+    if (out == NULL || requested_bytes == 0U) {
+        return false;
+    }
+    size_t aligned_bytes = kira_huge_align_up(requested_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes == 0U) {
+        return false;
+    }
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, true, out) ||
+        !kira_huge_truss_buf_valid(out, aligned_bytes)) {
+        kira_huge_free(out);
+        return false;
+    }
+    if (out->mapped_len > 0U &&
+        !kira_huge_truss_is_aligned(out->ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(out);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_selinux_avc_denial_anomaly_guard_i8
+ *   requires:   consistent counters (avc_denials <= syscall_total,
+ *               neverallow_hits <= avc_denials, permissive_hits <= avc_denials).
+ *   ensures:    zero-float deterministic INT8 LSM syscall/SELinux AVC denial anomaly
+ *               guard returning [0..126] on valid inputs, or 127 fail-closed on
+ *               inconsistent/invalid counters. Returns 0 for clean enforcing traffic.
+ *   terminates: O(1).
+ *   effects:    none (pure); zero floating-point operations.
+ */
+static int8_t kira_selinux_avc_denial_anomaly_guard_i8(uint32_t avc_denials,
+                                                       uint32_t syscall_total,
+                                                       uint32_t neverallow_hits,
+                                                       uint32_t permissive_hits,
+                                                       bool enforcing) {
+    if (avc_denials > syscall_total ||
+        neverallow_hits > avc_denials ||
+        permissive_hits > avc_denials) {
+        return (int8_t)127;
+    }
+
+    uint32_t score = 0U;
+    if (!enforcing) {
+        score += 24U;
+    }
+    if (syscall_total > 0U && avc_denials > 0U) {
+        score += (uint32_t)(((uint64_t)avc_denials * 40ULL) / (uint64_t)syscall_total);
+    }
+    if (neverallow_hits > 0U) {
+        score += (neverallow_hits >= 2U) ? 48U : 36U;
+    }
+    if (permissive_hits > 0U) {
+        score += (permissive_hits >= 4U) ? 24U : (permissive_hits * 6U);
+    }
+    if (score > 126U) {
+        score = 126U;
+    }
+    return (int8_t)score;
+}
+
 /* ---- Self-contained deterministic selftest ---- */
 
 /*
@@ -3784,6 +3861,34 @@ int kira_selinux_selftest(void) {
         return -48;
     }
     kira_selinux_fc_arena_destroy(&fc_arena);
+
+    /* 8. 2 MiB policy-table staging helper (no 4 MiB cap) & INT8 AVC denial guard */
+    kira_huge_buf_t staged = {0};
+    if (kira_selinux_stage_policy_table_2m(0U, &staged) ||
+        kira_selinux_stage_policy_table_2m(SIZE_MAX, &staged) ||
+        kira_selinux_stage_policy_table_2m(KIRA_HUGEPAGE_SIZE, NULL) ||
+        !kira_selinux_stage_policy_table_2m(6U * 1024U * 1024U, &staged) ||
+        !kira_huge_truss_buf_valid(&staged, 6U * 1024U * 1024U)) {
+        kira_huge_free(&staged);
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -51;
+    }
+    kira_huge_free(&staged);
+
+    if (kira_selinux_avc_denial_anomaly_guard_i8(0U, 100U, 0U, 0U, true) != (int8_t)0 ||
+        kira_selinux_avc_denial_anomaly_guard_i8(1U, 0U, 0U, 0U, true) != (int8_t)127 ||
+        kira_selinux_avc_denial_anomaly_guard_i8(10U, 5U, 0U, 0U, true) != (int8_t)127 ||
+        kira_selinux_avc_denial_anomaly_guard_i8(2U, 10U, 3U, 0U, true) != (int8_t)127 ||
+        kira_selinux_avc_denial_anomaly_guard_i8(2U, 10U, 0U, 3U, true) != (int8_t)127 ||
+        kira_selinux_avc_denial_anomaly_guard_i8(5U, 100U, 0U, 1U, false) <= (int8_t)0 ||
+        kira_selinux_avc_denial_anomaly_guard_i8(100U, 100U, 5U, 10U, false) > (int8_t)126) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -52;
+    }
 
     kira_selinux_avc_arena_destroy(&avc);
     kira_selinux_sidtab_destroy(&sidtab);

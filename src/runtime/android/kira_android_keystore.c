@@ -3798,6 +3798,145 @@ int8_t kira_aks_vault_score_anomaly_i8(const kira_aks_vault_t *vault,
 }
 
 /* ============================================================================
+ * 2 MiB MADV_HUGEPAGE key-blob/attestation staging & INT8 LSM syscall guard
+ * ============================================================================ */
+
+#define AKS_STAGING_MAGIC       0x4B415354U /* "KAST" */
+#define AKS_LSM_MAX_KEY_BITS    8192U
+#define AKS_LSM_MIN_KEY_BITS    128U
+#define AKS_LSM_AUTH_FAIL_LIMIT 16U
+
+typedef struct {
+    kira_huge_buf_t arena;
+    size_t          requested_bytes;
+    size_t          used_bytes;
+    uint32_t        magic;
+} aks_staging_buf_t;
+
+_Static_assert(sizeof(aks_staging_buf_t) < 65536U, "aks_staging_buf_t >= 64 KiB");
+
+/*
+ * Allocate a 2 MiB+ MADV_HUGEPAGE staging buffer for key-blob/attestation data.
+ * requires:   stage != NULL.
+ * ensures:    returns true iff stage->arena is validly allocated with tier >= 2 MiB
+ *             (no artificial 4 MiB cap); on failure *stage is zeroed.
+ * terminates: O(1)
+ * effects:    allocates anonymous hugepage-advised mapping (or heap fallback) into *stage.
+ */
+static bool aks_staging_init(aks_staging_buf_t *stage, size_t min_bytes) {
+    if (stage == NULL) {
+        return false;
+    }
+    memset(stage, 0, sizeof(*stage));
+
+    size_t alloc_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &stage->arena)) {
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(&stage->arena, alloc_bytes)) {
+        kira_huge_free(&stage->arena);
+        return false;
+    }
+    stage->requested_bytes = (stage->arena.mapped_len > 0U) ? stage->arena.mapped_len : alloc_bytes;
+    stage->used_bytes = 0U;
+    stage->magic = AKS_STAGING_MAGIC;
+    return true;
+}
+
+/*
+ * Bounds-checked append of sensitive key-blob or attestation bytes into a staging buffer.
+ * requires:   stage != NULL (initialized by aks_staging_init); len > 0 implies src != NULL.
+ * ensures:    returns true iff len bytes were copied without overflow; fails closed otherwise.
+ * terminates: O(len)
+ * effects:    writes [stage->arena.ptr + used_bytes, stage->arena.ptr + used_bytes + len).
+ */
+static bool aks_staging_write(aks_staging_buf_t *stage, const void *src, size_t len) {
+    if (stage == NULL || stage->magic != AKS_STAGING_MAGIC || stage->arena.ptr == NULL) {
+        return false;
+    }
+    if (len == 0U) {
+        return true;
+    }
+    if (src == NULL || stage->used_bytes > stage->requested_bytes ||
+        len > (stage->requested_bytes - stage->used_bytes)) {
+        return false;
+    }
+    uint8_t *dst = (uint8_t *)stage->arena.ptr + stage->used_bytes;
+    memcpy(dst, src, len);
+    stage->used_bytes += len;
+    return true;
+}
+
+/*
+ * Volatile-zeroize sensitive staged bytes and release a 2 MiB+ staging buffer.
+ * requires:   none (safe on NULL or partially initialized stage).
+ * ensures:    all written bytes in stage->arena.ptr are volatile-zeroized before free,
+ *             and *stage is cleared.
+ * terminates: O(used_bytes)
+ * effects:    writes zeros to sensitive buffer prefix and unmaps/frees backing memory.
+ */
+static void aks_staging_destroy(aks_staging_buf_t *stage) {
+    if (stage == NULL) {
+        return;
+    }
+    if (stage->arena.ptr != NULL) {
+        size_t wipe_len = stage->used_bytes;
+        if (wipe_len > stage->requested_bytes) {
+            wipe_len = stage->requested_bytes;
+        }
+        if (wipe_len > 0U) {
+            kira_aks_memzero(stage->arena.ptr, wipe_len);
+        }
+        kira_huge_free(&stage->arena);
+    }
+    stage->requested_bytes = 0U;
+    stage->used_bytes = 0U;
+    stage->magic = 0U;
+}
+
+/*
+ * Zero-float deterministic INT8 LSM syscall/keystore anomaly guard.
+ * requires:   none (fail-closed 127 on invalid context, bounds violation, rollback, or lockout).
+ * ensures:    returns 127 on fail-closed conditions (invalid_context, rollback_delta > 0,
+ *             key_size_bits == 0 || > 8192, max_blob_bytes == 0 || blob_bytes > max_blob_bytes,
+ *             auth_fail_count >= 16); otherwise returns graded risk score in [0..126].
+ * terminates: O(1)
+ * effects:    none (pure, zero floating-point operations).
+ */
+static int8_t aks_lsm_syscall_guard_i8(uint32_t auth_fail_count,
+                                       uint32_t rollback_delta,
+                                       uint32_t key_size_bits,
+                                       size_t blob_bytes,
+                                       size_t max_blob_bytes,
+                                       bool valid_context) {
+    if (!valid_context ||
+        rollback_delta > 0U ||
+        key_size_bits == 0U ||
+        key_size_bits > AKS_LSM_MAX_KEY_BITS ||
+        max_blob_bytes == 0U ||
+        blob_bytes > max_blob_bytes ||
+        auth_fail_count >= AKS_LSM_AUTH_FAIL_LIMIT) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    if (auth_fail_count > 0U) {
+        int32_t auth_pen = (int32_t)(auth_fail_count * 8U);
+        score = (auth_pen > 120) ? 120 : auth_pen;
+    }
+    if (key_size_bits < AKS_LSM_MIN_KEY_BITS) {
+        score += 32;
+    }
+    if (blob_bytes == 0U) {
+        score += 16;
+    }
+    if (score > 126) {
+        score = 126;
+    }
+    return (int8_t)score;
+}
+
+/* ============================================================================
  * Human-readable helpers & built-in selftest
  * ============================================================================ */
 
@@ -4387,6 +4526,43 @@ bool kira_aks_selftest(void) {
         chain_a.certs[1] = chain_b.certs[1];
         aks_compute_cert_chain_digest(splice_seed, &chain_a, chain_a.chain_digest);
         if (aks_verify_cert_chain_with_key(splice_seed, 0U, &chain_a, v_att.uid, v_att.key_handle) != KIRA_AKS_ERR_ATTEST_FAIL) {
+            return false;
+        }
+    }
+
+    /* 6. 2 MiB+ MADV_HUGEPAGE staging helper & zero-float INT8 LSM guard */
+    {
+        aks_staging_buf_t stage;
+        if (!aks_staging_init(&stage, 6U * 1024U * 1024U) ||
+            stage.requested_bytes < (6U * 1024U * 1024U) ||
+            !kira_huge_truss_buf_valid(&stage.arena, 6U * 1024U * 1024U)) {
+            aks_staging_destroy(&stage);
+            return false;
+        }
+        const uint8_t sample[16] = {
+            0x4BU, 0x69U, 0x72U, 0x61U, 0x4FU, 0x53U, 0x2DU, 0x41U,
+            0x4BU, 0x53U, 0x2DU, 0x53U, 0x54U, 0x41U, 0x47U, 0x45U
+        };
+        if (!aks_staging_write(&stage, sample, sizeof(sample)) ||
+            stage.used_bytes != sizeof(sample) ||
+            aks_staging_write(&stage, sample, stage.requested_bytes)) {
+            aks_staging_destroy(&stage);
+            return false;
+        }
+        aks_staging_destroy(&stage);
+        if (stage.arena.ptr != NULL || stage.used_bytes != 0U || stage.magic != 0U) {
+            return false;
+        }
+
+        if (aks_lsm_syscall_guard_i8(0U, 0U, 256U, 64U, 4096U, true) != (int8_t)0 ||
+            aks_lsm_syscall_guard_i8(2U, 0U, 256U, 64U, 4096U, true) != (int8_t)16 ||
+            aks_lsm_syscall_guard_i8(1U, 0U, 64U, 0U, 4096U, true) != (int8_t)56 ||
+            aks_lsm_syscall_guard_i8(15U, 0U, 64U, 0U, 4096U, true) != (int8_t)126 ||
+            aks_lsm_syscall_guard_i8(16U, 0U, 256U, 64U, 4096U, true) != (int8_t)127 ||
+            aks_lsm_syscall_guard_i8(0U, 1U, 256U, 64U, 4096U, true) != (int8_t)127 ||
+            aks_lsm_syscall_guard_i8(0U, 0U, 0U, 64U, 4096U, true) != (int8_t)127 ||
+            aks_lsm_syscall_guard_i8(0U, 0U, 256U, 4097U, 4096U, true) != (int8_t)127 ||
+            aks_lsm_syscall_guard_i8(0U, 0U, 256U, 64U, 4096U, false) != (int8_t)127) {
             return false;
         }
     }

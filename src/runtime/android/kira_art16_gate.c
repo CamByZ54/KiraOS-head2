@@ -2682,6 +2682,213 @@ int kira_art16_layer3_selftest(void) {
 }
 
 /*
+ * Contract: art16_check_elf64_exec_ready_16k
+ *   requires:   elf != NULL, len >= KIRA_ELF64_HDR_SIZE; out_exec_loads may be NULL.
+ *   ensures:    verifies ELF64 LE magic, phdr table bounds, file-backed PT_LOAD
+ *               bounds (p_offset + p_filesz <= len), 16 KiB p_align power-of-two
+ *               and congruence, W^X on PT_LOAD and PT_GNU_STACK, user VA bounds,
+ *               and at least one executable PT_LOAD segment for launch readiness.
+ *   terminates: O(phnum), bounded by KIRA_ART16_MAX_PHNUM.
+ *   effects:    writes *out_exec_loads when non-NULL; 0 B .bss, 0 heap.
+ */
+static kira_art16_status_t art16_check_elf64_exec_ready_16k(
+    const uint8_t *elf,
+    size_t len,
+    uint32_t *out_exec_loads) {
+    if (out_exec_loads != NULL) {
+        *out_exec_loads = 0U;
+    }
+    if (elf == NULL || len < KIRA_ELF64_HDR_SIZE) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+    if (elf[0] != 0x7FU || elf[1] != (uint8_t)'E' ||
+        elf[2] != (uint8_t)'L' || elf[3] != (uint8_t)'F' ||
+        elf[4] != KIRA_ELF_CLASS_64 || elf[5] != KIRA_ELF_DATA_LSB ||
+        elf[6] != KIRA_ELF_VER_CURRENT) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+
+    uint64_t phoff   = art16_rd64le(elf + 32U);
+    uint16_t ehsize  = art16_rd16le(elf + 52U);
+    uint16_t phentsz = art16_rd16le(elf + 54U);
+    uint16_t phnum   = art16_rd16le(elf + 56U);
+
+    if ((ehsize != 0U && ehsize < KIRA_ELF64_HDR_SIZE) ||
+        phentsz < KIRA_ELF64_PHDR_MIN || phnum == 0U ||
+        phnum > KIRA_ART16_MAX_PHNUM) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+    if (phoff < (uint64_t)KIRA_ELF64_HDR_SIZE ||
+        phoff > (uint64_t)len ||
+        (uint64_t)phnum * (uint64_t)phentsz > (uint64_t)len - phoff) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+
+    uint32_t pt_load_count = 0U;
+    uint32_t exec_loads = 0U;
+    bool has_stack = false;
+
+    for (uint16_t i = 0U; i < phnum; ++i) {
+        const uint8_t *ph = elf + (size_t)phoff + (size_t)i * (size_t)phentsz;
+        uint32_t p_type   = art16_rd32le(ph + 0U);
+        uint32_t p_flags  = art16_rd32le(ph + 4U);
+        uint64_t p_offset = art16_rd64le(ph + 8U);
+        uint64_t p_vaddr  = art16_rd64le(ph + 16U);
+        uint64_t p_filesz = art16_rd64le(ph + 32U);
+        uint64_t p_memsz  = art16_rd64le(ph + 40U);
+        uint64_t p_align  = art16_rd64le(ph + 48U);
+
+        if (p_type == KIRA_PT_LOAD) {
+            if (p_vaddr > UINT64_MAX - p_memsz ||
+                p_offset > UINT64_MAX - p_filesz ||
+                p_filesz > p_memsz ||
+                p_offset > (uint64_t)len ||
+                p_filesz > (uint64_t)len - p_offset) {
+                return KIRA_ART16_ERR_INVAL;
+            }
+            if ((p_flags & (KIRA_PF_W | KIRA_PF_X)) == (KIRA_PF_W | KIRA_PF_X)) {
+                return KIRA_ART16_ERR_WX_VIOLATION;
+            }
+            if (p_vaddr + p_memsz > KIRA_ART16_MAX_USER_VA) {
+                return KIRA_ART16_ERR_BOUNDS;
+            }
+            if (p_align < (uint64_t)KIRA_ART16_PAGE_SIZE ||
+                !art16_is_pow2_u64(p_align)) {
+                return KIRA_ART16_ERR_ALIGN_LOAD;
+            }
+            if ((p_offset & (p_align - 1ULL)) != (p_vaddr & (p_align - 1ULL)) ||
+                (p_offset & (uint64_t)KIRA_ART16_PAGE_MASK) !=
+                    (p_vaddr & (uint64_t)KIRA_ART16_PAGE_MASK)) {
+                return KIRA_ART16_ERR_ALIGN_LOAD;
+            }
+            pt_load_count++;
+            if ((p_flags & KIRA_PF_X) != 0U) {
+                exec_loads++;
+            }
+        } else if (p_type == KIRA_PT_GNU_STACK) {
+            if (has_stack) {
+                return KIRA_ART16_ERR_INVAL;
+            }
+            has_stack = true;
+            if ((p_flags & KIRA_PF_X) != 0U) {
+                return KIRA_ART16_ERR_WX_VIOLATION;
+            }
+            if (p_memsz > KIRA_ART16_MAX_STACK_BYTES) {
+                return KIRA_ART16_ERR_BOUNDS;
+            }
+        }
+    }
+
+    if (pt_load_count == 0U || exec_loads == 0U) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+    if (out_exec_loads != NULL) {
+        *out_exec_loads = exec_loads;
+    }
+    return KIRA_ART16_OK;
+}
+
+/*
+ * Contract: art16_alloc_2m_staging_arena
+ *   requires:   requested_bytes > 0, out != NULL.
+ *   ensures:    allocates a staging arena via kira_huge_alloc_tier with minimum
+ *               tier KIRA_HUGE_TIER_2M (2 MiB MADV_HUGEPAGE on Linux POSIX, no
+ *               artificial 4 MiB cap) and verifies truss validity and 16 KiB
+ *               pointer alignment on success; zeroes *out on failure.
+ *   terminates: O(1) syscall/allocator bound.
+ *   effects:    populates *out with arena mapping/allocation metadata.
+ */
+static bool art16_alloc_2m_staging_arena(size_t requested_bytes,
+                                         bool zero_init,
+                                         kira_huge_buf_t *out) {
+    if (out == NULL || requested_bytes == 0U) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    size_t target_bytes = (requested_bytes < KIRA_HUGEPAGE_SIZE)
+                              ? KIRA_HUGEPAGE_SIZE
+                              : requested_bytes;
+    if (!kira_huge_alloc_tier(target_bytes, KIRA_HUGE_TIER_2M, zero_init, out)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(out, target_bytes) ||
+        !kira_huge_truss_is_aligned(out->ptr, (size_t)KIRA_ART16_PAGE_SIZE)) {
+        kira_huge_free(out);
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: art16_page_gate_lsm_score_i8
+ *   requires:   ev may be NULL (fail-closed 127); rep and staging_buf may be NULL.
+ *   ensures:    returns 0-float INT8 anomaly score in [0..126] for valid inputs,
+ *               or 127 (fail-closed) when ev is NULL or staging_buf fails truss
+ *               validation. Incorporates W^X transitions, unknown prot bits,
+ *               16 KiB executable alignment, VA bounds, optional ELF/APK report
+ *               score, and optional hugepage staging latency risk.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+static int8_t art16_page_gate_lsm_score_i8(const kira_art16_lsm_event_t *ev,
+                                           const kira_art16_report_t *rep,
+                                           const kira_huge_buf_t *staging_buf,
+                                           size_t min_staging_bytes) {
+    if (ev == NULL) {
+        return 127;
+    }
+    int32_t score = 0;
+    const uint32_t known_prot = KIRA_ART16_PROT_READ |
+                                KIRA_ART16_PROT_WRITE |
+                                KIRA_ART16_PROT_EXEC;
+    if ((ev->prot_flags & ~known_prot) != 0U) {
+        score = art16_sat_add_score(score, 16);
+    }
+    if (((ev->prot_flags & (KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC)) ==
+         (KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC)) ||
+        ev->wx_transition) {
+        score = art16_sat_add_score(score, 64);
+    }
+    if (ev->addr > UINT64_MAX - ev->len ||
+        ev->addr > KIRA_ART16_MAX_USER_VA ||
+        (ev->addr + ev->len) > KIRA_ART16_MAX_USER_VA) {
+        score = art16_sat_add_score(score, 56);
+    }
+    if ((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) {
+        if (ev->addr == 0ULL ||
+            (ev->addr & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) {
+            score = art16_sat_add_score(score, 48);
+        }
+    }
+    if (ev->is_untrusted_domain) {
+        score = art16_sat_add_score(score, 16);
+    }
+    if (ev->high_risk_syscall) {
+        score = art16_sat_add_score(score, 24);
+    }
+    if (rep != NULL) {
+        int8_t rep_score = art16_score_anomaly_i8(rep);
+        score = art16_sat_add_score(score, (int32_t)rep_score);
+    }
+    if (staging_buf != NULL) {
+        int8_t huge_risk = art16_huge_latency_risk_i8(staging_buf, min_staging_bytes);
+        if (huge_risk >= 127) {
+            return 127;
+        }
+        score = art16_sat_add_score(score, (int32_t)huge_risk);
+    }
+    if (score < 0) {
+        return 0;
+    }
+    if (score > 126) {
+        return 126;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_art16_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, .vdex, .odex,
@@ -2850,6 +3057,62 @@ int kira_art16_selftest(void) {
 
     if (kira_art16_layer3_selftest() != 0) {
         return -7;
+    }
+
+    /* 10. File-backed ELF64 PT_LOAD readiness, 2 MiB staging arena (>4 MiB), and INT8 LSM/page-gate score */
+    {
+        const size_t staging_req = 5U * 1024U * 1024U;
+        kira_huge_buf_t staging;
+        if (!art16_alloc_2m_staging_arena(staging_req, true, &staging)) {
+            return -18;
+        }
+        uint8_t *staged_elf = (uint8_t *)staging.ptr;
+        art16_build_selftest_elf(staged_elf, 0x4000ULL, 0x4000ULL);
+
+        uint32_t exec_loads = 0U;
+        if (art16_check_elf64_exec_ready_16k(staged_elf, 0xA000U, &exec_loads) != KIRA_ART16_OK ||
+            exec_loads != 1U) {
+            kira_huge_free(&staging);
+            return -19;
+        }
+        /* Truncated buffer (256 B < p_offset + p_filesz) must fail closed */
+        if (art16_check_elf64_exec_ready_16k(staged_elf, 256U, &exec_loads) != KIRA_ART16_ERR_INVAL) {
+            kira_huge_free(&staging);
+            return -20;
+        }
+        /* 4 KiB PT_LOAD alignment must fail exec readiness */
+        art16_build_selftest_elf(staged_elf, 0x1000ULL, 0x4000ULL);
+        if (art16_check_elf64_exec_ready_16k(staged_elf, 0xA000U, &exec_loads) != KIRA_ART16_ERR_ALIGN_LOAD) {
+            kira_huge_free(&staging);
+            return -21;
+        }
+
+        /* 0-float INT8 LSM/page-gate anomaly guard: NULL -> 127, valid -> [0..126] */
+        if (art16_page_gate_lsm_score_i8(NULL, NULL, NULL, 0U) != 127) {
+            kira_huge_free(&staging);
+            return -22;
+        }
+        kira_art16_lsm_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.syscall_nr = 222U;
+        ev.prot_flags = KIRA_ART16_PROT_READ | KIRA_ART16_PROT_EXEC;
+        ev.addr = 0x400000ULL;
+        ev.len = (uint64_t)KIRA_ART16_PAGE_SIZE;
+        int8_t clean_score = art16_page_gate_lsm_score_i8(&ev, NULL, &staging, staging_req);
+        if (clean_score < 0 || clean_score > 16) {
+            kira_huge_free(&staging);
+            return -23;
+        }
+        ev.prot_flags = KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC;
+        ev.wx_transition = true;
+        ev.is_untrusted_domain = true;
+        ev.high_risk_syscall = true;
+        ev.addr = 0x1000ULL;
+        int8_t high_score = art16_page_gate_lsm_score_i8(&ev, NULL, &staging, staging_req);
+        kira_huge_free(&staging);
+        if (high_score < 64 || high_score > 126) {
+            return -24;
+        }
     }
 
     return 0;

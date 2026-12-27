@@ -4259,6 +4259,203 @@ int kira_wd_lsm_eval_launch(const kira_waydroid_launch_plan_t *plan,
 }
 
 /*
+ * Contract: wd_validate_container_path_and_id
+ *   requires:   container_id and bundle_path may be NULL or NUL-terminated within
+ *               id_cap and path_cap respectively; caps describe readable buffer sizes
+ *   ensures:    returns true iff container_id is a non-empty ASCII token (no leading
+ *               '-'/'.', no '..'), bundle_path is a canonical absolute safe path
+ *               (no '//', '.', '..', control chars, or shell metachars), and the
+ *               combined path length fits within KIRA_WAYDROID_PATH_MAX without overflow
+ *   terminates: O(min(id_cap, KIRA_WAYDROID_PATH_MAX) + min(path_cap, KIRA_WAYDROID_PATH_MAX))
+ *   effects:    none (read-only)
+ */
+static bool wd_validate_container_path_and_id(const char *container_id,
+                                              size_t id_cap,
+                                              const char *bundle_path,
+                                              size_t path_cap) {
+    size_t id_len;
+    size_t path_len;
+
+    if (!container_id || !bundle_path || id_cap < 2U || path_cap < 2U) {
+        return false;
+    }
+    if (!wd_is_nul_terminated(container_id, id_cap) ||
+        !wd_is_nul_terminated(bundle_path, path_cap)) {
+        return false;
+    }
+    if (!wd_is_safe_token(container_id, id_cap)) {
+        return false;
+    }
+    id_len = strlen(container_id);
+    for (size_t i = 0U; i + 1U < id_len; i++) {
+        if (container_id[i] == '.' && container_id[i + 1U] == '.') {
+            return false;
+        }
+    }
+    if (!wd_is_safe_path(bundle_path)) {
+        return false;
+    }
+    path_len = strlen(bundle_path);
+    if (path_len >= path_cap || path_len >= KIRA_WAYDROID_PATH_MAX) {
+        return false;
+    }
+    /* Overflow-safe check for bundle_path + "/" + container_id + '\0' */
+    if (id_len > SIZE_MAX - 2U) {
+        return false;
+    }
+    if (path_len >= KIRA_WAYDROID_PATH_MAX - (id_len + 2U)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: wd_lsm_syscall_guard_int8
+ *   requires:   features points to feature_count int8_t entries (1..16);
+ *               risk_threshold is in [0..126]
+ *   ensures:    zero-float fixed-point LSM syscall/container anomaly guard returning
+ *               a risk score in [0..126] when acceptable, or 127 fail-closed on
+ *               invalid arguments, -128 sentinel values, negative anomaly bias, or
+ *               score >= risk_threshold
+ *   terminates: O(feature_count), bounded by 16 iterations
+ *   effects:    none (pure)
+ */
+static int8_t wd_lsm_syscall_guard_int8(const int8_t *features,
+                                        size_t feature_count,
+                                        int8_t risk_threshold) {
+    static const int8_t k_weights[16] = {
+        12, 10, 8, 9, 14, 11, 7, 6,
+        10, 8, 6, 5, 13, 9, 7, 4
+    };
+    int32_t acc = 0;
+    int32_t scaled;
+
+    if (!features || feature_count == 0U || feature_count > 16U) {
+        return (int8_t)127;
+    }
+    if (risk_threshold < 0 || risk_threshold > 126) {
+        return (int8_t)127;
+    }
+
+    for (size_t i = 0U; i < feature_count; i++) {
+        int8_t f = features[i];
+        int32_t term;
+
+        /* Sentinel -128 always fails closed */
+        if (f == (int8_t)-128) {
+            return (int8_t)127;
+        }
+        term = (int32_t)f * (int32_t)k_weights[i];
+        if (term > 0 && acc > INT32_MAX - term) {
+            acc = INT32_MAX;
+        } else if (term < 0 && acc < INT32_MIN - term) {
+            acc = INT32_MIN;
+        } else {
+            acc += term;
+        }
+    }
+
+    if (acc < 0) {
+        return (int8_t)127;
+    }
+    scaled = acc >> 4U;
+    if (scaled > 126 || scaled >= (int32_t)risk_threshold) {
+        return (int8_t)127;
+    }
+    return (int8_t)scaled;
+}
+
+/*
+ * Contract: wd_stage_apk_launch_arena
+ *   requires:   container_id and apk_path are non-NULL NUL-terminated strings;
+ *               payload != NULL and payload_len > 0; out_arena != NULL;
+ *               out_staged_len != NULL; out_lsm_score may be NULL
+ *   ensures:    validates container_id/apk_path, allocates a 2 MiB-aligned
+ *               MADV_HUGEPAGE arena via kira_huge_alloc_tier with no artificial
+ *               4 MiB cap, copies payload into the arena, evaluates the zero-float
+ *               int8_t LSM guard, and frees the arena on any failure
+ *   terminates: O(payload_len + strlen(container_id) + strlen(apk_path))
+ *   effects:    allocates anonymous MADV_HUGEPAGE arena into *out_arena;
+ *               writes *out_staged_len and optional *out_lsm_score
+ */
+static kira_waydroid_err_t wd_stage_apk_launch_arena(
+    const char *container_id,
+    const char *apk_path,
+    const uint8_t *payload,
+    size_t payload_len,
+    kira_huge_buf_t *out_arena,
+    size_t *out_staged_len,
+    int8_t *out_lsm_score) {
+    size_t min_arena_bytes;
+    size_t aligned_bytes;
+    int8_t features[6];
+    int8_t score;
+    bool has_zip_magic = false;
+
+    if (!container_id || !apk_path || !payload || payload_len == 0U ||
+        !out_arena || !out_staged_len) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    out_arena->ptr = NULL;
+    out_arena->mapped_len = 0U;
+    out_arena->hugepage_hint = false;
+    *out_staged_len = 0U;
+    if (out_lsm_score) {
+        *out_lsm_score = (int8_t)127;
+    }
+
+    if (!wd_validate_container_path_and_id(container_id,
+                                           KIRA_WAYDROID_PROP_KEY_MAX,
+                                           apk_path,
+                                           KIRA_WAYDROID_PATH_MAX)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+
+    min_arena_bytes = (payload_len < KIRA_MTHP_2M_SIZE)
+                          ? KIRA_MTHP_2M_SIZE
+                          : payload_len;
+    aligned_bytes = kira_huge_align_up(min_arena_bytes, KIRA_MTHP_2M_SIZE);
+    if (aligned_bytes == 0U || aligned_bytes < payload_len) {
+        return KIRA_WAYDROID_ERR_LIMIT_REACHED;
+    }
+
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, true, out_arena)) {
+        return KIRA_WAYDROID_ERR_IO;
+    }
+    if (!kira_huge_truss_buf_valid(out_arena, payload_len)) {
+        kira_huge_free(out_arena);
+        return KIRA_WAYDROID_ERR_IO;
+    }
+
+    memcpy(out_arena->ptr, payload, payload_len);
+
+    if (payload_len >= 4U &&
+        payload[0] == 0x50U && payload[1] == 0x4BU &&
+        payload[2] == 0x03U && payload[3] == 0x04U) {
+        has_zip_magic = true;
+    }
+
+    features[0] = has_zip_magic ? (int8_t)0 : (int8_t)24;
+    features[1] = (payload_len > (size_t)(16U * 1024U * 1024U)) ? (int8_t)16 : (int8_t)2;
+    features[2] = (int8_t)(kira_huge_truss_is_aligned(out_arena->ptr, KIRA_MTHP_2M_SIZE) ? 0 : 12);
+    features[3] = (int8_t)0;
+    features[4] = (int8_t)0;
+    features[5] = (int8_t)0;
+
+    score = wd_lsm_syscall_guard_int8(features, 6U, (int8_t)96);
+    if (score == (int8_t)127) {
+        kira_huge_free(out_arena);
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+
+    *out_staged_len = payload_len;
+    if (out_lsm_score) {
+        *out_lsm_score = score;
+    }
+    return KIRA_WAYDROID_OK;
+}
+
+/*
  * Contract: kira_waydroid_selftest
  *   requires:   none
  *   ensures:    returns 0 iff all Waydroid subsystem, hugepage arena (>= 2 MiB MADV_HUGEPAGE),
@@ -4751,6 +4948,65 @@ int kira_waydroid_selftest(void) {
             if ((~crc) == orig_crc) {
                 return -1;
             }
+        }
+    }
+
+    /* Overflow-safe path/ID, zero-float int8_t LSM guard, and 2 MiB arena staging check */
+    {
+        static const uint8_t k_sample_apk[8] = {
+            0x50U, 0x4BU, 0x03U, 0x04U, 0x14U, 0x00U, 0x00U, 0x00U
+        };
+        const int8_t safe_feat[4] = { 1, 0, 2, 0 };
+        const int8_t sentinel_feat[4] = { 0, -128, 0, 0 };
+        const int8_t high_feat[4] = { 120, 120, 120, 120 };
+        kira_huge_buf_t stage_arena = { NULL, 0U, false };
+        size_t staged_len = 0U;
+        int8_t guard_score = 127;
+
+        if (!wd_validate_container_path_and_id("kira_work_01", 64U,
+                                               "/var/lib/waydroid/data", 128U) ||
+            wd_validate_container_path_and_id("../escape", 64U,
+                                              "/var/lib/waydroid/data", 128U) ||
+            wd_validate_container_path_and_id("kira..bad", 64U,
+                                              "/var/lib/waydroid/data", 128U) ||
+            wd_validate_container_path_and_id("kira_work_01", 64U,
+                                              "/var/lib//waydroid/data", 128U) ||
+            wd_validate_container_path_and_id("kira_work_01", 64U,
+                                              "/var/lib/waydroid/../etc", 128U)) {
+            return -1;
+        }
+
+        if (wd_lsm_syscall_guard_int8(safe_feat, 4U, 96) >= 96 ||
+            wd_lsm_syscall_guard_int8(safe_feat, 4U, 96) < 0 ||
+            wd_lsm_syscall_guard_int8(sentinel_feat, 4U, 96) != 127 ||
+            wd_lsm_syscall_guard_int8(high_feat, 4U, 96) != 127 ||
+            wd_lsm_syscall_guard_int8(NULL, 4U, 96) != 127 ||
+            wd_lsm_syscall_guard_int8(safe_feat, 0U, 96) != 127) {
+            return -1;
+        }
+
+        if (wd_stage_apk_launch_arena("kira_work_01",
+                                      "/var/lib/waydroid/apks/sample.apk",
+                                      k_sample_apk, sizeof(k_sample_apk),
+                                      &stage_arena, &staged_len, &guard_score) != KIRA_WAYDROID_OK) {
+            kira_huge_free(&stage_arena);
+            return -1;
+        }
+        if (staged_len != sizeof(k_sample_apk) ||
+            guard_score < 0 || guard_score >= 96 ||
+            !kira_huge_truss_buf_valid(&stage_arena, sizeof(k_sample_apk)) ||
+            (stage_arena.mapped_len > 0U && stage_arena.mapped_len < KIRA_MTHP_2M_SIZE)) {
+            kira_huge_free(&stage_arena);
+            return -1;
+        }
+        kira_huge_free(&stage_arena);
+
+        if (wd_stage_apk_launch_arena("../bad",
+                                      "/var/lib/waydroid/apks/sample.apk",
+                                      k_sample_apk, sizeof(k_sample_apk),
+                                      &stage_arena, &staged_len, &guard_score) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+            kira_huge_free(&stage_arena);
+            return -1;
         }
     }
 
