@@ -1729,15 +1729,20 @@ static bool elr_advise_hugepage_aligned(uint8_t *base, size_t len) {
  * Validate and materialize a PT_LOAD mapping plan into mem_buf.
  * When already_zeroed is true (fresh anonymous mmap arena), skips redundant
  * zero-fills on untouched BSS pages to minimize Peak RSS and cold-start latency.
+ * When headers_validated is true, skips re-running validate_elf64_image_headers
+ * on the same elf_buf/elf_sz already validated by the caller.
  *
  * Contract:
  *   requires:   plan == NULL || readable; elf_buf == NULL || elf_buf[0..elf_sz-1]
- *               is readable; mem_buf == NULL || mem_buf[0..mem_sz-1] is writable.
+ *               is readable; mem_buf == NULL || mem_buf[0..mem_sz-1] is writable;
+ *               headers_validated == true implies validate_elf64_image_headers
+ *               already returned KIRA_ELR_OK on the same (elf_buf, elf_sz).
  *   ensures:    Verifies W^X enforcement, mem_base_vaddr + mem_sz, optional ELF64
- *               headers, segment map_vaddr + map_size alignment and overflow/bounds,
- *               raw_file_offset + copy_bytes bounds, and non-overlap before
- *               mutating mem_buf. Returns KIRA_ELR_OK iff mapped pages are
- *               zeroed, file bytes copied, and BSS zeroed; on error mem_buf is untouched.
+ *               headers (unless headers_validated is true), segment map_vaddr +
+ *               map_size alignment and overflow/bounds, raw_file_offset + copy_bytes
+ *               bounds, and non-overlap before mutating mem_buf. Returns KIRA_ELR_OK
+ *               iff mapped pages are zeroed, file bytes copied, and BSS zeroed;
+ *               on error mem_buf is untouched.
  *   terminates: Always terminates in O(plan->count^2 + mem_sz) time
  *               (plan->count <= KIRA_ELR_MAX_SEGMENTS).
  *   effects:    Mutates mem_buf[0..mem_sz-1] only after all checks pass.
@@ -1748,7 +1753,8 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
                                    uint8_t *mem_buf,
                                    size_t mem_sz,
                                    uint64_t mem_base_vaddr,
-                                   bool already_zeroed) {
+                                   bool already_zeroed,
+                                   bool headers_validated) {
     if (plan == NULL || mem_buf == NULL || mem_sz == 0U || plan->count == 0U) {
         return KIRA_ELR_ERR_ARGS;
     }
@@ -1764,7 +1770,7 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
     uint64_t mem_end_vaddr = mem_base_vaddr + (uint64_t)mem_sz;
 
     /* Validate embedded ELF64 headers and PT_INTERP string when present */
-    if (elf_buf != NULL && elf_sz > 0U) {
+    if (!headers_validated && elf_buf != NULL && elf_sz > 0U) {
         int hdr_rc = validate_elf64_image_headers(elf_buf, elf_sz);
         if (hdr_rc != KIRA_ELR_OK) {
             return hdr_rc;
@@ -1894,7 +1900,7 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
                             size_t mem_sz,
                             uint64_t mem_base_vaddr) {
     return elr_apply_segments_impl(plan, elf_buf, elf_sz, mem_buf, mem_sz,
-                                   mem_base_vaddr, false);
+                                   mem_base_vaddr, false, false);
 }
 
 /*
@@ -2315,6 +2321,7 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
     kira_huge_buf_t tmp_phdr_buf = { NULL, 0U, false };
     const kira_elr_phdr_t *use_phdrs = phdrs;
     size_t use_phnum = phnum;
+    bool headers_validated = false;
 
     if (use_phdrs == NULL) {
         if (use_phnum != 0U || elf_buf == NULL || elf_sz < KIRA_ELR_ELF64_EHDR_SIZE) {
@@ -2328,6 +2335,7 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
         if (hdr_rc != KIRA_ELR_OK) {
             return hdr_rc;
         }
+        headers_validated = true;
         uint64_t e_phoff = read_u64_le(elf_buf + 32U);
         uint16_t e_phnum = read_u16_le(elf_buf + 56U);
         if (e_phnum == 0U) {
@@ -2411,7 +2419,8 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
                                            (uint8_t *)hbuf.ptr,
                                            alloc_size,
                                            local_plan.min_vaddr,
-                                           true);
+                                           true,
+                                           headers_validated);
     if (apply_rc != KIRA_ELR_OK) {
         kira_huge_free(&hbuf);
         return apply_rc;
