@@ -7027,6 +7027,681 @@ static void vksync_selftest_wg_cb(kira_vksync_wait_group_t *group,
     }
 }
 
+/* =========================================================================
+ * Study 159 Lane 09: Canonical Multi-Surface Device-Lock &
+ * Generation-Stamped Sync Coordinator
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_SURF_MAGIC          0x53555246u /* 'SURF' */
+#define KIRA_VKSYNC_SURF_INLINE_MAX     8u
+#define KIRA_VKSYNC_SURF_DEFAULT_CAP    64u
+#define KIRA_VKSYNC_SURF_GUARD_MAX_OK   ((int8_t)126)
+#define KIRA_VKSYNC_SURF_GUARD_FAIL     ((int8_t)127)
+
+#define KIRA_VKSYNC_SURF_FLAG_ACTIVE    (1u << 0)
+#define KIRA_VKSYNC_SURF_FLAG_LOCKED    (1u << 1)
+#define KIRA_VKSYNC_SURF_FLAG_POISONED  (1u << 2)
+
+#define KIRA_VKSYNC_SURF_OP_ACQUIRE     1u
+#define KIRA_VKSYNC_SURF_OP_RELEASE     2u
+#define KIRA_VKSYNC_SURF_OP_POISON      3u
+
+typedef struct {
+    uint64_t timeline_value;   /*  8 B: monotonic timeline value */
+    uint64_t generation;       /*  8 B: generation stamp (bumped on register/poison) */
+    uint64_t owner_tid;        /*  8 B: exclusive lock owner (0 = unlocked) */
+    uint32_t device_id;        /*  4 B: canonical primary sort key */
+    uint32_t surface_id;       /*  4 B: canonical secondary sort key */
+    uint32_t acquire_seq;      /*  4 B: coordinator sequence stamp on acquire */
+    uint32_t lock_depth;       /*  4 B: 0 = unlocked, 1 = locked */
+    uint32_t poison_count;     /*  4 B: saturating poison count */
+    uint32_t flags;            /*  4 B: KIRA_VKSYNC_SURF_FLAG_* */
+    uint32_t reserved0;        /*  4 B */
+    uint32_t reserved1;        /*  4 B */
+    uint32_t reserved2;        /*  4 B */
+    uint32_t reserved3;        /*  4 B */
+} kira_vksync_surf_slot_t;
+
+_Static_assert(sizeof(kira_vksync_surf_slot_t) == 64u,
+               "kira_vksync_surf_slot_t must be exactly 64 bytes");
+
+typedef struct {
+    kira_huge_buf_t slots_buf;      /* 24 B: HugePage-backed slot array */
+    uint64_t        epoch;          /*  8 B: monotonic coordinator epoch */
+    uint64_t        poison_events;  /*  8 B: saturating total poison events */
+    uint64_t        acquire_ops;    /*  8 B: saturating batch_acquire count */
+    uint64_t        release_ops;    /*  8 B: saturating batch_release count */
+    uint32_t        magic;          /*  4 B: KIRA_VKSYNC_SURF_MAGIC */
+    uint32_t        capacity;       /*  4 B: allocated slot capacity */
+    uint32_t        count;          /*  4 B: registered active slot count */
+    uint32_t        locked_count;   /*  4 B: currently locked slot count */
+    uint32_t        poisoned_count; /*  4 B: currently poisoned slot count */
+    uint32_t        dup_rejects;    /*  4 B: saturating duplicate reject count */
+    int8_t          guard_i8;       /*  1 B: cached INT8 guard [0..126] / 127 */
+    uint8_t         pad[3];         /*  3 B */
+} kira_vksync_surf_coord_t;
+
+_Static_assert(sizeof(kira_vksync_surf_coord_t) <= 96u,
+               "kira_vksync_surf_coord_t must stay <= 96 bytes");
+
+typedef struct {
+    uint8_t  sha256[KIRA_VKSYNC_SHA256_SIZE]; /* 32 B: deterministic replay digest */
+    uint64_t epoch;                           /*  8 B: coordinator epoch */
+    uint64_t owner_tid;                       /*  8 B: caller thread id */
+    uint32_t count;                           /*  4 B: surface count */
+    uint32_t status;                          /*  4 B: kira_vksync_status_t */
+    int8_t   guard_i8;                        /*  1 B: INT8 guard [0..126] / 127 */
+    uint8_t  op;                              /*  1 B: KIRA_VKSYNC_SURF_OP_* */
+    uint8_t  used_huge;                       /*  1 B: 1 if HugePage fallback used */
+    uint8_t  pad;                             /*  1 B */
+    uint32_t first_key_hash;                  /*  4 B: compact canonical order fingerprint */
+} kira_vksync_surf_proof_t;
+
+_Static_assert(sizeof(kira_vksync_surf_proof_t) <= 64u,
+               "kira_vksync_surf_proof_t must stay <= 64 bytes");
+
+typedef struct {
+    uint32_t device_id;
+    uint32_t surface_id;
+    uint32_t slot_index;
+    uint32_t orig_index;
+} vksync_surf_key_t;
+
+typedef struct {
+    vksync_surf_key_t  inline_keys[KIRA_VKSYNC_SURF_INLINE_MAX];
+    vksync_surf_key_t *keys;
+    kira_huge_buf_t    huge_buf;
+    bool               using_huge;
+} vksync_surf_ws_t;
+
+/*
+ * Contract: vksync_surf_key_cmp
+ *   requires:   a != NULL && b != NULL.
+ *   ensures:    returns <0, 0, or >0 defining strict total order on (device_id, surface_id).
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline int vksync_surf_key_cmp(const vksync_surf_key_t *a,
+                                      const vksync_surf_key_t *b) {
+    if (a->device_id != b->device_id) {
+        return (a->device_id < b->device_id) ? -1 : 1;
+    }
+    if (a->surface_id != b->surface_id) {
+        return (a->surface_id < b->surface_id) ? -1 : 1;
+    }
+    return 0;
+}
+
+/*
+ * Contract: vksync_surf_sift_down
+ *   requires:   keys != NULL, root < n.
+ *   ensures:    restores max-heap property rooted at `root` within keys[0..n-1].
+ *   terminates: always, O(log n) iterations.
+ *   effects:    permutes elements of keys[0..n-1].
+ */
+static void vksync_surf_sift_down(vksync_surf_key_t *keys, size_t root, size_t n) {
+    while (root < n / 2u) {
+        size_t child = root * 2u + 1u;
+        if (child + 1u < n && vksync_surf_key_cmp(&keys[child], &keys[child + 1u]) < 0) {
+            child++;
+        }
+        if (vksync_surf_key_cmp(&keys[root], &keys[child]) >= 0) {
+            break;
+        }
+        vksync_surf_key_t tmp = keys[root];
+        keys[root] = keys[child];
+        keys[child] = tmp;
+        root = child;
+    }
+}
+
+/*
+ * Contract: vksync_surf_heapsort
+ *   requires:   if n > 0, keys != NULL.
+ *   ensures:    sorts keys[0..n-1] in non-decreasing canonical (device_id, surface_id) order.
+ *   terminates: always, O(n log n) worst-case, O(1) extra stack space.
+ *   effects:    permutes elements of keys[0..n-1].
+ */
+static void vksync_surf_heapsort(vksync_surf_key_t *keys, size_t n) {
+    if (keys == NULL || n < 2u) {
+        return;
+    }
+    for (size_t i = n / 2u; i > 0u; --i) {
+        vksync_surf_sift_down(keys, i - 1u, n);
+    }
+    for (size_t end = n; end > 1u; --end) {
+        vksync_surf_key_t tmp = keys[0];
+        keys[0] = keys[end - 1u];
+        keys[end - 1u] = tmp;
+        vksync_surf_sift_down(keys, 0u, end - 1u);
+    }
+}
+
+/*
+ * Contract: vksync_surf_ws_prepare
+ *   requires:   ws != NULL, count > 0.
+ *   ensures:    uses inline[8] for count <= 8; allocates HugePage-tier heap fallback
+ *               for count > 8 with overflow check and no artificial 4 MiB cap.
+ *   terminates: always (O(1) plus allocator latency).
+ *   effects:    mutates *ws; may allocate ws->huge_buf.
+ */
+static kira_vksync_status_t vksync_surf_ws_prepare(vksync_surf_ws_t *ws, size_t count) {
+    if (ws == NULL || count == 0u || count > (size_t)UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(ws, 0, sizeof(*ws));
+    if (count <= KIRA_VKSYNC_SURF_INLINE_MAX) {
+        ws->keys = ws->inline_keys;
+        ws->using_huge = false;
+        return KIRA_VKSYNC_OK;
+    }
+    if (count > SIZE_MAX / sizeof(vksync_surf_key_t)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    size_t bytes = count * sizeof(vksync_surf_key_t);
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_64K, true, &ws->huge_buf) ||
+        ws->huge_buf.ptr == NULL) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    ws->keys = (vksync_surf_key_t *)ws->huge_buf.ptr;
+    ws->using_huge = true;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_surf_ws_release
+ *   requires:   none (safe on NULL).
+ *   ensures:    releases HugePage heap fallback if allocated and clears *ws.
+ *   terminates: always (O(1)).
+ *   effects:    frees ws->huge_buf and zeroes pointers in *ws.
+ */
+static void vksync_surf_ws_release(vksync_surf_ws_t *ws) {
+    if (ws == NULL) {
+        return;
+    }
+    if (ws->using_huge) {
+        kira_huge_free(&ws->huge_buf);
+    }
+    ws->keys = NULL;
+    ws->using_huge = false;
+}
+
+/*
+ * Contract: vksync_surf_slots
+ *   requires:   coord != NULL.
+ *   ensures:    returns typed pointer to slot array or NULL if invalid/uninitialized.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline kira_vksync_surf_slot_t *vksync_surf_slots(const kira_vksync_surf_coord_t *coord) {
+    if (coord == NULL || coord->magic != KIRA_VKSYNC_SURF_MAGIC ||
+        coord->slots_buf.ptr == NULL) {
+        return NULL;
+    }
+    return (kira_vksync_surf_slot_t *)coord->slots_buf.ptr;
+}
+
+/*
+ * Contract: vksync_surf_find
+ *   requires:   coord != NULL.
+ *   ensures:    returns slot index for active (device_id, surface_id) or UINT32_MAX if absent.
+ *   terminates: always, O(coord->count).
+ *   effects:    none (pure).
+ */
+static uint32_t vksync_surf_find(const kira_vksync_surf_coord_t *coord,
+                                 uint32_t device_id,
+                                 uint32_t surface_id) {
+    const kira_vksync_surf_slot_t *slots = vksync_surf_slots(coord);
+    if (slots == NULL) {
+        return UINT32_MAX;
+    }
+    for (uint32_t i = 0u; i < coord->count; ++i) {
+        if ((slots[i].flags & KIRA_VKSYNC_SURF_FLAG_ACTIVE) != 0u &&
+            slots[i].device_id == device_id &&
+            slots[i].surface_id == surface_id) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+/*
+ * Contract: vksync_surf_emit_proof
+ *   requires:   out_proof != NULL.
+ *   ensures:    populates deterministic FIPS 180-4 SHA-256 replay proof over canonical keys.
+ *   terminates: always, O(count).
+ *   effects:    mutates *out_proof.
+ */
+static void vksync_surf_emit_proof(kira_vksync_surf_proof_t *out_proof,
+                                   uint64_t epoch,
+                                   uint64_t owner_tid,
+                                   uint32_t count,
+                                   kira_vksync_status_t status,
+                                   int8_t guard_i8,
+                                   uint8_t op,
+                                   bool used_huge,
+                                   const vksync_surf_key_t *sorted_keys,
+                                   const kira_vksync_surf_slot_t *slots) {
+    if (out_proof == NULL) {
+        return;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+    out_proof->epoch = epoch;
+    out_proof->owner_tid = owner_tid;
+    out_proof->count = count;
+    out_proof->status = (uint32_t)status;
+    out_proof->guard_i8 = guard_i8;
+    out_proof->op = op;
+    out_proof->used_huge = used_huge ? 1u : 0u;
+
+    vksync_sha256_ctx_t ctx;
+    vksync_sha256_init(&ctx);
+    uint8_t hdr[28];
+    vksync_write_le64(hdr + 0u, epoch);
+    vksync_write_le64(hdr + 8u, owner_tid);
+    vksync_write_le32(hdr + 16u, count);
+    vksync_write_le32(hdr + 20u, (uint32_t)status);
+    hdr[24] = (uint8_t)guard_i8;
+    hdr[25] = op;
+    hdr[26] = used_huge ? 1u : 0u;
+    hdr[27] = 0u;
+    vksync_sha256_update(&ctx, hdr, sizeof(hdr));
+
+    uint32_t fold = 0x811c9dc5u;
+    if (sorted_keys != NULL && slots != NULL) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint8_t rec[24];
+            const kira_vksync_surf_slot_t *s = &slots[sorted_keys[i].slot_index];
+            vksync_write_le32(rec + 0u, sorted_keys[i].device_id);
+            vksync_write_le32(rec + 4u, sorted_keys[i].surface_id);
+            vksync_write_le64(rec + 8u, s->generation);
+            vksync_write_le64(rec + 16u, s->timeline_value);
+            vksync_sha256_update(&ctx, rec, sizeof(rec));
+            fold ^= sorted_keys[i].device_id;
+            fold *= 0x01000193u;
+            fold ^= sorted_keys[i].surface_id;
+            fold *= 0x01000193u;
+        }
+    }
+    out_proof->first_key_hash = fold;
+    vksync_sha256_final(&ctx, out_proof->sha256);
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_guard_score_i8
+ *   requires:   none (fail-closed on NULL or corrupted coordinator).
+ *   ensures:    returns pure integer 0-float INT8 guard score in [0..126] when healthy,
+ *               or 127 (KIRA_VKSYNC_SURF_GUARD_FAIL) fail-closed if invalid or poisoned.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static int8_t kira_vksync_surf_coord_guard_score_i8(const kira_vksync_surf_coord_t *coord) {
+    if (coord == NULL || coord->magic != KIRA_VKSYNC_SURF_MAGIC ||
+        coord->slots_buf.ptr == NULL || coord->capacity == 0u ||
+        coord->count > coord->capacity || coord->locked_count > coord->count ||
+        coord->poisoned_count > 0u) {
+        return KIRA_VKSYNC_SURF_GUARD_FAIL;
+    }
+    uint64_t util = ((uint64_t)coord->locked_count * 100ULL) / (uint64_t)coord->capacity;
+    uint64_t dup_pen = (coord->dup_rejects > 26u) ? 26ULL : (uint64_t)coord->dup_rejects;
+    uint64_t score = util + dup_pen;
+    if (score > (uint64_t)KIRA_VKSYNC_SURF_GUARD_MAX_OK) {
+        score = (uint64_t)KIRA_VKSYNC_SURF_GUARD_MAX_OK;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_init
+ *   requires:   coord != NULL.
+ *   ensures:    initializes HugePage-backed multi-surface coordinator with capacity slots
+ *               (default KIRA_VKSYNC_SURF_DEFAULT_CAP when capacity == 0) and no 4 MiB cap.
+ *   terminates: always (O(1) plus allocator latency).
+ *   effects:    mutates *coord; allocates coord->slots_buf via kira_huge_alloc_tier.
+ */
+static kira_vksync_status_t kira_vksync_surf_coord_init(
+    kira_vksync_surf_coord_t *coord,
+    uint32_t capacity) {
+    if (coord == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(coord, 0, sizeof(*coord));
+    uint32_t cap = (capacity == 0u) ? KIRA_VKSYNC_SURF_DEFAULT_CAP : capacity;
+    size_t cap_sz = (size_t)cap;
+    if (cap_sz == 0u || cap_sz > SIZE_MAX / sizeof(kira_vksync_surf_slot_t)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    size_t bytes = cap_sz * sizeof(kira_vksync_surf_slot_t);
+    if (bytes < KIRA_HUGEPAGE_SIZE) { bytes = KIRA_HUGEPAGE_SIZE; }
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &coord->slots_buf) ||
+        coord->slots_buf.ptr == NULL) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    coord->magic = KIRA_VKSYNC_SURF_MAGIC;
+    coord->capacity = cap;
+    coord->guard_i8 = 0;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_destroy
+ *   requires:   none (safe on NULL or already-destroyed coordinator).
+ *   ensures:    frees HugePage backing and zeroes *coord.
+ *   terminates: always (O(1)).
+ *   effects:    frees coord->slots_buf and zeroes *coord.
+ */
+static void kira_vksync_surf_coord_destroy(kira_vksync_surf_coord_t *coord) {
+    if (coord == NULL) {
+        return;
+    }
+    if (coord->slots_buf.ptr != NULL) {
+        kira_huge_free(&coord->slots_buf);
+    }
+    memset(coord, 0, sizeof(*coord));
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_register
+ *   requires:   coord initialized with magic == KIRA_VKSYNC_SURF_MAGIC.
+ *   ensures:    registers unique (device_id, surface_id) with monotonic generation stamp
+ *               and initial_timeline; rejects duplicates fail-closed.
+ *   terminates: always, O(coord->count).
+ *   effects:    appends slot in coord->slots_buf; updates count, epoch, dup_rejects, guard_i8.
+ */
+static kira_vksync_status_t kira_vksync_surf_coord_register(
+    kira_vksync_surf_coord_t *coord,
+    uint32_t device_id,
+    uint32_t surface_id,
+    uint64_t initial_timeline,
+    uint32_t *out_slot_idx,
+    uint64_t *out_generation) {
+    kira_vksync_surf_slot_t *slots = vksync_surf_slots(coord);
+    if (slots == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (vksync_surf_find(coord, device_id, surface_id) != UINT32_MAX) {
+        if (coord->dup_rejects < UINT32_MAX) {
+            coord->dup_rejects++;
+        }
+        coord->guard_i8 = kira_vksync_surf_coord_guard_score_i8(coord);
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (coord->count >= coord->capacity) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    uint32_t idx = coord->count++;
+    if (coord->epoch < UINT64_MAX) {
+        coord->epoch++;
+    }
+    kira_vksync_surf_slot_t *s = &slots[idx];
+    memset(s, 0, sizeof(*s));
+    s->timeline_value = initial_timeline;
+    s->generation = coord->epoch;
+    s->owner_tid = 0ULL;
+    s->device_id = device_id;
+    s->surface_id = surface_id;
+    s->flags = KIRA_VKSYNC_SURF_FLAG_ACTIVE;
+    coord->guard_i8 = kira_vksync_surf_coord_guard_score_i8(coord);
+
+    if (out_slot_idx != NULL) {
+        *out_slot_idx = idx;
+    }
+    if (out_generation != NULL) {
+        *out_generation = s->generation;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_batch_acquire
+ *   requires:   coord initialized; device_ids != NULL; surface_ids != NULL;
+ *               count > 0; owner_tid != 0.
+ *   ensures:    heapsorts requested surfaces into canonical (device_id, surface_id) order
+ *               using inline[8] or HugePage heap fallback (>8) to prevent AB-BA deadlock;
+ *               rejects duplicates, missing, poisoned, or already-locked surfaces atomically
+ *               without mutating any slot; emits optional canonical indices, generations, and proof.
+ *   terminates: always, O(n log n + n * coord->count).
+ *   effects:    acquires all listed slots exclusively for owner_tid on OK; updates epoch,
+ *               locked_count, acquire_ops, dup_rejects, guard_i8.
+ */
+static kira_vksync_status_t kira_vksync_surf_coord_batch_acquire(
+    kira_vksync_surf_coord_t *coord,
+    const uint32_t *device_ids,
+    const uint32_t *surface_ids,
+    size_t count,
+    uint64_t owner_tid,
+    uint32_t *out_sorted_slots,
+    uint64_t *out_generations,
+    kira_vksync_surf_proof_t *out_proof) {
+    kira_vksync_surf_slot_t *slots = vksync_surf_slots(coord);
+    if (slots == NULL || device_ids == NULL || surface_ids == NULL ||
+        count == 0u || owner_tid == 0ULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    vksync_surf_ws_t ws;
+    kira_vksync_status_t st = vksync_surf_ws_prepare(&ws, count);
+    if (st != KIRA_VKSYNC_OK) {
+        return st;
+    }
+
+    for (size_t i = 0u; i < count; ++i) {
+        uint32_t slot_idx = vksync_surf_find(coord, device_ids[i], surface_ids[i]);
+        if (slot_idx == UINT32_MAX) {
+            st = KIRA_VKSYNC_ERR_NOT_FOUND;
+            goto cleanup;
+        }
+        ws.keys[i].device_id = device_ids[i];
+        ws.keys[i].surface_id = surface_ids[i];
+        ws.keys[i].slot_index = slot_idx;
+        ws.keys[i].orig_index = (uint32_t)i;
+    }
+
+    vksync_surf_heapsort(ws.keys, count);
+
+    /* Reject duplicates and pre-check poison/lock state before acquiring any slot. */
+    for (size_t i = 0u; i < count; ++i) {
+        if (i > 0u && vksync_surf_key_cmp(&ws.keys[i - 1u], &ws.keys[i]) == 0) {
+            if (coord->dup_rejects < UINT32_MAX) {
+                coord->dup_rejects++;
+            }
+            st = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        const kira_vksync_surf_slot_t *s = &slots[ws.keys[i].slot_index];
+        if ((s->flags & KIRA_VKSYNC_SURF_FLAG_POISONED) != 0u) {
+            st = KIRA_VKSYNC_ERR_POISONED;
+            goto cleanup;
+        }
+        if (s->lock_depth != 0u || s->owner_tid != 0ULL) {
+            st = KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+            goto cleanup;
+        }
+    }
+
+    if (coord->epoch < UINT64_MAX) {
+        coord->epoch++;
+    }
+    uint32_t seq32 = (uint32_t)(coord->epoch & 0xFFFFFFFFULL);
+    for (size_t i = 0u; i < count; ++i) {
+        kira_vksync_surf_slot_t *s = &slots[ws.keys[i].slot_index];
+        s->owner_tid = owner_tid;
+        s->lock_depth = 1u;
+        s->acquire_seq = seq32;
+        s->flags |= KIRA_VKSYNC_SURF_FLAG_LOCKED;
+        if (out_sorted_slots != NULL) {
+            out_sorted_slots[i] = ws.keys[i].slot_index;
+        }
+        if (out_generations != NULL) {
+            out_generations[i] = s->generation;
+        }
+    }
+    coord->locked_count += (uint32_t)count;
+    if (coord->acquire_ops < UINT64_MAX) {
+        coord->acquire_ops++;
+    }
+    st = KIRA_VKSYNC_OK;
+
+cleanup:
+    coord->guard_i8 = kira_vksync_surf_coord_guard_score_i8(coord);
+    if (out_proof != NULL) {
+        vksync_surf_emit_proof(out_proof, coord->epoch, owner_tid, (uint32_t)count,
+                               st, coord->guard_i8, KIRA_VKSYNC_SURF_OP_ACQUIRE,
+                               ws.using_huge, ws.keys, slots);
+    }
+    vksync_surf_ws_release(&ws);
+    return st;
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_batch_release
+ *   requires:   coord initialized; sorted_slots != NULL; count > 0; owner_tid != 0.
+ *   ensures:    validates canonical order, ownership, generation stamps, poison status,
+ *               and strict monotonic timeline advance before releasing all slots in LIFO
+ *               reverse order; emits optional SHA-256 replay proof.
+ *   terminates: always, O(count).
+ *   effects:    advances timeline_value and unlocks slots in LIFO order; updates epoch,
+ *               locked_count, release_ops, guard_i8.
+ */
+static kira_vksync_status_t kira_vksync_surf_coord_batch_release(
+    kira_vksync_surf_coord_t *coord,
+    const uint32_t *sorted_slots,
+    const uint64_t *expected_gens,
+    const uint64_t *signal_values,
+    size_t count,
+    uint64_t owner_tid,
+    kira_vksync_surf_proof_t *out_proof) {
+    kira_vksync_surf_slot_t *slots = vksync_surf_slots(coord);
+    if (slots == NULL || sorted_slots == NULL || count == 0u ||
+        owner_tid == 0ULL || count > (size_t)coord->count) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    vksync_surf_ws_t ws;
+    kira_vksync_status_t st = vksync_surf_ws_prepare(&ws, count);
+    if (st != KIRA_VKSYNC_OK) {
+        return st;
+    }
+
+    /* Pre-validate entire batch before mutating any slot. */
+    for (size_t i = 0u; i < count; ++i) {
+        uint32_t idx = sorted_slots[i];
+        if (idx >= coord->count) {
+            st = KIRA_VKSYNC_ERR_NOT_FOUND;
+            goto cleanup;
+        }
+        const kira_vksync_surf_slot_t *s = &slots[idx];
+        ws.keys[i].device_id = s->device_id;
+        ws.keys[i].surface_id = s->surface_id;
+        ws.keys[i].slot_index = idx;
+        ws.keys[i].orig_index = (uint32_t)i;
+
+        if (i > 0u && vksync_surf_key_cmp(&ws.keys[i - 1u], &ws.keys[i]) >= 0) {
+            st = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        if ((s->flags & KIRA_VKSYNC_SURF_FLAG_POISONED) != 0u) {
+            st = KIRA_VKSYNC_ERR_POISONED;
+            goto cleanup;
+        }
+        if (expected_gens != NULL && s->generation != expected_gens[i]) {
+            st = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        if (s->lock_depth == 0u || s->owner_tid != owner_tid) {
+            st = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        if (signal_values != NULL && signal_values[i] <= s->timeline_value) {
+            st = KIRA_VKSYNC_ERR_NON_MONOTONIC;
+            goto cleanup;
+        }
+    }
+
+    /* LIFO reverse release + monotonic timeline signal. */
+    for (size_t i = count; i > 0u; --i) {
+        size_t k = i - 1u;
+        kira_vksync_surf_slot_t *s = &slots[sorted_slots[k]];
+        if (signal_values != NULL) {
+            s->timeline_value = signal_values[k];
+        } else if (s->timeline_value < UINT64_MAX) {
+            s->timeline_value++;
+        }
+        s->owner_tid = 0ULL;
+        s->lock_depth = 0u;
+        s->flags &= ~KIRA_VKSYNC_SURF_FLAG_LOCKED;
+    }
+    if (coord->locked_count >= (uint32_t)count) {
+        coord->locked_count -= (uint32_t)count;
+    } else {
+        coord->locked_count = 0u;
+    }
+    if (coord->epoch < UINT64_MAX) {
+        coord->epoch++;
+    }
+    if (coord->release_ops < UINT64_MAX) {
+        coord->release_ops++;
+    }
+    st = KIRA_VKSYNC_OK;
+
+cleanup:
+    coord->guard_i8 = kira_vksync_surf_coord_guard_score_i8(coord);
+    if (out_proof != NULL) {
+        vksync_surf_emit_proof(out_proof, coord->epoch, owner_tid, (uint32_t)count,
+                               st, coord->guard_i8, KIRA_VKSYNC_SURF_OP_RELEASE,
+                               ws.using_huge, ws.keys, slots);
+    }
+    vksync_surf_ws_release(&ws);
+    return st;
+}
+
+/*
+ * Contract: kira_vksync_surf_coord_poison
+ *   requires:   coord initialized.
+ *   ensures:    marks (device_id, surface_id) poisoned with an incremented generation stamp
+ *               (if expected_gen is 0 or matches current generation), driving guard_i8 to 127.
+ *   terminates: always, O(coord->count).
+ *   effects:    mutates target slot flags/generation/poison_count and coord poison counters.
+ */
+static kira_vksync_status_t kira_vksync_surf_coord_poison(
+    kira_vksync_surf_coord_t *coord,
+    uint32_t device_id,
+    uint32_t surface_id,
+    uint64_t expected_gen,
+    uint64_t *out_new_gen) {
+    kira_vksync_surf_slot_t *slots = vksync_surf_slots(coord);
+    if (slots == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    uint32_t idx = vksync_surf_find(coord, device_id, surface_id);
+    if (idx == UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    kira_vksync_surf_slot_t *s = &slots[idx];
+    if (expected_gen != 0ULL && s->generation != expected_gen) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if ((s->flags & KIRA_VKSYNC_SURF_FLAG_POISONED) == 0u) {
+        coord->poisoned_count++;
+    }
+    s->flags |= KIRA_VKSYNC_SURF_FLAG_POISONED;
+    if (coord->epoch < UINT64_MAX) {
+        coord->epoch++;
+    }
+    s->generation = coord->epoch;
+    if (s->poison_count < UINT32_MAX) {
+        s->poison_count++;
+    }
+    if (coord->poison_events < UINT64_MAX) {
+        coord->poison_events++;
+    }
+    coord->guard_i8 = kira_vksync_surf_coord_guard_score_i8(coord);
+    if (out_new_gen != NULL) {
+        *out_new_gen = s->generation;
+    }
+    return KIRA_VKSYNC_ERR_POISONED;
+}
+
 /*
  * Contract: kira_vksync_selftest_layer3
  *   requires:   none.
@@ -8121,6 +8796,174 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
         }
         kira_vksync_tlbatch_arena_destroy(&tl);
         if (tl.buf.ptr != NULL || tl.magic != 0u) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+    }
+
+    /* 14. Study 159 Lane 09: Canonical Multi-Surface Device-Lock & Generation-Stamped
+     * Sync Coordinator (AB/BA canonical order, duplicate reject, >8 HugePage path,
+     * LIFO release + monotonic timeline advance, poisoned-surface reject, INT8 guard). */
+    {
+        if (kira_vksync_surf_coord_guard_score_i8(NULL) != KIRA_VKSYNC_SURF_GUARD_FAIL) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        kira_vksync_surf_coord_t sc;
+        if (kira_vksync_surf_coord_init(&sc, 32u) != KIRA_VKSYNC_OK ||
+            sc.magic != KIRA_VKSYNC_SURF_MAGIC ||
+            sc.slots_buf.mapped_len < 32u * sizeof(kira_vksync_surf_slot_t) ||
+            kira_vksync_surf_coord_guard_score_i8(&sc) != 0) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+
+        /* Register 12 surfaces across devices 1, 2, 3 in scrambled order. */
+        uint32_t reg_idx[12];
+        uint64_t reg_gen[12];
+        const uint32_t reg_devs[12]  = { 3u, 1u, 2u, 1u, 3u, 2u, 1u, 3u, 2u, 2u, 1u, 3u };
+        const uint32_t reg_surfs[12] = { 4u, 9u, 2u, 1u, 1u, 8u, 5u, 2u, 5u, 1u, 3u, 3u };
+        for (size_t i = 0u; i < 12u; ++i) {
+            if (kira_vksync_surf_coord_register(&sc, reg_devs[i], reg_surfs[i],
+                                                10ULL + (uint64_t)i,
+                                                &reg_idx[i], &reg_gen[i]) != KIRA_VKSYNC_OK) {
+                kira_vksync_surf_coord_destroy(&sc);
+                ret = KIRA_VKSYNC_ERR_CAPACITY;
+                goto out;
+            }
+        }
+        /* Duplicate registration must fail closed. */
+        if (kira_vksync_surf_coord_register(&sc, 1u, 1u, 99ULL, NULL, NULL) != KIRA_VKSYNC_ERR_INVALID_ARG ||
+            sc.dup_rejects != 1u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* 14a. Unsorted AB vs BA batch acquire must yield identical canonical slot order. */
+        const uint32_t ab_devs[3]  = { 3u, 1u, 2u };
+        const uint32_t ab_surfs[3] = { 4u, 1u, 2u };
+        const uint32_t ba_devs[3]  = { 2u, 3u, 1u };
+        const uint32_t ba_surfs[3] = { 2u, 4u, 1u };
+        uint32_t sorted_ab[3], sorted_ba[3];
+        uint64_t gens_ab[3], gens_ba[3];
+        kira_vksync_surf_proof_t p_ab, p_ba;
+        if (kira_vksync_surf_coord_batch_acquire(&sc, ab_devs, ab_surfs, 3u, 101ULL,
+                                                 sorted_ab, gens_ab, &p_ab) != KIRA_VKSYNC_OK ||
+            p_ab.used_huge != 0u || sc.locked_count != 3u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Verify canonical ordering: (1,1) < (2,2) < (3,4). */
+        const kira_vksync_surf_slot_t *sslots = vksync_surf_slots(&sc);
+        if (sslots[sorted_ab[0]].device_id != 1u || sslots[sorted_ab[0]].surface_id != 1u ||
+            sslots[sorted_ab[1]].device_id != 2u || sslots[sorted_ab[1]].surface_id != 2u ||
+            sslots[sorted_ab[2]].device_id != 3u || sslots[sorted_ab[2]].surface_id != 4u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Non-monotonic signal rejected without releasing any slot. */
+        const uint64_t bad_sig[3] = { 100ULL, 10ULL, 100ULL };
+        if (kira_vksync_surf_coord_batch_release(&sc, sorted_ab, gens_ab, bad_sig,
+                                                 3u, 101ULL, NULL) != KIRA_VKSYNC_ERR_NON_MONOTONIC ||
+            sc.locked_count != 3u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_NON_MONOTONIC;
+            goto out;
+        }
+        /* LIFO release with monotonic timeline advance. */
+        const uint64_t good_sig[3] = { 50ULL, 60ULL, 70ULL };
+        if (kira_vksync_surf_coord_batch_release(&sc, sorted_ab, gens_ab, good_sig,
+                                                 3u, 101ULL, NULL) != KIRA_VKSYNC_OK ||
+            sc.locked_count != 0u ||
+            sslots[sorted_ab[0]].timeline_value != 50ULL ||
+            sslots[sorted_ab[1]].timeline_value != 60ULL ||
+            sslots[sorted_ab[2]].timeline_value != 70ULL) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Re-acquire in reversed BA order; canonical slot order & fingerprint match AB. */
+        if (kira_vksync_surf_coord_batch_acquire(&sc, ba_devs, ba_surfs, 3u, 202ULL,
+                                                 sorted_ba, gens_ba, &p_ba) != KIRA_VKSYNC_OK ||
+            memcmp(sorted_ab, sorted_ba, sizeof(sorted_ab)) != 0 ||
+            p_ab.first_key_hash != p_ba.first_key_hash ||
+            kira_vksync_surf_coord_batch_release(&sc, sorted_ba, gens_ba, NULL,
+                                                 3u, 202ULL, NULL) != KIRA_VKSYNC_OK ||
+            sslots[sorted_ba[0]].timeline_value != 51ULL) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* 14b. Duplicate surface inside batch acquire must fail closed atomically. */
+        const uint32_t dup_devs[3]  = { 1u, 2u, 1u };
+        const uint32_t dup_surfs[3] = { 1u, 2u, 1u };
+        if (kira_vksync_surf_coord_batch_acquire(&sc, dup_devs, dup_surfs, 3u, 303ULL,
+                                                 NULL, NULL, NULL) != KIRA_VKSYNC_ERR_INVALID_ARG ||
+            sc.locked_count != 0u || sc.dup_rejects != 2u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* 14c. >8 surfaces exercises HugePage heap fallback path and canonical sort. */
+        uint32_t big_slots[12];
+        uint64_t big_gens[12];
+        kira_vksync_surf_proof_t p_big;
+        if (kira_vksync_surf_coord_batch_acquire(&sc, reg_devs, reg_surfs, 12u, 404ULL,
+                                                 big_slots, big_gens, &p_big) != KIRA_VKSYNC_OK ||
+            p_big.used_huge != 1u || sc.locked_count != 12u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        for (size_t i = 1u; i < 12u; ++i) {
+            const kira_vksync_surf_slot_t *prev = &sslots[big_slots[i - 1u]];
+            const kira_vksync_surf_slot_t *curr = &sslots[big_slots[i]];
+            if (prev->device_id > curr->device_id ||
+                (prev->device_id == curr->device_id && prev->surface_id >= curr->surface_id)) {
+                kira_vksync_surf_coord_destroy(&sc);
+                ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+                goto out;
+            }
+        }
+        int8_t healthy_g = kira_vksync_surf_coord_guard_score_i8(&sc);
+        if (healthy_g < 0 || healthy_g > KIRA_VKSYNC_SURF_GUARD_MAX_OK) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (kira_vksync_surf_coord_batch_release(&sc, big_slots, big_gens, NULL,
+                                                 12u, 404ULL, NULL) != KIRA_VKSYNC_OK ||
+            sc.locked_count != 0u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* 14d. Generation-stamped poison rejects stale gen, bumps gen, poisons acquire,
+         * and drives INT8 guard fail-closed to 127. */
+        uint64_t new_poison_gen = 0ULL;
+        if (kira_vksync_surf_coord_poison(&sc, 1u, 1u, reg_gen[3] + 999ULL, NULL) != KIRA_VKSYNC_ERR_INVALID_ARG ||
+            kira_vksync_surf_coord_poison(&sc, 1u, 1u, reg_gen[3], &new_poison_gen) != KIRA_VKSYNC_ERR_POISONED ||
+            new_poison_gen <= reg_gen[3] ||
+            sc.guard_i8 != KIRA_VKSYNC_SURF_GUARD_FAIL ||
+            kira_vksync_surf_coord_guard_score_i8(&sc) != KIRA_VKSYNC_SURF_GUARD_FAIL ||
+            kira_vksync_surf_coord_batch_acquire(&sc, ab_devs, ab_surfs, 3u, 505ULL,
+                                                 NULL, NULL, NULL) != KIRA_VKSYNC_ERR_POISONED ||
+            sc.locked_count != 0u) {
+            kira_vksync_surf_coord_destroy(&sc);
+            ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+
+        kira_vksync_surf_coord_destroy(&sc);
+        if (sc.slots_buf.ptr != NULL || sc.magic != 0u) {
             ret = KIRA_VKSYNC_ERR_INVALID_ARG;
             goto out;
         }

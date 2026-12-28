@@ -1,12 +1,14 @@
 #define _DEFAULT_SOURCE
 
 #include "kira_cgroup.h"
+#include "kira_hugepage.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1334,5 +1336,440 @@ int kira_cgroup_reclaim(int dirfd, uint64_t bytes) {
     if (crc != 0) {
         return -1;
     }
+    return 0;
+}
+
+/* =========================================================================
+ * Lock-Free Atomic Quota Ledger & Zero-Float INT8 Pressure/Starvation Guard
+ * ========================================================================= */
+
+#define KIRA_QUOTA_LEDGER_BUCKETS 4U
+#define KIRA_QUOTA_MAX_RETRIES    64U
+#define KIRA_QUOTA_GUARD_DIM      8U
+#define KIRA_QUOTA_GUARD_MAX      ((int8_t)126)
+#define KIRA_QUOTA_GUARD_FAIL     ((int8_t)127)
+#define KIRA_QUOTA_GUARD_DIV      128
+
+typedef struct kira_quota_entry {
+    _Atomic uint64_t used;
+    _Atomic uint64_t peak;
+    _Atomic uint64_t limit;
+    _Atomic uint64_t charges_ok;
+    _Atomic uint64_t charges_rej;
+    _Atomic uint64_t returns_ok;
+    _Atomic uint64_t returns_rej;
+    _Atomic uint64_t cas_retries;
+} kira_quota_entry_t;
+
+typedef struct kira_quota_ledger {
+    kira_quota_entry_t buckets[KIRA_QUOTA_LEDGER_BUCKETS];
+    _Atomic uint32_t   initialized;
+    _Atomic uint32_t   reserved;
+} kira_quota_ledger_t;
+
+typedef struct kira_guard_weights {
+    int8_t w[KIRA_QUOTA_GUARD_DIM]; /* each weight in [-126..126] */
+    int8_t bias;                    /* bias in [-126..126] */
+    int8_t threshold;               /* pressure threshold in [0..126] */
+} kira_guard_weights_t;
+
+typedef struct kira_guard_sample {
+    int8_t feat[KIRA_QUOTA_GUARD_DIM]; /* normalized features in [0..126] */
+    bool   valid;                      /* false triggers fail-closed 127 */
+} kira_guard_sample_t;
+
+/*
+ * Contract: kira_quota_ledger_init
+ *   requires:   ledger != NULL; limits == NULL or points to KIRA_QUOTA_LEDGER_BUCKETS entries.
+ *   ensures:    zeroes all bucket counters, installs per-bucket limits (KIRA_CGROUP_UNLIMITED if
+ *               limits == NULL), publishes initialized=1 with release ordering; returns 0 or -EINVAL.
+ *   terminates: always (fixed loop of KIRA_QUOTA_LEDGER_BUCKETS iterations).
+ *   effects:    initializes *ledger atomics.
+ */
+int kira_quota_ledger_init(kira_quota_ledger_t *ledger,
+                           const uint64_t limits[KIRA_QUOTA_LEDGER_BUCKETS]) {
+    if (!ledger) {
+        return -EINVAL;
+    }
+    atomic_store_explicit(&ledger->initialized, 0U, memory_order_relaxed);
+    atomic_store_explicit(&ledger->reserved, 0U, memory_order_relaxed);
+    for (uint32_t i = 0U; i < KIRA_QUOTA_LEDGER_BUCKETS; i++) {
+        kira_quota_entry_t *e = &ledger->buckets[i];
+        uint64_t lim = limits ? limits[i] : KIRA_CGROUP_UNLIMITED;
+        atomic_store_explicit(&e->used, 0ULL, memory_order_relaxed);
+        atomic_store_explicit(&e->peak, 0ULL, memory_order_relaxed);
+        atomic_store_explicit(&e->limit, lim, memory_order_relaxed);
+        atomic_store_explicit(&e->charges_ok, 0ULL, memory_order_relaxed);
+        atomic_store_explicit(&e->charges_rej, 0ULL, memory_order_relaxed);
+        atomic_store_explicit(&e->returns_ok, 0ULL, memory_order_relaxed);
+        atomic_store_explicit(&e->returns_rej, 0ULL, memory_order_relaxed);
+        atomic_store_explicit(&e->cas_retries, 0ULL, memory_order_relaxed);
+    }
+    atomic_store_explicit(&ledger->initialized, 1U, memory_order_release);
+    return 0;
+}
+
+/*
+ * Contract: kira_quota_charge
+ *   requires:   ledger != NULL, initialized, bucket < KIRA_QUOTA_LEDGER_BUCKETS.
+ *   ensures:    atomically adds amount to bucket->used without unsigned overflow or exceeding
+ *               bucket->limit; updates peak and counters; writes *new_used_out on success when non-NULL.
+ *               Returns 0 on success, -EINVAL on bad args/uninitialized, -EOVERFLOW on uint64 wrap,
+ *               -EDQUOT when limit would be exceeded, or -EAGAIN if bounded CAS retries exhaust.
+ *   terminates: always (bounded by KIRA_QUOTA_MAX_RETRIES CAS attempts).
+ *   effects:    updates atomic fields of ledger->buckets[bucket] and *new_used_out on 0.
+ */
+int kira_quota_charge(kira_quota_ledger_t *ledger,
+                      uint32_t bucket,
+                      uint64_t amount,
+                      uint64_t *new_used_out) {
+    if (!ledger || bucket >= KIRA_QUOTA_LEDGER_BUCKETS) {
+        return -EINVAL;
+    }
+    if (atomic_load_explicit(&ledger->initialized, memory_order_acquire) != 1U) {
+        return -EINVAL;
+    }
+
+    kira_quota_entry_t *e = &ledger->buckets[bucket];
+    if (amount == 0ULL) {
+        if (new_used_out) {
+            *new_used_out = atomic_load_explicit(&e->used, memory_order_acquire);
+        }
+        return 0;
+    }
+
+    for (uint32_t attempt = 0U; attempt < KIRA_QUOTA_MAX_RETRIES; attempt++) {
+        uint64_t cur = atomic_load_explicit(&e->used, memory_order_acquire);
+        uint64_t lim = atomic_load_explicit(&e->limit, memory_order_acquire);
+
+        if (amount > UINT64_MAX - cur) {
+            atomic_fetch_add_explicit(&e->charges_rej, 1ULL, memory_order_relaxed);
+            return -EOVERFLOW;
+        }
+        uint64_t next = cur + amount;
+        if (lim != KIRA_CGROUP_UNLIMITED && next > lim) {
+            atomic_fetch_add_explicit(&e->charges_rej, 1ULL, memory_order_relaxed);
+            return -EDQUOT;
+        }
+        if (atomic_compare_exchange_weak_explicit(&e->used, &cur, next,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            for (uint32_t p = 0U; p < KIRA_QUOTA_MAX_RETRIES; p++) {
+                uint64_t cur_peak = atomic_load_explicit(&e->peak, memory_order_acquire);
+                if (next <= cur_peak) {
+                    break;
+                }
+                if (atomic_compare_exchange_weak_explicit(&e->peak, &cur_peak, next,
+                                                          memory_order_acq_rel,
+                                                          memory_order_acquire)) {
+                    break;
+                }
+            }
+            atomic_fetch_add_explicit(&e->charges_ok, 1ULL, memory_order_relaxed);
+            if (new_used_out) {
+                *new_used_out = next;
+            }
+            return 0;
+        }
+        atomic_fetch_add_explicit(&e->cas_retries, 1ULL, memory_order_relaxed);
+    }
+
+    atomic_fetch_add_explicit(&e->charges_rej, 1ULL, memory_order_relaxed);
+    return -EAGAIN;
+}
+
+/*
+ * Contract: kira_quota_return
+ *   requires:   ledger != NULL, initialized, bucket < KIRA_QUOTA_LEDGER_BUCKETS.
+ *   ensures:    atomically subtracts amount from bucket->used without unsigned underflow; updates
+ *               counters and writes *new_used_out on success when non-NULL.
+ *               Returns 0 on success, -EINVAL on bad args/uninitialized, -ERANGE on underflow,
+ *               or -EAGAIN if bounded CAS retries exhaust.
+ *   terminates: always (bounded by KIRA_QUOTA_MAX_RETRIES CAS attempts).
+ *   effects:    updates atomic fields of ledger->buckets[bucket] and *new_used_out on 0.
+ */
+int kira_quota_return(kira_quota_ledger_t *ledger,
+                      uint32_t bucket,
+                      uint64_t amount,
+                      uint64_t *new_used_out) {
+    if (!ledger || bucket >= KIRA_QUOTA_LEDGER_BUCKETS) {
+        return -EINVAL;
+    }
+    if (atomic_load_explicit(&ledger->initialized, memory_order_acquire) != 1U) {
+        return -EINVAL;
+    }
+
+    kira_quota_entry_t *e = &ledger->buckets[bucket];
+    if (amount == 0ULL) {
+        if (new_used_out) {
+            *new_used_out = atomic_load_explicit(&e->used, memory_order_acquire);
+        }
+        return 0;
+    }
+
+    for (uint32_t attempt = 0U; attempt < KIRA_QUOTA_MAX_RETRIES; attempt++) {
+        uint64_t cur = atomic_load_explicit(&e->used, memory_order_acquire);
+        if (amount > cur) {
+            atomic_fetch_add_explicit(&e->returns_rej, 1ULL, memory_order_relaxed);
+            return -ERANGE;
+        }
+        uint64_t next = cur - amount;
+        if (atomic_compare_exchange_weak_explicit(&e->used, &cur, next,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            atomic_fetch_add_explicit(&e->returns_ok, 1ULL, memory_order_relaxed);
+            if (new_used_out) {
+                *new_used_out = next;
+            }
+            return 0;
+        }
+        atomic_fetch_add_explicit(&e->cas_retries, 1ULL, memory_order_relaxed);
+    }
+
+    atomic_fetch_add_explicit(&e->returns_rej, 1ULL, memory_order_relaxed);
+    return -EAGAIN;
+}
+
+/*
+ * Contract: kira_cgroup_eval_guard
+ *   requires:   weights == NULL or valid pointer; sample == NULL or valid pointer.
+ *   ensures:    computes zero-float INT8 pressure/starvation score strictly in [0..126] for valid
+ *               inputs (weights in [-126..126], bias in [-126..126], threshold in [0..126],
+ *               sample->valid == true, features in [0..126]); returns fail-closed 127 otherwise.
+ *   terminates: always (fixed loop of KIRA_QUOTA_GUARD_DIM iterations).
+ *   effects:    none (pure integer arithmetic, zero floating-point operations).
+ */
+int8_t kira_cgroup_eval_guard(const kira_guard_weights_t *weights,
+                              const kira_guard_sample_t *sample) {
+    if (!weights || !sample || !sample->valid) {
+        return KIRA_QUOTA_GUARD_FAIL;
+    }
+    if (weights->bias < -KIRA_QUOTA_GUARD_MAX || weights->bias > KIRA_QUOTA_GUARD_MAX) {
+        return KIRA_QUOTA_GUARD_FAIL;
+    }
+    if (weights->threshold < 0 || weights->threshold > KIRA_QUOTA_GUARD_MAX) {
+        return KIRA_QUOTA_GUARD_FAIL;
+    }
+
+    int32_t acc = 0;
+    for (uint32_t i = 0U; i < KIRA_QUOTA_GUARD_DIM; i++) {
+        int8_t wi = weights->w[i];
+        int8_t fi = sample->feat[i];
+        if (wi < -KIRA_QUOTA_GUARD_MAX || wi > KIRA_QUOTA_GUARD_MAX) {
+            return KIRA_QUOTA_GUARD_FAIL;
+        }
+        if (fi < 0 || fi > KIRA_QUOTA_GUARD_MAX) {
+            return KIRA_QUOTA_GUARD_FAIL;
+        }
+        acc += (int32_t)wi * (int32_t)fi;
+    }
+
+    int32_t scaled = (acc / KIRA_QUOTA_GUARD_DIV) + (int32_t)weights->bias;
+    if (scaled < 0) {
+        scaled = 0;
+    } else if (scaled > (int32_t)KIRA_QUOTA_GUARD_MAX) {
+        scaled = (int32_t)KIRA_QUOTA_GUARD_MAX;
+    }
+    return (int8_t)scaled;
+}
+
+/*
+ * Contract: kira_quota_slab_alloc
+ *   requires:   out != NULL, bytes > 0.
+ *   ensures:    rounds bytes up to a multiple of 2 MiB (KIRA_HUGEPAGE_SIZE) with no artificial
+ *               4 MiB cap, allocates via kira_huge_alloc (zero-initialized), and validates
+ *               kira_huge_truss_buf_valid postconditions. Returns 0 on success, -EINVAL on bad
+ *               args, -EOVERFLOW on size wrap, or -ENOMEM on allocation failure.
+ *   terminates: always (O(1) allocation).
+ *   effects:    allocates backing slab memory and populates *out.
+ */
+int kira_quota_slab_alloc(size_t bytes, kira_huge_buf_t *out) {
+    if (!out || bytes == 0U) {
+        return -EINVAL;
+    }
+    size_t req = (bytes < KIRA_HUGEPAGE_SIZE)
+                     ? KIRA_HUGEPAGE_SIZE
+                     : kira_huge_align_up(bytes, KIRA_HUGEPAGE_SIZE);
+    if (req == 0U) {
+        return -EOVERFLOW;
+    }
+    if (!kira_huge_alloc(req, true, out)) {
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(out, req)) {
+        kira_huge_free(out);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_quota_slab_free
+ *   requires:   buf == NULL or points to a kira_huge_buf_t populated by kira_quota_slab_alloc.
+ *   ensures:    releases slab backing via kira_huge_free and zeroes buf->ptr/mapped_len/hugepage_hint.
+ *   terminates: always (O(1) deallocation).
+ *   effects:    frees memory/unmaps region and clears *buf.
+ */
+void kira_quota_slab_free(kira_huge_buf_t *buf) {
+    kira_huge_free(buf);
+}
+
+/*
+ * Contract: kira_cgroup_quota_selftest
+ *   requires:   none.
+ *   ensures:    replays deterministic verification cases covering charge/limit-reject/return
+ *               conservation, underflow reject, overflow reject, INT8 guard normal & fail-closed
+ *               127, and 2 MiB slab alloc/free (including >4 MiB allocation). Returns 0 iff all pass.
+ *   terminates: always (bounded operations).
+ *   effects:    uses stack-local ledger and temporarily allocates/frees 2 MiB and 6 MiB slabs.
+ */
+int kira_cgroup_quota_selftest(void) {
+    const uint64_t limits[KIRA_QUOTA_LEDGER_BUCKETS] = {
+        1024ULL,
+        512ULL,
+        KIRA_CGROUP_UNLIMITED,
+        256ULL
+    };
+    kira_quota_ledger_t ledger;
+    if (kira_quota_ledger_init(&ledger, limits) != 0) {
+        return -1;
+    }
+
+    uint64_t used = 0ULL;
+
+    /* Case 1: charge / limit-reject / return conservation */
+    if (kira_quota_charge(&ledger, 0U, 400ULL, &used) != 0 || used != 400ULL) {
+        return -2;
+    }
+    if (kira_quota_charge(&ledger, 0U, 700ULL, &used) != -EDQUOT) {
+        return -3;
+    }
+    if (atomic_load_explicit(&ledger.buckets[0].used, memory_order_acquire) != 400ULL) {
+        return -4;
+    }
+    if (kira_quota_charge(&ledger, 0U, 624ULL, &used) != 0 || used != 1024ULL) {
+        return -5;
+    }
+    if (atomic_load_explicit(&ledger.buckets[0].peak, memory_order_acquire) != 1024ULL) {
+        return -6;
+    }
+    if (kira_quota_return(&ledger, 0U, 1024ULL, &used) != 0 || used != 0ULL) {
+        return -7;
+    }
+    if (atomic_load_explicit(&ledger.buckets[0].charges_ok, memory_order_acquire) != 2ULL ||
+        atomic_load_explicit(&ledger.buckets[0].charges_rej, memory_order_acquire) != 1ULL ||
+        atomic_load_explicit(&ledger.buckets[0].returns_ok, memory_order_acquire) != 1ULL) {
+        return -8;
+    }
+
+    /* Case 2: underflow reject */
+    if (kira_quota_return(&ledger, 0U, 1ULL, &used) != -ERANGE) {
+        return -9;
+    }
+    if (kira_quota_charge(&ledger, 1U, 50ULL, &used) != 0 || used != 50ULL) {
+        return -10;
+    }
+    if (kira_quota_return(&ledger, 1U, 51ULL, &used) != -ERANGE) {
+        return -11;
+    }
+    if (atomic_load_explicit(&ledger.buckets[1].used, memory_order_acquire) != 50ULL) {
+        return -12;
+    }
+    if (kira_quota_return(&ledger, 1U, 50ULL, &used) != 0 || used != 0ULL) {
+        return -13;
+    }
+
+    /* Case 3: overflow reject */
+    if (kira_quota_charge(&ledger, 2U, UINT64_MAX, &used) != 0 || used != UINT64_MAX) {
+        return -14;
+    }
+    if (kira_quota_charge(&ledger, 2U, 1ULL, &used) != -EOVERFLOW) {
+        return -15;
+    }
+    if (atomic_load_explicit(&ledger.buckets[2].used, memory_order_acquire) != UINT64_MAX) {
+        return -16;
+    }
+    if (kira_quota_return(&ledger, 2U, UINT64_MAX, &used) != 0 || used != 0ULL) {
+        return -17;
+    }
+
+    /* Case 4: zero-float INT8 guard normal & fail-closed 127 */
+    kira_guard_weights_t w;
+    memset(&w, 0, sizeof(w));
+    w.w[0] = 64;
+    w.w[1] = 64;
+    w.bias = 10;
+    w.threshold = 80;
+
+    kira_guard_sample_t s;
+    memset(&s, 0, sizeof(s));
+    s.feat[0] = 100;
+    s.feat[1] = 100;
+    s.valid = true;
+
+    int8_t score = kira_cgroup_eval_guard(&w, &s);
+    if (score < 0 || score > KIRA_QUOTA_GUARD_MAX || score != 110) {
+        return -18;
+    }
+
+    s.valid = false;
+    if (kira_cgroup_eval_guard(&w, &s) != KIRA_QUOTA_GUARD_FAIL) {
+        return -19;
+    }
+    s.valid = true;
+    s.feat[0] = 127;
+    if (kira_cgroup_eval_guard(&w, &s) != KIRA_QUOTA_GUARD_FAIL) {
+        return -20;
+    }
+    s.feat[0] = 100;
+    w.w[0] = 127;
+    if (kira_cgroup_eval_guard(&w, &s) != KIRA_QUOTA_GUARD_FAIL) {
+        return -21;
+    }
+    if (kira_cgroup_eval_guard(NULL, &s) != KIRA_QUOTA_GUARD_FAIL ||
+        kira_cgroup_eval_guard(&w, NULL) != KIRA_QUOTA_GUARD_FAIL) {
+        return -22;
+    }
+
+    /* Case 5: 2 MiB slab alloc/free & >4 MiB no-cap check */
+    kira_huge_buf_t slab2;
+    memset(&slab2, 0, sizeof(slab2));
+    if (kira_quota_slab_alloc(0U, &slab2) != -EINVAL) {
+        return -23;
+    }
+    if (kira_quota_slab_alloc(KIRA_HUGEPAGE_SIZE, &slab2) != 0) {
+        return -24;
+    }
+    if (slab2.ptr == NULL || !kira_huge_truss_buf_valid(&slab2, KIRA_HUGEPAGE_SIZE)) {
+        kira_quota_slab_free(&slab2);
+        return -25;
+    }
+    volatile uint8_t *p2 = (volatile uint8_t *)slab2.ptr;
+    p2[0] = 0xA5U;
+    p2[KIRA_HUGEPAGE_SIZE - 1U] = 0x5AU;
+    if (p2[0] != 0xA5U || p2[KIRA_HUGEPAGE_SIZE - 1U] != 0x5AU) {
+        kira_quota_slab_free(&slab2);
+        return -26;
+    }
+    kira_quota_slab_free(&slab2);
+    if (slab2.ptr != NULL || slab2.mapped_len != 0U) {
+        return -27;
+    }
+
+    kira_huge_buf_t slab6;
+    memset(&slab6, 0, sizeof(slab6));
+    size_t req6 = 6U * 1024U * 1024U;
+    if (kira_quota_slab_alloc(req6, &slab6) != 0) {
+        return -28;
+    }
+    if (!kira_huge_truss_buf_valid(&slab6, req6)) {
+        kira_quota_slab_free(&slab6);
+        return -29;
+    }
+    kira_quota_slab_free(&slab6);
+    if (slab6.ptr != NULL || slab6.mapped_len != 0U) {
+        return -30;
+    }
+
     return 0;
 }

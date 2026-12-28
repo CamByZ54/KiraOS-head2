@@ -2767,6 +2767,430 @@ static int kira_l3_ioport_v2_complete_and_post(kira_l3_ioport_v2_t *port,
     return KIRA_UNP_OK;
 }
 
+/* ============================================================================
+ * Generation-Tagged Zero-Copy MDL Pin & Probe Table (65,536 * 32 B = 2 MiB)
+ * ============================================================================ */
+
+#define KIRA_L3_MDL_TABLE_MAGIC   0x4B4D444Cu  /* "KMDL" */
+#define KIRA_L3_MDL_SLOT_COUNT    65536u
+#define KIRA_L3_MDL_SLOT_MASK     (KIRA_L3_MDL_SLOT_COUNT - 1u)
+#define KIRA_L3_MDL_TABLE_BYTES   ((size_t)KIRA_L3_MDL_SLOT_COUNT * 32u)
+
+#define KIRA_L3_MDL_F_READ        (1u << 0)
+#define KIRA_L3_MDL_F_WRITE       (1u << 1)
+#define KIRA_L3_MDL_F_EXEC        (1u << 2)
+#define KIRA_L3_MDL_F_RW_MASK     (KIRA_L3_MDL_F_READ | KIRA_L3_MDL_F_WRITE)
+
+#define KIRA_L3_MDL_ST_FREE       0u
+#define KIRA_L3_MDL_ST_PINNING    1u
+#define KIRA_L3_MDL_ST_PINNED     2u
+
+#define KIRA_L3_MDL_GEN_SHIFT     32u
+#define KIRA_L3_MDL_FLAGS_SHIFT   16u
+#define KIRA_L3_MDL_SLOT_SHIFT    16u
+#define KIRA_L3_MDL_LOW_MASK      0xFFFFULL
+
+typedef uint64_t kira_l3_mdl_token_t;
+
+typedef struct kira_l3_mdl_slot {
+    _Atomic uint64_t state_gen;  /* [63:32]=gen, [31:16]=flags, [15:0]=state */
+    uint64_t         buf_addr;   /* pinned virtual base address */
+    uint64_t         buf_len;    /* pinned byte length (> 0) */
+    uint64_t         owner_ctx;  /* caller correlation tag */
+} kira_l3_mdl_slot_t;
+
+_Static_assert(sizeof(kira_l3_mdl_slot_t) == 32u,
+               "kira_l3_mdl_slot_t must be exactly 32 bytes");
+_Static_assert(KIRA_L3_MDL_TABLE_BYTES == KIRA_HUGEPAGE_SIZE,
+               "kira_l3_mdl_table_t slot array must equal 2 MiB");
+
+typedef struct kira_l3_mdl_table {
+    uint32_t         magic;
+    uint32_t         slot_count;
+    kira_huge_buf_t  slots_buf;
+    _Atomic uint32_t table_gen;
+    _Atomic bool     removing;
+    _Atomic uint32_t pinned_count;
+    _Atomic uint32_t cursor;
+    _Atomic uint64_t pinned_bytes;
+    _Atomic uint64_t pin_total;
+    _Atomic uint64_t unlock_total;
+    _Atomic uint64_t exec_reject_total;
+    _Atomic uint64_t stale_reject_total;
+    _Atomic uint64_t double_unlock_total;
+} kira_l3_mdl_table_t;
+
+_Static_assert(sizeof(kira_l3_mdl_table_t) < 65536u,
+               "kira_l3_mdl_table_t must stay below 64 KiB stack frame limit");
+
+static inline uint64_t kira_l3_mdl_pack_sg(uint32_t gen, uint32_t flags, uint32_t state) {
+    return ((uint64_t)gen << KIRA_L3_MDL_GEN_SHIFT) |
+           (((uint64_t)flags & KIRA_L3_MDL_LOW_MASK) << KIRA_L3_MDL_FLAGS_SHIFT) |
+           ((uint64_t)state & KIRA_L3_MDL_LOW_MASK);
+}
+
+static inline kira_l3_mdl_token_t kira_l3_mdl_pack_token(uint32_t slot_gen,
+                                                         uint32_t slot_idx,
+                                                         uint32_t table_gen) {
+    return ((uint64_t)slot_gen << KIRA_L3_MDL_GEN_SHIFT) |
+           (((uint64_t)slot_idx & KIRA_L3_MDL_LOW_MASK) << KIRA_L3_MDL_SLOT_SHIFT) |
+           ((uint64_t)table_gen & KIRA_L3_MDL_LOW_MASK);
+}
+
+static inline uint32_t kira_l3_mdl_next_gen(uint32_t prev) {
+    uint32_t next = prev + 1u;
+    return (next == 0u) ? 1u : next;
+}
+
+static inline bool kira_l3_mdl_table_is_valid(const kira_l3_mdl_table_t *tbl) {
+    if (tbl == NULL || tbl->magic != KIRA_L3_MDL_TABLE_MAGIC ||
+        tbl->slot_count != KIRA_L3_MDL_SLOT_COUNT) {
+        return false;
+    }
+    uint32_t tgen = atomic_load_explicit(&tbl->table_gen, memory_order_acquire);
+    if (tgen == 0u || tgen > (uint32_t)KIRA_L3_MDL_LOW_MASK) {
+        return false;
+    }
+    return kira_huge_truss_buf_valid(&tbl->slots_buf, KIRA_L3_MDL_TABLE_BYTES);
+}
+
+/*
+ * Contract: kira_l3_mdl_table_init
+ *   requires:   tbl points to writable caller-owned kira_l3_mdl_table_t storage, or NULL.
+ *   ensures:    allocates 65,536 * 32 B (2 MiB) zero-initialized MDL slot backing via
+ *               kira_huge_alloc, validates backing range/alignment, assigns a non-zero
+ *               16-bit table_gen (incremented across re-init), and sets pinned_count = 0.
+ *               Returns KIRA_UNP_ERR_INVAL if tbl == NULL or allocation fails.
+ *   terminates: always, in O(1) allocation time.
+ *   effects:    mutates *tbl; allocates 2 MiB backing buffer via kira_huge_alloc.
+ */
+static int kira_l3_mdl_table_init(kira_l3_mdl_table_t *tbl) {
+    if (tbl == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t next_tgen = 1u;
+    if (tbl->magic == KIRA_L3_MDL_TABLE_MAGIC) {
+        uint32_t prev = atomic_load_explicit(&tbl->table_gen, memory_order_relaxed);
+        next_tgen = (prev + 1u) & (uint32_t)KIRA_L3_MDL_LOW_MASK;
+        if (next_tgen == 0u) {
+            next_tgen = 1u;
+        }
+        kira_huge_free(&tbl->slots_buf);
+    }
+    memset(tbl, 0, sizeof(*tbl));
+    if (!kira_huge_alloc(KIRA_L3_MDL_TABLE_BYTES, true, &tbl->slots_buf)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&tbl->slots_buf, KIRA_L3_MDL_TABLE_BYTES)) {
+        kira_huge_free(&tbl->slots_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+    tbl->magic = KIRA_L3_MDL_TABLE_MAGIC;
+    tbl->slot_count = KIRA_L3_MDL_SLOT_COUNT;
+    atomic_init(&tbl->table_gen, next_tgen);
+    atomic_init(&tbl->removing, false);
+    atomic_init(&tbl->pinned_count, 0u);
+    atomic_init(&tbl->cursor, 0u);
+    atomic_init(&tbl->pinned_bytes, 0ULL);
+    atomic_init(&tbl->pin_total, 0ULL);
+    atomic_init(&tbl->unlock_total, 0ULL);
+    atomic_init(&tbl->exec_reject_total, 0ULL);
+    atomic_init(&tbl->stale_reject_total, 0ULL);
+    atomic_init(&tbl->double_unlock_total, 0ULL);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_mdl_table_destroy
+ *   requires:   tbl may be NULL or initialized.
+ *   ensures:    marks removing = true, releases 2 MiB backing buffer via kira_huge_free,
+ *               and zeroes *tbl.
+ *   terminates: always, in O(1) time.
+ *   effects:    frees tbl->slots_buf and clears *tbl.
+ */
+static void kira_l3_mdl_table_destroy(kira_l3_mdl_table_t *tbl) {
+    if (tbl == NULL) {
+        return;
+    }
+    if (tbl->magic == KIRA_L3_MDL_TABLE_MAGIC) {
+        atomic_store_explicit(&tbl->removing, true, memory_order_release);
+    }
+    kira_huge_free(&tbl->slots_buf);
+    memset(tbl, 0, sizeof(*tbl));
+}
+
+/*
+ * Contract: kira_l3_mdl_probe_and_pin
+ *   requires:   kira_l3_mdl_table_is_valid(tbl), kira_huge_truss_range_valid(buf, len),
+ *               access_flags != 0 with only W^X read/write bits (no KIRA_L3_MDL_F_EXEC),
+ *               out_token != NULL.
+ *   ensures:    clears *out_token on entry; rejects NULL/invalid range, teardown, or any
+ *               EXEC/unknown flag without pinning; otherwise claims one free slot via
+ *               CAS with a bumped non-zero generation, stores (buf, len, owner_ctx),
+ *               publishes ST_PINNED with release ordering, updates pinned counters, and
+ *               writes a non-zero (slot_gen, slot_idx, table_gen) token to *out_token.
+ *   terminates: always, scanning at most KIRA_L3_MDL_SLOT_COUNT (65,536) slots.
+ *   effects:    mutates one MDL slot and atomic table counters; writes *out_token.
+ */
+static int kira_l3_mdl_probe_and_pin(kira_l3_mdl_table_t *tbl,
+                                     const void *buf,
+                                     size_t len,
+                                     uint32_t access_flags,
+                                     uint64_t owner_ctx,
+                                     kira_l3_mdl_token_t *out_token) {
+    if (out_token != NULL) {
+        *out_token = 0ULL;
+    }
+    if (!kira_l3_mdl_table_is_valid(tbl) || out_token == NULL ||
+        !kira_huge_truss_range_valid(buf, len)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&tbl->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+    if ((access_flags & KIRA_L3_MDL_F_EXEC) != 0u) {
+        atomic_fetch_add_explicit(&tbl->exec_reject_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (access_flags == 0u || (access_flags & ~KIRA_L3_MDL_F_RW_MASK) != 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    kira_l3_mdl_slot_t *slots = (kira_l3_mdl_slot_t *)tbl->slots_buf.ptr;
+    uint32_t start = atomic_fetch_add_explicit(&tbl->cursor, 1u, memory_order_relaxed);
+    uint32_t tgen = atomic_load_explicit(&tbl->table_gen, memory_order_acquire);
+
+    for (uint32_t i = 0u; i < KIRA_L3_MDL_SLOT_COUNT; i++) {
+        uint32_t idx = (start + i) & KIRA_L3_MDL_SLOT_MASK;
+        kira_l3_mdl_slot_t *slot = &slots[idx];
+        uint64_t cur = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+        uint32_t cur_st = (uint32_t)(cur & KIRA_L3_MDL_LOW_MASK);
+        if (cur_st != KIRA_L3_MDL_ST_FREE) {
+            continue;
+        }
+        uint32_t cur_gen = (uint32_t)(cur >> KIRA_L3_MDL_GEN_SHIFT);
+        uint32_t next_gen = kira_l3_mdl_next_gen(cur_gen);
+        uint64_t claim = kira_l3_mdl_pack_sg(next_gen, 0u, KIRA_L3_MDL_ST_PINNING);
+        if (atomic_compare_exchange_strong_explicit(
+                &slot->state_gen, &cur, claim,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            if (atomic_load_explicit(&tbl->removing, memory_order_acquire)) {
+                atomic_store_explicit(
+                    &slot->state_gen,
+                    kira_l3_mdl_pack_sg(next_gen, 0u, KIRA_L3_MDL_ST_FREE),
+                    memory_order_release);
+                return KIRA_UNP_ERR_REMOVING;
+            }
+            slot->buf_addr = (uint64_t)(uintptr_t)buf;
+            slot->buf_len = (uint64_t)len;
+            slot->owner_ctx = owner_ctx;
+            atomic_store_explicit(
+                &slot->state_gen,
+                kira_l3_mdl_pack_sg(next_gen, access_flags, KIRA_L3_MDL_ST_PINNED),
+                memory_order_release);
+            kira_l3_atomic_inc_sat_u32(&tbl->pinned_count);
+            atomic_fetch_add_explicit(&tbl->pinned_bytes, (uint64_t)len,
+                                      memory_order_relaxed);
+            atomic_fetch_add_explicit(&tbl->pin_total, 1ULL, memory_order_relaxed);
+            *out_token = kira_l3_mdl_pack_token(next_gen, idx, tgen);
+            return KIRA_UNP_OK;
+        }
+    }
+    return KIRA_UNP_ERR_FULL;
+}
+
+/*
+ * Contract: kira_l3_mdl_unlock
+ *   requires:   kira_l3_mdl_table_is_valid(tbl), token != 0ULL.
+ *   ensures:    validates table_gen and slot generation; rejects stale generations with
+ *               KIRA_UNP_ERR_STALE and already-unlocked or double-unlock attempts with
+ *               KIRA_UNP_ERR_DONE; transitions ST_PINNED -> ST_PINNING via exactly-once
+ *               CAS, clears slot payload fields, publishes ST_FREE with release ordering,
+ *               and decrements pinned_count/pinned_bytes.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates the target MDL slot and atomic table counters.
+ */
+static int kira_l3_mdl_unlock(kira_l3_mdl_table_t *tbl, kira_l3_mdl_token_t token) {
+    if (!kira_l3_mdl_table_is_valid(tbl) || token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_tgen = (uint32_t)(token & KIRA_L3_MDL_LOW_MASK);
+    uint32_t tok_idx = (uint32_t)((token >> KIRA_L3_MDL_SLOT_SHIFT) & KIRA_L3_MDL_LOW_MASK);
+    uint32_t tok_gen = (uint32_t)(token >> KIRA_L3_MDL_GEN_SHIFT);
+    if (tok_gen == 0u ||
+        tok_tgen != atomic_load_explicit(&tbl->table_gen, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&tbl->stale_reject_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_STALE;
+    }
+
+    kira_l3_mdl_slot_t *slots = (kira_l3_mdl_slot_t *)tbl->slots_buf.ptr;
+    kira_l3_mdl_slot_t *slot = &slots[tok_idx];
+    uint64_t cur = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_gen = (uint32_t)(cur >> KIRA_L3_MDL_GEN_SHIFT);
+    uint32_t cur_st = (uint32_t)(cur & KIRA_L3_MDL_LOW_MASK);
+    if (cur_gen != tok_gen) {
+        atomic_fetch_add_explicit(&tbl->stale_reject_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_STALE;
+    }
+    if (cur_st != KIRA_L3_MDL_ST_PINNED) {
+        atomic_fetch_add_explicit(&tbl->double_unlock_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_DONE;
+    }
+
+    uint64_t unlocking = kira_l3_mdl_pack_sg(tok_gen, 0u, KIRA_L3_MDL_ST_PINNING);
+    if (!atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur, unlocking,
+            memory_order_acq_rel, memory_order_acquire)) {
+        uint32_t after_gen = (uint32_t)(cur >> KIRA_L3_MDL_GEN_SHIFT);
+        if (after_gen != tok_gen) {
+            atomic_fetch_add_explicit(&tbl->stale_reject_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_ERR_STALE;
+        }
+        atomic_fetch_add_explicit(&tbl->double_unlock_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_DONE;
+    }
+
+    uint64_t len = slot->buf_len;
+    slot->buf_addr = 0ULL;
+    slot->buf_len = 0ULL;
+    slot->owner_ctx = 0ULL;
+    atomic_store_explicit(
+        &slot->state_gen,
+        kira_l3_mdl_pack_sg(tok_gen, 0u, KIRA_L3_MDL_ST_FREE),
+        memory_order_release);
+
+    kira_l3_atomic_dec_sat_u32(&tbl->pinned_count);
+    uint64_t pb = atomic_load_explicit(&tbl->pinned_bytes, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = (len >= pb) ? 0ULL : (pb - len);
+        if (atomic_compare_exchange_weak_explicit(
+                &tbl->pinned_bytes, &pb, next,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+    }
+    atomic_fetch_add_explicit(&tbl->unlock_total, 1ULL, memory_order_relaxed);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_mdl_token_is_pinned
+ *   requires:   tbl may be NULL; token is any uint64_t; min_bytes in [0, UINT64_MAX].
+ *   ensures:    returns true iff tbl is valid and not removing, token matches active
+ *               (table_gen, slot_idx, slot_gen), slot is ST_PINNED with W^X RW-only
+ *               flags (no EXEC), buf_addr != 0, and buf_len >= min_bytes.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure read-only atomic inspection).
+ */
+static bool kira_l3_mdl_token_is_pinned(const kira_l3_mdl_table_t *tbl,
+                                        kira_l3_mdl_token_t token,
+                                        uint64_t min_bytes) {
+    if (!kira_l3_mdl_table_is_valid(tbl) || token == 0ULL) {
+        return false;
+    }
+    if (atomic_load_explicit(&tbl->removing, memory_order_acquire)) {
+        return false;
+    }
+    uint32_t tok_tgen = (uint32_t)(token & KIRA_L3_MDL_LOW_MASK);
+    uint32_t tok_idx = (uint32_t)((token >> KIRA_L3_MDL_SLOT_SHIFT) & KIRA_L3_MDL_LOW_MASK);
+    uint32_t tok_gen = (uint32_t)(token >> KIRA_L3_MDL_GEN_SHIFT);
+    if (tok_gen == 0u ||
+        tok_tgen != atomic_load_explicit(&tbl->table_gen, memory_order_acquire)) {
+        return false;
+    }
+
+    const kira_l3_mdl_slot_t *slots = (const kira_l3_mdl_slot_t *)tbl->slots_buf.ptr;
+    const kira_l3_mdl_slot_t *slot = &slots[tok_idx];
+    uint64_t cur = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_gen = (uint32_t)(cur >> KIRA_L3_MDL_GEN_SHIFT);
+    uint32_t cur_flags = (uint32_t)((cur >> KIRA_L3_MDL_FLAGS_SHIFT) & KIRA_L3_MDL_LOW_MASK);
+    uint32_t cur_st = (uint32_t)(cur & KIRA_L3_MDL_LOW_MASK);
+    if (cur_gen != tok_gen || cur_st != KIRA_L3_MDL_ST_PINNED) {
+        return false;
+    }
+    if ((cur_flags & KIRA_L3_MDL_F_EXEC) != 0u ||
+        (cur_flags & KIRA_L3_MDL_F_RW_MASK) == 0u) {
+        return false;
+    }
+    if (slot->buf_addr == 0ULL || slot->buf_len < min_bytes) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_l3_mdl_pressure_guard_i8
+ *   requires:   tbl may be NULL or uninitialized (fails closed to 127).
+ *   ensures:    returns 0-float INT8 Q7 pressure in [0..126] proportional to
+ *               pinned_count / 65536, or 127 fail-closed when tbl is invalid,
+ *               removing, saturated (pinned_count >= slot_count), or corrupted.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
+static int8_t kira_l3_mdl_pressure_guard_i8(const kira_l3_mdl_table_t *tbl) {
+    if (!kira_l3_mdl_table_is_valid(tbl)) {
+        return (int8_t)127;
+    }
+    if (atomic_load_explicit(&tbl->removing, memory_order_acquire)) {
+        return (int8_t)127;
+    }
+    uint32_t pinned = atomic_load_explicit(&tbl->pinned_count, memory_order_acquire);
+    if (pinned >= KIRA_L3_MDL_SLOT_COUNT) {
+        return (int8_t)127;
+    }
+    uint64_t q7 = ((uint64_t)pinned * 127ULL) / (uint64_t)KIRA_L3_MDL_SLOT_COUNT;
+    if (q7 > 126ULL) {
+        q7 = 126ULL;
+    }
+    return (int8_t)q7;
+}
+
+/*
+ * Contract: kira_l3_ioport_v2_complete_and_post_mdl
+ *   requires:   kira_l3_ioport_v2_is_valid(port), kira_l3_csq_arena_is_valid(arena),
+ *               token != 0ULL; if mdl_token != 0ULL, mdl_tbl must be valid.
+ *   ensures:    never trusts caller-supplied bare bool zero_copy; permits NPFS byte
+ *               quota bypass iff mdl_token != 0ULL AND verifies as an actively pinned
+ *               W^X RW-only (slot, generation) entry covering result bytes. Invalid or
+ *               stale non-zero mdl_token fails closed with KIRA_UNP_ERR_STALE (or
+ *               KIRA_UNP_ERR_INVAL if mdl_tbl == NULL) without mutating quota or arena.
+ *               Zero mdl_token enforces normal quota charging.
+ *   terminates: always (bounded by enqueue_raw CAS spin limit).
+ *   effects:    mutates arena slot/inflight, port quota, and port CQE ring.
+ */
+static int kira_l3_ioport_v2_complete_and_post_mdl(kira_l3_ioport_v2_t *port,
+                                                   kira_l3_csq_arena_t *arena,
+                                                   kira_l3_mdl_table_t *mdl_tbl,
+                                                   kira_l3_cancel_token_t token,
+                                                   kira_l3_mdl_token_t mdl_token,
+                                                   int32_t result,
+                                                   bool is_cancel,
+                                                   uint64_t sem_point) {
+    if (!kira_l3_ioport_v2_is_valid(port) ||
+        !kira_l3_csq_arena_is_valid(arena) ||
+        token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    bool verified_zc = false;
+    if (mdl_token != 0ULL) {
+        if (!kira_l3_mdl_table_is_valid(mdl_tbl)) {
+            return KIRA_UNP_ERR_INVAL;
+        }
+        uint64_t req_bytes = (!is_cancel && result > 0) ? (uint64_t)result : 0ULL;
+        if (!kira_l3_mdl_token_is_pinned(mdl_tbl, mdl_token, req_bytes)) {
+            atomic_fetch_add_explicit(&mdl_tbl->stale_reject_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_ERR_STALE;
+        }
+        verified_zc = true;
+    }
+
+    return kira_l3_ioport_v2_complete_and_post(
+        port, arena, token, result, is_cancel, verified_zc, sem_point);
+}
+
 /*
  * Contract: kira_l3_ioport_v2_drain_batch
  *   requires:   kira_l3_ioport_v2_is_valid(port), out_cqes != NULL (max_cqes
@@ -3755,6 +4179,116 @@ int kira_unp_selftest(void) {
 
     kira_l3_ioport_v2_destroy(&port2, &arena);
     kira_l3_csq_arena_destroy(&arena);
+
+    /* 21. Generation-tagged 2 MiB MDL Pin & Probe Table (6 replayable checks) */
+    kira_l3_mdl_table_t mdl_tbl;
+    uint8_t mdl_buf[8192];
+    memset(mdl_buf, 0x5Au, sizeof(mdl_buf));
+    kira_l3_mdl_token_t mdl_tok = 0ULL;
+    kira_l3_mdl_token_t mdl_tok_old = 0ULL;
+
+    /* 21a. Init / destroy & NULL guards */
+    if (kira_l3_mdl_table_init(NULL) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_mdl_table_init(&mdl_tbl) != KIRA_UNP_OK ||
+        mdl_tbl.slot_count != KIRA_L3_MDL_SLOT_COUNT ||
+        !kira_huge_truss_buf_valid(&mdl_tbl.slots_buf, KIRA_L3_MDL_TABLE_BYTES) ||
+        kira_l3_mdl_pressure_guard_i8(&mdl_tbl) != 0) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -89;
+    }
+
+    /* 21b. W^X EXEC-flag reject (and zero/invalid flags reject) */
+    if (kira_l3_mdl_probe_and_pin(&mdl_tbl, mdl_buf, sizeof(mdl_buf),
+                                  KIRA_L3_MDL_F_EXEC, 0xC001ULL, &mdl_tok) != KIRA_UNP_ERR_INVAL ||
+        mdl_tok != 0ULL ||
+        kira_l3_mdl_probe_and_pin(&mdl_tbl, mdl_buf, sizeof(mdl_buf),
+                                  KIRA_L3_MDL_F_READ | KIRA_L3_MDL_F_EXEC, 0xC002ULL, &mdl_tok) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_mdl_probe_and_pin(&mdl_tbl, mdl_buf, sizeof(mdl_buf),
+                                  0u, 0xC003ULL, &mdl_tok) != KIRA_UNP_ERR_INVAL ||
+        atomic_load_explicit(&mdl_tbl.exec_reject_total, memory_order_relaxed) != 2ULL ||
+        atomic_load_explicit(&mdl_tbl.pinned_count, memory_order_relaxed) != 0u) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -90;
+    }
+
+    /* 21c. Pin, double-unlock reject */
+    if (kira_l3_mdl_probe_and_pin(&mdl_tbl, mdl_buf, sizeof(mdl_buf),
+                                  KIRA_L3_MDL_F_READ | KIRA_L3_MDL_F_WRITE,
+                                  0xC004ULL, &mdl_tok) != KIRA_UNP_OK ||
+        mdl_tok == 0ULL ||
+        atomic_load_explicit(&mdl_tbl.pinned_count, memory_order_relaxed) != 1u ||
+        kira_l3_mdl_unlock(&mdl_tbl, mdl_tok) != KIRA_UNP_OK ||
+        atomic_load_explicit(&mdl_tbl.pinned_count, memory_order_relaxed) != 0u ||
+        kira_l3_mdl_unlock(&mdl_tbl, mdl_tok) != KIRA_UNP_ERR_DONE ||
+        atomic_load_explicit(&mdl_tbl.double_unlock_total, memory_order_relaxed) != 1ULL) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -91;
+    }
+
+    /* 21d. Stale generation reject across slot reuse and table re-init */
+    mdl_tok_old = mdl_tok;
+    if (kira_l3_mdl_table_init(&mdl_tbl) != KIRA_UNP_OK ||
+        kira_l3_mdl_unlock(&mdl_tbl, mdl_tok_old) != KIRA_UNP_ERR_STALE ||
+        atomic_load_explicit(&mdl_tbl.stale_reject_total, memory_order_relaxed) != 1ULL) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -92;
+    }
+
+    /* 21e. Quota-bypass reject without valid MDL token; allow with pinned token */
+    if (kira_l3_ioport_v2_init(&port2, KIRA_L3_IOPORT_MIN_CAP, 2u, 4096ULL) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_init(&arena) != KIRA_UNP_OK) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        kira_l3_ioport_v2_destroy(&port2, NULL);
+        return -93;
+    }
+    kira_l3_cancel_token_t mdl_io1 = 0ULL;
+    kira_l3_cancel_token_t mdl_io2 = 0ULL;
+    if (kira_l3_csq_arena_insert(&arena, 0xD001ULL, 8192u, 0u, &mdl_io1) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_insert(&arena, 0xD002ULL, 8192u, 0u, &mdl_io2) != KIRA_UNP_OK ||
+        /* No MDL token -> cannot bypass 4096 B quota with 8192 B completion */
+        kira_l3_ioport_v2_complete_and_post_mdl(&port2, &arena, &mdl_tbl,
+                                                mdl_io1, 0ULL, 8192, false, 100ULL) != KIRA_UNP_ERR_FULL ||
+        /* Stale MDL token -> rejected fail-closed */
+        kira_l3_ioport_v2_complete_and_post_mdl(&port2, &arena, &mdl_tbl,
+                                                mdl_io1, mdl_tok_old, 8192, false, 101ULL) != KIRA_UNP_ERR_STALE ||
+        /* Valid pinned RW MDL token -> zero-copy quota bypass permitted */
+        kira_l3_mdl_probe_and_pin(&mdl_tbl, mdl_buf, sizeof(mdl_buf),
+                                  KIRA_L3_MDL_F_READ | KIRA_L3_MDL_F_WRITE,
+                                  0xD002ULL, &mdl_tok) != KIRA_UNP_OK ||
+        kira_l3_ioport_v2_complete_and_post_mdl(&port2, &arena, &mdl_tbl,
+                                                mdl_io2, mdl_tok, 8192, false, 102ULL) != KIRA_UNP_OK ||
+        atomic_load_explicit(&port2.zc_bypass_total, memory_order_relaxed) != 1ULL ||
+        atomic_load_explicit(&port2.quota_used_bytes, memory_order_relaxed) != 0ULL) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -94;
+    }
+    kira_l3_ioport_v2_destroy(&port2, &arena);
+    kira_l3_csq_arena_destroy(&arena);
+
+    /* 21f. INT8 pressure guard fail-closed (NULL, saturated, removing) */
+    int8_t p_active = kira_l3_mdl_pressure_guard_i8(&mdl_tbl);
+    if (kira_l3_mdl_pressure_guard_i8(NULL) != 127 ||
+        p_active < 0 || p_active > 126) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -95;
+    }
+    atomic_store_explicit(&mdl_tbl.pinned_count, KIRA_L3_MDL_SLOT_COUNT, memory_order_relaxed);
+    if (kira_l3_mdl_pressure_guard_i8(&mdl_tbl) != 127) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -96;
+    }
+    atomic_store_explicit(&mdl_tbl.pinned_count, 1u, memory_order_relaxed);
+    atomic_store_explicit(&mdl_tbl.removing, true, memory_order_release);
+    if (kira_l3_mdl_pressure_guard_i8(&mdl_tbl) != 127) {
+        kira_l3_mdl_table_destroy(&mdl_tbl);
+        return -97;
+    }
+    kira_l3_mdl_table_destroy(&mdl_tbl);
+    if (kira_l3_mdl_pressure_guard_i8(&mdl_tbl) != 127) {
+        return -98;
+    }
 
     return KIRA_UNP_OK;
 }

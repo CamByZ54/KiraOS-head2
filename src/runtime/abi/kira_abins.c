@@ -1287,6 +1287,7 @@ int kira_abins_layer3_selftest(void) {
  */
 static int kira_abins_l3_proof_selftest(void);
 static int kira_abins_thunk_selftest(void);
+int kira_abins_subsys_selftest(void);
 
 int kira_abins_selftest(void) {
     /* 1. SipHash-2-4 official reference test vectors (len=0 and len=15) */
@@ -1510,6 +1511,10 @@ int kira_abins_selftest(void) {
 
     if (kira_abins_thunk_selftest() != 0) {
         return 36;
+    }
+
+    if (kira_abins_subsys_selftest() != 0) {
+        return 37;
     }
 
     return kira_abins_layer3_selftest();
@@ -2012,4 +2017,541 @@ static int kira_abins_thunk_selftest(void) {
 
     return 0;
 }
+
+/* =========================================================================
+ * Exported Subsystem Dispatch & Capture-Buffer Boundary Gate
+ * Pure ISO C11, 0-float INT8 guard, no 4 MiB cap, < 64 KiB stack frames.
+ * ========================================================================= */
+
+#define KIRA_ABINS_API_WIN_MAGIC      0x4B415731u /* "KAW1" */
+#define KIRA_ABINS_CAP_BUF_MAGIC      0x4B434255464D4150ULL /* "KCBUFMAP" */
+#define KIRA_ABINS_SUBSYS_PROOF_MAGIC 0x4B535031u /* "KSP1" */
+#define KIRA_ABINS_SUBSYS_PROOF_VER   1u
+
+#define KIRA_ABINS_SUBSYS_FLAG_NONE   0u
+#define KIRA_ABINS_SUBSYS_FLAG_ALL    0u
+
+#define KIRA_ABINS_SUBSYS_LOAD_WARN_Q7    96
+#define KIRA_ABINS_SUBSYS_LOAD_LOCKOUT_Q7 120
+
+typedef struct kira_abins_api_window {
+    uint32_t magic;
+    uint32_t server_idx;
+    uint32_t api_base;
+    uint32_t api_limit;
+    uint32_t flags;
+    uint32_t reserved;
+} kira_abins_api_window_t;
+
+typedef struct kira_abins_cap_buf {
+    uint64_t        magic;
+    uintptr_t       base_addr;
+    size_t          length;
+    size_t          header_bytes;
+    uint64_t        expected_seq;
+    uint64_t        last_ack_seq;
+    uint32_t        owner_ns;
+    uint32_t        flags;
+    uint64_t        generation;
+    kira_huge_buf_t huge_backing;
+} kira_abins_cap_buf_t;
+
+typedef struct kira_abins_subsys_req {
+    uint32_t  caller_ns;
+    uint32_t  target_ns;
+    uint32_t  api_num;
+    uint32_t  server_idx;
+    uint64_t  client_seq;
+    uintptr_t buf_ptr;
+    size_t    buf_len;
+    size_t    elem_align;
+    uint32_t  req_flags;
+    int8_t    load_q7;
+    uint8_t   pad[3];
+} kira_abins_subsys_req_t;
+
+typedef struct kira_abins_subsys_proof {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t caller_ns;
+    uint16_t target_ns;
+    int8_t   guard_score_i8;
+    uint8_t  huge_backed;
+    uint32_t api_num;
+    uint32_t server_idx;
+    int32_t  status;
+    uint64_t client_seq;
+    uint64_t cap_offset;
+    uint64_t buf_len;
+    uint64_t prev_siphash;
+    uint64_t chain_siphash;
+} kira_abins_subsys_proof_t;
+
+_Static_assert(sizeof(kira_abins_api_window_t) == 24u,
+               "kira_abins_api_window_t must be exactly 24 bytes");
+_Static_assert(sizeof(kira_abins_cap_buf_t) == 88u,
+               "kira_abins_cap_buf_t must be exactly 88 bytes");
+_Static_assert(sizeof(kira_abins_subsys_req_t) == 56u,
+               "kira_abins_subsys_req_t must be exactly 56 bytes");
+_Static_assert(sizeof(kira_abins_subsys_proof_t) == 64u,
+               "kira_abins_subsys_proof_t must be exactly 64 bytes");
+_Static_assert(sizeof(kira_abins_ctx_t) + sizeof(kira_abins_api_window_t) +
+                   sizeof(kira_abins_cap_buf_t) + sizeof(kira_abins_subsys_req_t) +
+                   sizeof(kira_abins_subsys_proof_t) < 65536u,
+               "combined subsystem dispatch structs must stay below 64 KiB stack limit");
+
+/*
+ * Contract: kira_abins_validate_cap_span
+ *   requires:   cap is NULL or points to a naturally aligned kira_abins_cap_buf_t;
+ *               out_offset is NULL or writable for sizeof(size_t).
+ *   ensures:    returns KIRA_ABINS_OK iff cap carries KIRA_ABINS_CAP_BUF_MAGIC,
+ *               [base_addr, base_addr + length) does not wrap, header_bytes <= length,
+ *               buf_ptr >= base_addr + header_bytes (no underflow below CaptureBuffer
+ *               or header prefix), buf_ptr <= base_addr + length,
+ *               buf_len <= length - (buf_ptr - base_addr) (subtraction-form end-of-span),
+ *               and elem_align (when non-zero) is a power of two dividing buf_ptr.
+ *               Writes (buf_ptr - base_addr) to *out_offset iff non-NULL and OK.
+ *   terminates: always, in O(1).
+ *   effects:    mutates *out_offset (if non-NULL) on KIRA_ABINS_OK only.
+ */
+int kira_abins_validate_cap_span(const kira_abins_cap_buf_t *cap,
+                                 uintptr_t buf_ptr,
+                                 size_t buf_len,
+                                 size_t elem_align,
+                                 size_t *out_offset) {
+    if (!abins_ptr_is_aligned(cap, _Alignof(kira_abins_cap_buf_t)) ||
+        cap->magic != KIRA_ABINS_CAP_BUF_MAGIC ||
+        cap->base_addr == 0u ||
+        cap->length == 0u) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    if (cap->length > (size_t)(UINTPTR_MAX - cap->base_addr)) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    if (cap->header_bytes > cap->length) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    if (elem_align != 0u) {
+        if ((elem_align & (elem_align - 1u)) != 0u) {
+            return KIRA_ABINS_ERR_INVAL;
+        }
+        if ((buf_ptr & (uintptr_t)(elem_align - 1u)) != 0u) {
+            return KIRA_ABINS_ERR_MODE;
+        }
+    }
+
+    uintptr_t min_ptr = cap->base_addr + (uintptr_t)cap->header_bytes;
+    if (buf_ptr < min_ptr) {
+        return KIRA_ABINS_ERR_PATH;
+    }
+
+    size_t rel_from_base = (size_t)(buf_ptr - cap->base_addr);
+    if (rel_from_base > cap->length) {
+        return KIRA_ABINS_ERR_PATH;
+    }
+    size_t remaining = cap->length - rel_from_base;
+    if (buf_len > remaining) {
+        return KIRA_ABINS_ERR_PATH;
+    }
+
+    if (out_offset != NULL) {
+        *out_offset = rel_from_base;
+    }
+    return KIRA_ABINS_OK;
+}
+
+/*
+ * Contract: kira_abins_cap_bind_huge
+ *   requires:   cap != NULL and aligned; buf != NULL and valid kira_huge_buf_t with
+ *               at least header_bytes (supports 2 MiB+ arenas, no 4 MiB cap);
+ *               owner_ns < KIRA_ABINS_MAX_NS.
+ *   ensures:    binds buf's backing span into *cap with KIRA_ABINS_CAP_BUF_MAGIC,
+ *               sets expected_seq = 1 and last_ack_seq = 0, increments generation,
+ *               and returns KIRA_ABINS_OK; returns KIRA_ABINS_ERR_INVAL on violation.
+ *   terminates: always, in O(1).
+ *   effects:    mutates *cap only (caller retains ownership of *buf).
+ */
+int kira_abins_cap_bind_huge(kira_abins_cap_buf_t *cap,
+                             const kira_huge_buf_t *buf,
+                             size_t buf_bytes,
+                             uint32_t owner_ns,
+                             size_t header_bytes) {
+    if (!abins_ptr_is_aligned(cap, _Alignof(kira_abins_cap_buf_t)) ||
+        owner_ns >= KIRA_ABINS_MAX_NS ||
+        buf == NULL) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    size_t min_bytes = (buf_bytes > 0u) ? buf_bytes : header_bytes;
+    if (!kira_huge_truss_buf_valid(buf, min_bytes)) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    size_t span = (buf->mapped_len > 0u) ? buf->mapped_len : buf_bytes;
+    if (buf->mapped_len > 0u && buf_bytes > 0u && buf_bytes < span) {
+        span = buf_bytes;
+    }
+    if (span == 0u || header_bytes > span || !kira_huge_truss_range_valid(buf->ptr, span)) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+
+    uint64_t next_gen = (cap->magic == KIRA_ABINS_CAP_BUF_MAGIC) ? (cap->generation + 1ULL) : 1ULL;
+    memset(cap, 0, sizeof(*cap));
+    cap->magic = KIRA_ABINS_CAP_BUF_MAGIC;
+    cap->base_addr = (uintptr_t)buf->ptr;
+    cap->length = span;
+    cap->header_bytes = header_bytes;
+    cap->expected_seq = 1ULL;
+    cap->last_ack_seq = 0ULL;
+    cap->owner_ns = owner_ns;
+    cap->flags = KIRA_ABINS_SUBSYS_FLAG_NONE;
+    cap->generation = next_gen;
+    cap->huge_backing = *buf;
+    return KIRA_ABINS_OK;
+}
+
+/*
+ * Contract: abins_subsys_guard_i8
+ *   requires:   ctx, win, cap, req may be NULL or point to valid structures.
+ *   ensures:    0-float deterministic INT8 guard returning [0, 127] (fail-closed 127
+ *               on invalid/NULL inputs, unknown flags, or load_q7 < 0 / >= 120).
+ *               Returns 0 for a clean, in-window, in-span, sequence-matched request.
+ *   terminates: always, in O(1).
+ *   effects:    pure; zero floating-point operations, zero mutations.
+ */
+static int8_t abins_subsys_guard_i8(const kira_abins_ctx_t *ctx,
+                                    const kira_abins_api_window_t *win,
+                                    const kira_abins_cap_buf_t *cap,
+                                    const kira_abins_subsys_req_t *req) {
+    if (!abins_ctx_is_valid(ctx) ||
+        !abins_ptr_is_aligned(win, _Alignof(kira_abins_api_window_t)) ||
+        !abins_ptr_is_aligned(cap, _Alignof(kira_abins_cap_buf_t)) ||
+        !abins_ptr_is_aligned(req, _Alignof(kira_abins_subsys_req_t)) ||
+        win->magic != KIRA_ABINS_API_WIN_MAGIC ||
+        cap->magic != KIRA_ABINS_CAP_BUF_MAGIC) {
+        return (int8_t)127;
+    }
+    if (req->load_q7 < 0 || req->load_q7 >= KIRA_ABINS_SUBSYS_LOAD_LOCKOUT_Q7) {
+        return (int8_t)127;
+    }
+    if (((req->req_flags | win->flags | cap->flags) & ~KIRA_ABINS_SUBSYS_FLAG_ALL) != 0u) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    if (req->load_q7 >= KIRA_ABINS_SUBSYS_LOAD_WARN_Q7) {
+        score += 16;
+    }
+    if (req->caller_ns >= KIRA_ABINS_MAX_NS || req->target_ns >= KIRA_ABINS_MAX_NS ||
+        (ctx->ns_present_mask & (1u << req->caller_ns)) == 0u ||
+        (ctx->ns_present_mask & (1u << req->target_ns)) == 0u) {
+        score += 48;
+    } else if (req->caller_ns != req->target_ns &&
+               (ctx->namespaces[req->caller_ns].allow_mask & (1u << req->target_ns)) == 0u) {
+        score += 48;
+    }
+    if (cap->owner_ns != req->target_ns) {
+        score += 48;
+    }
+    if (win->server_idx != req->server_idx ||
+        win->api_base >= win->api_limit ||
+        req->api_num < win->api_base ||
+        req->api_num >= win->api_limit) {
+        score += 48;
+    }
+    if (cap->expected_seq == 0ULL || req->client_seq != cap->expected_seq) {
+        score += 64;
+    }
+    if (kira_abins_validate_cap_span(cap, req->buf_ptr, req->buf_len,
+                                     req->elem_align, NULL) != KIRA_ABINS_OK) {
+        score += 64;
+    }
+
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_abins_subsys_dispatch_gate
+ *   requires:   ctx valid; win, cap, req, out_proof non-NULL and naturally aligned.
+ *   ensures:    fail-closed subsystem dispatch gate enforcing:
+ *               (1) 0-float INT8 load/integrity guard (fail-closed 127 on load_q7 < 0 or >= 120),
+ *               (2) strict 1-hop allow_mask namespace reachability and target cap owner_ns,
+ *               (3) API-window bounds (server_idx match and api_base <= api_num < api_limit),
+ *               (4) exact client_seq == expected_seq binding (replay returns KIRA_ABINS_ERR_EXISTS;
+ *                   mismatch returns KIRA_ABINS_ERR_MODE),
+ *               (5) capture-buffer span validation (*Buffer >= CaptureBuffer and subtraction-form end check),
+ *               (6) keyed SipHash-2-4 proof digest written to *out_proof.
+ *               Advances cap->last_ack_seq and cap->expected_seq on KIRA_ABINS_OK only.
+ *   terminates: always, in O(1).
+ *   effects:    mutates *out_proof; mutates cap->last_ack_seq and cap->expected_seq on OK only.
+ */
+int kira_abins_subsys_dispatch_gate(const kira_abins_ctx_t *ctx,
+                                    const kira_abins_api_window_t *win,
+                                    kira_abins_cap_buf_t *cap,
+                                    const kira_abins_subsys_req_t *req,
+                                    uint64_t prev_siphash,
+                                    kira_abins_subsys_proof_t *out_proof) {
+    if (!abins_ptr_is_aligned(out_proof, _Alignof(kira_abins_subsys_proof_t))) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+    if (!abins_ctx_is_valid(ctx) ||
+        !abins_ptr_is_aligned(win, _Alignof(kira_abins_api_window_t)) ||
+        !abins_ptr_is_aligned(cap, _Alignof(kira_abins_cap_buf_t)) ||
+        !abins_ptr_is_aligned(req, _Alignof(kira_abins_subsys_req_t)) ||
+        win->magic != KIRA_ABINS_API_WIN_MAGIC ||
+        cap->magic != KIRA_ABINS_CAP_BUF_MAGIC) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+
+    int8_t guard_score = abins_subsys_guard_i8(ctx, win, cap, req);
+    size_t cap_offset = 0u;
+    int32_t status = KIRA_ABINS_OK;
+
+    if (((req->req_flags | win->flags | cap->flags) & ~KIRA_ABINS_SUBSYS_FLAG_ALL) != 0u) {
+        status = KIRA_ABINS_ERR_INVAL;
+    } else if (guard_score >= 127 ||
+               req->load_q7 < 0 ||
+               req->load_q7 >= KIRA_ABINS_SUBSYS_LOAD_LOCKOUT_Q7) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else if (req->caller_ns >= KIRA_ABINS_MAX_NS ||
+               req->target_ns >= KIRA_ABINS_MAX_NS ||
+               (ctx->ns_present_mask & (1u << req->caller_ns)) == 0u ||
+               (ctx->ns_present_mask & (1u << req->target_ns)) == 0u) {
+        status = KIRA_ABINS_ERR_NS_UNKNOWN;
+    } else if (req->caller_ns != req->target_ns &&
+               (ctx->namespaces[req->caller_ns].allow_mask & (1u << req->target_ns)) == 0u) {
+        status = KIRA_ABINS_ERR_NS_DENIED;
+    } else if (cap->owner_ns != req->target_ns) {
+        status = KIRA_ABINS_ERR_NS_DENIED;
+    } else if (win->server_idx != req->server_idx ||
+               win->api_base >= win->api_limit ||
+               req->api_num < win->api_base ||
+               req->api_num >= win->api_limit) {
+        status = KIRA_ABINS_ERR_INVAL;
+    } else if (cap->expected_seq == 0ULL) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else if (req->client_seq < cap->expected_seq) {
+        status = KIRA_ABINS_ERR_EXISTS;
+    } else if (req->client_seq != cap->expected_seq) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else {
+        int span_rc = kira_abins_validate_cap_span(
+            cap, req->buf_ptr, req->buf_len, req->elem_align, &cap_offset);
+        if (span_rc != KIRA_ABINS_OK) {
+            status = span_rc;
+        } else if (cap->expected_seq == UINT64_MAX) {
+            status = KIRA_ABINS_ERR_FULL;
+        } else {
+            cap->last_ack_seq = req->client_seq;
+            cap->expected_seq = req->client_seq + 1ULL;
+        }
+    }
+
+    out_proof->magic = KIRA_ABINS_SUBSYS_PROOF_MAGIC;
+    out_proof->version = KIRA_ABINS_SUBSYS_PROOF_VER;
+    out_proof->caller_ns = (uint16_t)req->caller_ns;
+    out_proof->target_ns = (uint16_t)req->target_ns;
+    out_proof->guard_score_i8 = guard_score;
+    out_proof->huge_backed = (uint8_t)((cap->huge_backing.mapped_len > 0u) ? 1u : 0u);
+    out_proof->api_num = req->api_num;
+    out_proof->server_idx = req->server_idx;
+    out_proof->status = status;
+    out_proof->client_seq = req->client_seq;
+    out_proof->cap_offset = (uint64_t)cap_offset;
+    out_proof->buf_len = (uint64_t)req->buf_len;
+    out_proof->prev_siphash = prev_siphash;
+    out_proof->chain_siphash = kira_abins_siphash24(
+        (const uint8_t *)out_proof,
+        offsetof(kira_abins_subsys_proof_t, chain_siphash),
+        ctx->sip_key);
+    return status;
+}
+
+/*
+ * Contract: kira_abins_subsys_proof_verify
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff ctx valid, proof non-NULL and aligned, magic/version match,
+ *               prev_siphash == expected_prev, guard_score_i8 in [0, 127], and recomputed
+ *               keyed SipHash-2-4 matches proof->chain_siphash.
+ *   terminates: always, in O(1).
+ *   effects:    pure; read-only verification.
+ */
+bool kira_abins_subsys_proof_verify(const kira_abins_ctx_t *ctx,
+                                    const kira_abins_subsys_proof_t *proof,
+                                    uint64_t expected_prev) {
+    if (!abins_ctx_is_valid(ctx) ||
+        !abins_ptr_is_aligned(proof, _Alignof(kira_abins_subsys_proof_t)) ||
+        proof->magic != KIRA_ABINS_SUBSYS_PROOF_MAGIC ||
+        proof->version != KIRA_ABINS_SUBSYS_PROOF_VER ||
+        proof->prev_siphash != expected_prev ||
+        proof->guard_score_i8 < 0) {
+        return false;
+    }
+    uint64_t expected = kira_abins_siphash24(
+        (const uint8_t *)proof,
+        offsetof(kira_abins_subsys_proof_t, chain_siphash),
+        ctx->sip_key);
+    return (expected ^ proof->chain_siphash) == 0ULL;
+}
+
+/*
+ * Contract: kira_abins_subsys_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all 10 replayable proof cases pass:
+ *               (1) underflow *Buffer < CaptureBuffer,
+ *               (2) end-of-span overflow,
+ *               (3) out-of-window API,
+ *               (4) sequence mismatch,
+ *               (5) replay reject,
+ *               (6) valid dispatch + seq advance,
+ *               (7) proof digest verify,
+ *               (8) tamper reject,
+ *               (9) HugePage bind (2 MiB+),
+ *               (10) INT8 guard fail-closed.
+ *   terminates: always, in constant bounded steps.
+ *   effects:    stack-local structs (< 64 KiB) plus temporary HugePage allocation freed before return.
+ */
+int kira_abins_subsys_selftest(void) {
+    const uint8_t key[16] = {
+        0x31u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u, 0x37u, 0x38u,
+        0x39u, 0x3au, 0x3bu, 0x3cu, 0x3du, 0x3eu, 0x3fu, 0x40u
+    };
+    kira_abins_ctx_t ctx;
+    kira_abins_api_window_t win;
+    kira_abins_cap_buf_t cap;
+    kira_abins_subsys_req_t req;
+    kira_abins_subsys_proof_t p1;
+    kira_abins_subsys_proof_t p2;
+    kira_huge_buf_t huge;
+
+    if (kira_abins_ctx_init(&ctx, key) != KIRA_ABINS_OK) {
+        return -1;
+    }
+    if (kira_abins_register_ns(&ctx, KIRA_ABINS_NS_WIN32_SXS,
+                               (1u << KIRA_ABINS_NS_LINUX_ELF),
+                               KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||
+        kira_abins_register_ns(&ctx, KIRA_ABINS_NS_LINUX_ELF,
+                               0u, KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK) {
+        return -2;
+    }
+
+    memset(&win, 0, sizeof(win));
+    win.magic = KIRA_ABINS_API_WIN_MAGIC;
+    win.server_idx = 2u;
+    win.api_base = 0x100u;
+    win.api_limit = 0x120u;
+    win.flags = KIRA_ABINS_SUBSYS_FLAG_NONE;
+
+    /* Case 9 (setup): 2 MiB HugePage bind */
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &huge)) {
+        return -3;
+    }
+    if (kira_abins_cap_bind_huge(&cap, &huge, KIRA_HUGEPAGE_SIZE,
+                                 KIRA_ABINS_NS_LINUX_ELF, 64u) != KIRA_ABINS_OK ||
+        cap.expected_seq != 1ULL || cap.last_ack_seq != 0ULL ||
+        cap.length != KIRA_HUGEPAGE_SIZE) {
+        kira_huge_free(&huge);
+        return -4;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.caller_ns = KIRA_ABINS_NS_WIN32_SXS;
+    req.target_ns = KIRA_ABINS_NS_LINUX_ELF;
+    req.api_num = 0x104u;
+    req.server_idx = 2u;
+    req.client_seq = 1ULL;
+    req.buf_ptr = cap.base_addr + 64u;
+    req.buf_len = 128u;
+    req.elem_align = 8u;
+    req.req_flags = KIRA_ABINS_SUBSYS_FLAG_NONE;
+    req.load_q7 = 16;
+
+    /* Case 1: Underflow *Buffer < CaptureBuffer (and inside reserved header) */
+    req.buf_ptr = cap.base_addr - 16u;
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, 0ULL, &p1) != KIRA_ABINS_ERR_PATH ||
+        cap.expected_seq != 1ULL) {
+        kira_huge_free(&huge);
+        return -5;
+    }
+    req.buf_ptr = cap.base_addr + 16u;
+    if (kira_abins_validate_cap_span(&cap, req.buf_ptr, 16u, 8u, NULL) != KIRA_ABINS_ERR_PATH) {
+        kira_huge_free(&huge);
+        return -6;
+    }
+
+    /* Case 2: End-of-span overflow (subtraction-form check, no wraparound) */
+    req.buf_ptr = cap.base_addr + (cap.length - 32u);
+    req.buf_len = 64u;
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p1.chain_siphash, &p2) != KIRA_ABINS_ERR_PATH ||
+        kira_abins_validate_cap_span(&cap, req.buf_ptr, SIZE_MAX, 0u, NULL) != KIRA_ABINS_ERR_PATH) {
+        kira_huge_free(&huge);
+        return -7;
+    }
+    req.buf_ptr = cap.base_addr + 64u;
+    req.buf_len = 128u;
+
+    /* Case 3: Out-of-window API number */
+    req.api_num = 0x120u; /* exclusive upper bound */
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p2.chain_siphash, &p1) != KIRA_ABINS_ERR_INVAL ||
+        cap.expected_seq != 1ULL) {
+        kira_huge_free(&huge);
+        return -8;
+    }
+    req.api_num = 0x104u;
+
+    /* Case 4: Sequence mismatch (client_seq > expected_seq) */
+    req.client_seq = 5ULL;
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p1.chain_siphash, &p2) != KIRA_ABINS_ERR_MODE ||
+        cap.expected_seq != 1ULL) {
+        kira_huge_free(&huge);
+        return -9;
+    }
+    req.client_seq = 1ULL;
+
+    /* Case 6 & Case 7: Valid dispatch + sequence advance + proof digest verify */
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p2.chain_siphash, &p1) != KIRA_ABINS_OK ||
+        cap.last_ack_seq != 1ULL || cap.expected_seq != 2ULL ||
+        p1.cap_offset != 64ULL || p1.guard_score_i8 != 0 || p1.huge_backed != (uint8_t)((huge.mapped_len > 0u) ? 1u : 0u) ||
+        !kira_abins_subsys_proof_verify(&ctx, &p1, p2.chain_siphash)) {
+        kira_huge_free(&huge);
+        return -10;
+    }
+
+    /* Case 5: Replay reject (resubmitting client_seq == 1 when expected_seq == 2) */
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p1.chain_siphash, &p2) != KIRA_ABINS_ERR_EXISTS ||
+        cap.expected_seq != 2ULL ||
+        !kira_abins_subsys_proof_verify(&ctx, &p2, p1.chain_siphash)) {
+        kira_huge_free(&huge);
+        return -11;
+    }
+
+    /* Case 8: Tamper reject */
+    p1.cap_offset ^= 1ULL;
+    if (kira_abins_subsys_proof_verify(&ctx, &p1, p2.prev_siphash) ||
+        kira_abins_subsys_proof_verify(&ctx, NULL, 0ULL)) {
+        kira_huge_free(&huge);
+        return -12;
+    }
+
+    /* Case 10: 0-float INT8 guard fail-closed (severe load_q7 >= 120 and negative load_q7) */
+    req.client_seq = 2ULL;
+    req.load_q7 = 120;
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p2.chain_siphash, &p1) != KIRA_ABINS_ERR_MODE ||
+        p1.guard_score_i8 != 127 || cap.expected_seq != 2ULL) {
+        kira_huge_free(&huge);
+        return -13;
+    }
+    req.load_q7 = -1;
+    if (kira_abins_subsys_dispatch_gate(&ctx, &win, &cap, &req, p1.chain_siphash, &p2) != KIRA_ABINS_ERR_MODE ||
+        p2.guard_score_i8 != 127 || cap.expected_seq != 2ULL) {
+        kira_huge_free(&huge);
+        return -14;
+    }
+
+    kira_huge_free(&huge);
+    return 0;
+}
+
 

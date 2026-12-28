@@ -2542,6 +2542,434 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
     return KIRA_ELR_OK;
 }
 
+typedef struct {
+    uint64_t file_offset;  /* Source PT_TLS p_offset in ELF image */
+    uint64_t vaddr;        /* Source PT_TLS p_vaddr */
+    uint64_t filesz;       /* Initialized TLS data size (p_filesz) */
+    uint64_t memsz;        /* Total TLS template size (p_memsz >= p_filesz) */
+    uint64_t align;        /* Effective power-of-two alignment (>= 1) */
+    uint64_t slab_offset;  /* Aligned offset within contiguous TLS slab */
+    uint64_t slab_size;    /* Overflow-safe total aligned slab size */
+    uint32_t phdr_index;   /* Source program header index */
+    uint8_t  present;      /* 1 iff a PT_TLS segment was found */
+    uint8_t  reserved[3];  /* Explicit zero padding */
+} kira_elr_tls_plan_t;
+
+typedef struct {
+    uint64_t seal_vaddr;   /* 4096-byte page-aligned start virtual address */
+    uint64_t seal_size;    /* 4096-byte page-aligned span length */
+    uint64_t raw_vaddr;    /* Original PT_GNU_RELRO p_vaddr */
+    uint64_t raw_memsz;    /* Original PT_GNU_RELRO p_memsz */
+    uint32_t phdr_index;   /* Source program header index */
+    uint8_t  present;      /* 1 iff a PT_GNU_RELRO segment was found */
+    uint8_t  sealed;       /* 1 iff PROT_READ seal succeeded */
+    uint8_t  rolled_back;  /* 1 iff fail-closed PROT_NONE rollback ran */
+    uint8_t  reserved;     /* Explicit zero padding */
+} kira_elr_relro_seal_t;
+
+_Static_assert(sizeof(kira_elr_tls_plan_t) == 64U,
+               "kira_elr_tls_plan_t must be exactly 64 bytes");
+_Static_assert(sizeof(kira_elr_relro_seal_t) == 40U,
+               "kira_elr_relro_seal_t must be exactly 40 bytes");
+
+/*
+ * Check whether a 64-bit value is an exact power of two.
+ *
+ * Contract:
+ *   requires:   Any 64-bit unsigned integer v.
+ *   ensures:    Returns true iff v != 0 and v has exactly one bit set.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+static bool elr_is_pow2_u64(uint64_t v) {
+    return (v != 0ULL) && ((v & (v - 1ULL)) == 0ULL);
+}
+
+/*
+ * Overflow-safe round-up of v to a power-of-two alignment boundary.
+ *
+ * Contract:
+ *   requires:   align is a power of two; out != NULL is writable.
+ *   ensures:    On KIRA_ELR_OK, *out is the smallest multiple of align >= v.
+ *               Returns KIRA_ELR_ERR_ALIGN if align is not a power of two,
+ *               or KIRA_ELR_ERR_OVERFLOW if rounding would wrap uint64_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out only.
+ */
+static int elr_align_up_u64(uint64_t v, uint64_t align, uint64_t *out) {
+    if (out == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (!elr_is_pow2_u64(align)) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
+    uint64_t mask = align - 1ULL;
+    if (v > UINT64_MAX - mask) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    *out = (v + mask) & ~mask;
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Plan a static, contiguous PT_TLS slab from program headers with power-of-two
+ * alignment and overflow-safe slab sizing.
+ *
+ * Contract:
+ *   requires:   out_plan != NULL is writable;
+ *               phdrs == NULL || phdrs[0..phnum-1] is readable.
+ *   ensures:    On KIRA_ELR_OK: if a single valid PT_TLS exists, out_plan->present == 1
+ *               with power-of-two align, filesz <= memsz, and non-overflowing
+ *               slab_offset / slab_size; if absent, *out_plan is zeroed (present == 0).
+ *               On error, *out_plan is zeroed.
+ *   terminates: Always terminates in O(phnum) time.
+ *   effects:    Mutates *out_plan only; no dynamic allocation or I/O.
+ */
+int kira_elr_plan_tls(const kira_elr_phdr_t *phdrs,
+                      size_t phnum,
+                      uint64_t base_offset,
+                      kira_elr_tls_plan_t *out_plan) {
+    if (out_plan == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    if (phdrs == NULL || phnum == 0U) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (phnum > KIRA_ELR_MAX_PHNUM) {
+        return KIRA_ELR_ERR_TOO_MANY;
+    }
+
+    bool seen_tls = false;
+    for (size_t i = 0U; i < phnum; ++i) {
+        const kira_elr_phdr_t *ph = &phdrs[i];
+        if (ph->p_type != KIRA_ELR_PT_TLS) {
+            continue;
+        }
+        if (seen_tls) {
+            memset(out_plan, 0, sizeof(*out_plan));
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        seen_tls = true;
+
+        if (ph->p_filesz > ph->p_memsz) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (ph->p_offset > UINT64_MAX - ph->p_filesz ||
+            ph->p_vaddr > UINT64_MAX - ph->p_memsz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+
+        uint64_t eff_align = (ph->p_align == 0ULL) ? 1ULL : ph->p_align;
+        if (!elr_is_pow2_u64(eff_align)) {
+            return KIRA_ELR_ERR_ALIGN;
+        }
+
+        uint64_t slab_offset = 0ULL;
+        int rc = elr_align_up_u64(base_offset, eff_align, &slab_offset);
+        if (rc != KIRA_ELR_OK) {
+            return rc;
+        }
+
+        uint64_t aligned_memsz = 0ULL;
+        rc = elr_align_up_u64(ph->p_memsz, eff_align, &aligned_memsz);
+        if (rc != KIRA_ELR_OK) {
+            return rc;
+        }
+
+        if (slab_offset > UINT64_MAX - aligned_memsz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+
+        out_plan->file_offset = ph->p_offset;
+        out_plan->vaddr       = ph->p_vaddr;
+        out_plan->filesz      = ph->p_filesz;
+        out_plan->memsz       = ph->p_memsz;
+        out_plan->align       = eff_align;
+        out_plan->slab_offset = slab_offset;
+        out_plan->slab_size   = slab_offset + aligned_memsz;
+        out_plan->phdr_index  = (uint32_t)i;
+        out_plan->present     = 1U;
+    }
+
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Materialize a validated PT_TLS plan into a single contiguous caller-provided
+ * slab buffer: copies filesz bytes from elf_buf and zeroes (memsz - filesz) bytes.
+ *
+ * Contract:
+ *   requires:   tls_plan != NULL is readable;
+ *               elf_buf == NULL || elf_buf[0..elf_sz-1] is readable;
+ *               slab_buf == NULL || slab_buf[0..slab_sz-1] is writable.
+ *   ensures:    No-op returning KIRA_ELR_OK when tls_plan->present == 0.
+ *               Otherwise validates alignment, overflow, and bounds before
+ *               copying filesz bytes and zeroing (memsz - filesz) BSS bytes
+ *               inside slab_buf[slab_offset .. slab_offset + memsz - 1].
+ *   terminates: Always terminates in O(memsz) time.
+ *   effects:    Mutates slab_buf[slab_offset .. slab_offset + memsz - 1] only.
+ */
+int kira_elr_materialize_tls(const kira_elr_tls_plan_t *tls_plan,
+                             const uint8_t *elf_buf,
+                             size_t elf_sz,
+                             uint8_t *slab_buf,
+                             size_t slab_sz) {
+    if (tls_plan == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (tls_plan->present == 0U) {
+        return KIRA_ELR_OK;
+    }
+    if (slab_buf == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (!elr_is_pow2_u64(tls_plan->align)) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
+    if ((tls_plan->slab_offset & (tls_plan->align - 1ULL)) != 0ULL) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
+    if (tls_plan->filesz > tls_plan->memsz) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (tls_plan->slab_offset > UINT64_MAX - tls_plan->memsz) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    if (tls_plan->slab_offset + tls_plan->memsz > tls_plan->slab_size) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+    if (tls_plan->slab_size > (uint64_t)slab_sz) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+    if ((uintptr_t)slab_buf > UINTPTR_MAX - (uintptr_t)slab_sz) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+
+    if (tls_plan->filesz > 0ULL) {
+        if (elf_buf == NULL) {
+            return KIRA_ELR_ERR_ARGS;
+        }
+        if (tls_plan->file_offset > UINT64_MAX - tls_plan->filesz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if (tls_plan->file_offset > (uint64_t)elf_sz ||
+            tls_plan->filesz > (uint64_t)elf_sz - tls_plan->file_offset) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+        memcpy(slab_buf + (size_t)tls_plan->slab_offset,
+               elf_buf + (size_t)tls_plan->file_offset,
+               (size_t)tls_plan->filesz);
+    }
+
+    uint64_t bss_len = tls_plan->memsz - tls_plan->filesz;
+    if (bss_len > 0ULL) {
+        memset(slab_buf + (size_t)(tls_plan->slab_offset + tls_plan->filesz),
+               0,
+               (size_t)bss_len);
+    }
+
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Plan a strict page-aligned PT_GNU_RELRO PROT_READ seal range verified to
+ * lie within a non-executable mapped segment of plan.
+ *
+ * Contract:
+ *   requires:   out_seal != NULL is writable;
+ *               phdrs == NULL || phdrs[0..phnum-1] is readable;
+ *               plan == NULL || plan is readable.
+ *   ensures:    On KIRA_ELR_OK: if a single valid, page-aligned PT_GNU_RELRO
+ *               exists inside a non-executable PT_LOAD segment, out_seal->present == 1
+ *               with page-aligned seal_vaddr and seal_size; if absent, *out_seal
+ *               is zeroed (present == 0). On error, *out_seal is zeroed.
+ *   terminates: Always terminates in O(phnum + plan->count) time.
+ *   effects:    Mutates *out_seal only; no memory protection syscalls or I/O.
+ */
+int kira_elr_plan_relro_seal(const kira_elr_phdr_t *phdrs,
+                             size_t phnum,
+                             uint64_t pie_base,
+                             const kira_elr_plan_t *plan,
+                             kira_elr_relro_seal_t *out_seal) {
+    if (out_seal == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    memset(out_seal, 0, sizeof(*out_seal));
+
+    if (phdrs == NULL || phnum == 0U || plan == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (phnum > KIRA_ELR_MAX_PHNUM) {
+        return KIRA_ELR_ERR_TOO_MANY;
+    }
+    if (plan->count == 0U || plan->count > KIRA_ELR_MAX_SEGMENTS) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+
+    bool seen_relro = false;
+    for (size_t i = 0U; i < phnum; ++i) {
+        const kira_elr_phdr_t *ph = &phdrs[i];
+        if (ph->p_type != KIRA_ELR_PT_GNU_RELRO) {
+            continue;
+        }
+        if (seen_relro) {
+            memset(out_seal, 0, sizeof(*out_seal));
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        seen_relro = true;
+
+        if ((ph->p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
+            (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
+            return KIRA_ELR_ERR_WX;
+        }
+        if ((ph->p_flags & KIRA_ELR_PF_X) != 0U) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (ph->p_memsz == 0ULL || ph->p_filesz > ph->p_memsz) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (ph->p_vaddr > UINT64_MAX - pie_base) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+
+        uint64_t raw_vaddr = pie_base + ph->p_vaddr;
+        if (raw_vaddr > UINT64_MAX - ph->p_memsz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if ((raw_vaddr & KIRA_ELR_PAGE_MASK) != 0ULL ||
+            (ph->p_memsz & KIRA_ELR_PAGE_MASK) != 0ULL) {
+            return KIRA_ELR_ERR_ALIGN;
+        }
+
+        uint64_t seal_end = raw_vaddr + ph->p_memsz;
+        bool covered = false;
+        for (size_t j = 0U; j < plan->count; ++j) {
+            const kira_elr_seg_map_t *seg = &plan->segments[j];
+            if ((seg->prot_flags & KIRA_ELR_PROT_EXEC) != 0U) {
+                continue;
+            }
+            if (seg->map_vaddr > UINT64_MAX - seg->map_size) {
+                continue;
+            }
+            if (raw_vaddr >= seg->map_vaddr &&
+                seal_end <= seg->map_vaddr + seg->map_size) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+
+        out_seal->seal_vaddr  = raw_vaddr;
+        out_seal->seal_size   = ph->p_memsz;
+        out_seal->raw_vaddr   = ph->p_vaddr;
+        out_seal->raw_memsz   = ph->p_memsz;
+        out_seal->phdr_index  = (uint32_t)i;
+        out_seal->present     = 1U;
+        out_seal->sealed      = 0U;
+        out_seal->rolled_back = 0U;
+    }
+
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Apply a page-aligned PT_GNU_RELRO PROT_READ seal with fail-closed PROT_NONE
+ * rollback when the protection transition fails.
+ *
+ * Contract:
+ *   requires:   arena != NULL is readable; seal != NULL is writable.
+ *   ensures:    No-op returning KIRA_ELR_OK when seal->present == 0.
+ *               Validates alignment, overflow, and arena bounds prior to mprotect().
+ *               On KIRA_ELR_OK, sets seal->sealed = 1 and seal->rolled_back = 0.
+ *               On seal failure (or force_fail), attempts PROT_NONE rollback,
+ *               sets seal->sealed = 0 and seal->rolled_back = 1, and returns error.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Updates virtual page protections on arena->base when mmap-backed
+ *               and mutates seal->sealed / seal->rolled_back.
+ */
+static int elr_seal_relro_impl(const kira_elr_arena_t *arena,
+                               kira_elr_relro_seal_t *seal,
+                               bool force_fail) {
+    if (arena == NULL || seal == NULL || arena->base == NULL ||
+        arena->arena_size == 0U || !arena->wx_enforced) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (seal->present == 0U) {
+        return KIRA_ELR_OK;
+    }
+    if (seal->seal_size == 0ULL ||
+        (seal->seal_vaddr & KIRA_ELR_PAGE_MASK) != 0ULL ||
+        (seal->seal_size & KIRA_ELR_PAGE_MASK) != 0ULL) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
+    if (seal->seal_vaddr > UINT64_MAX - seal->seal_size ||
+        seal->seal_size > (uint64_t)SIZE_MAX ||
+        arena->base_vaddr > UINT64_MAX - (uint64_t)arena->arena_size ||
+        arena->end_vaddr != arena->base_vaddr + (uint64_t)arena->arena_size ||
+        (uintptr_t)arena->base > UINTPTR_MAX - (uintptr_t)arena->arena_size) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    if (seal->seal_vaddr < arena->base_vaddr ||
+        (seal->seal_vaddr + seal->seal_size) > arena->end_vaddr) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    if (arena->mapped_len > 0U) {
+        if (arena->mapped_len < arena->arena_size) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+        if ((((uintptr_t)arena->base) & (uintptr_t)KIRA_ELR_PAGE_MASK) != 0U) {
+            return KIRA_ELR_ERR_ALIGN;
+        }
+        size_t map_off = (size_t)(seal->seal_vaddr - arena->base_vaddr);
+        if (force_fail ||
+            mprotect(arena->base + map_off, (size_t)seal->seal_size, PROT_READ) != 0) {
+            (void)mprotect(arena->base + map_off, (size_t)seal->seal_size, PROT_NONE);
+            seal->sealed = 0U;
+            seal->rolled_back = 1U;
+            return KIRA_ELR_ERR_ARGS;
+        }
+    } else if (force_fail) {
+        seal->sealed = 0U;
+        seal->rolled_back = 1U;
+        return KIRA_ELR_ERR_ARGS;
+    }
+#else
+    if (force_fail) {
+        seal->sealed = 0U;
+        seal->rolled_back = 1U;
+        return KIRA_ELR_ERR_ARGS;
+    }
+#endif
+
+    seal->sealed = 1U;
+    seal->rolled_back = 0U;
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Seal a planned page-aligned PT_GNU_RELRO region to strict PROT_READ inside
+ * an execution arena, rolling back to PROT_NONE on failure.
+ *
+ * Contract:
+ *   requires:   arena != NULL is readable; seal != NULL is writable.
+ *   ensures:    Delegates to elr_seal_relro_impl with force_fail = false.
+ *               On KIRA_ELR_OK, seal->sealed == 1 and region is PROT_READ
+ *               (when mmap-backed). On failure, rolls back to PROT_NONE.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Updates virtual page protections on arena->base when mmap-backed
+ *               and mutates seal->sealed / seal->rolled_back.
+ */
+int kira_elr_seal_relro(const kira_elr_arena_t *arena,
+                        kira_elr_relro_seal_t *seal) {
+    return elr_seal_relro_impl(arena, seal, false);
+}
+
 /*
  * Release an execution arena mapped by kira_elr_map_elf_arena().
  *
@@ -3098,6 +3526,109 @@ int kira_elf_wx_selftest(void) {
         elr_lsm_load_anomaly_guard_i8(NULL, ready_phdrs, 4U, 4096ULL, 8192ULL) != (int8_t)127) {
         return -56;
     }
+
+    /* Static PT_TLS planner/materializer and PT_GNU_RELRO seal gate selftests */
+    kira_elr_tls_plan_t tls_plan;
+    const kira_elr_phdr_t tls_non_pow2 = {
+        KIRA_ELR_PT_TLS, KIRA_ELR_PF_R | KIRA_ELR_PF_W,
+        0x100ULL, 0x402000ULL, 0ULL, 0x10ULL, 0x20ULL, 24ULL
+    };
+    if (kira_elr_plan_tls(&tls_non_pow2, 1U, 0ULL, &tls_plan) != KIRA_ELR_ERR_ALIGN ||
+        tls_plan.present != 0U) {
+        return -57;
+    }
+
+    const kira_elr_phdr_t tls_overflow = {
+        KIRA_ELR_PT_TLS, KIRA_ELR_PF_R | KIRA_ELR_PF_W,
+        0x100ULL, UINT64_MAX - 0x10ULL, 0ULL, 0x10ULL, 0x40ULL, 16ULL
+    };
+    if (kira_elr_plan_tls(&tls_overflow, 1U, 0ULL, &tls_plan) != KIRA_ELR_ERR_OVERFLOW ||
+        kira_elr_plan_tls(&tls_non_pow2, 1U, UINT64_MAX, &tls_plan) != KIRA_ELR_ERR_ALIGN) {
+        return -58;
+    }
+    const kira_elr_phdr_t tls_base_ovf = {
+        KIRA_ELR_PT_TLS, KIRA_ELR_PF_R | KIRA_ELR_PF_W,
+        0x100ULL, 0x402000ULL, 0ULL, 0x10ULL, 0x20ULL, 64ULL
+    };
+    if (kira_elr_plan_tls(&tls_base_ovf, 1U, UINT64_MAX - 8ULL, &tls_plan) != KIRA_ELR_ERR_OVERFLOW) {
+        return -58;
+    }
+
+    uint8_t tls_src[128];
+    uint8_t tls_slab[256];
+    memset(tls_src, 0x5AU, sizeof(tls_src));
+    memset(tls_slab, 0xAAU, sizeof(tls_slab));
+    const kira_elr_phdr_t tls_valid = {
+        KIRA_ELR_PT_TLS, KIRA_ELR_PF_R | KIRA_ELR_PF_W,
+        0x20ULL, 0x402000ULL, 0ULL, 24ULL, 56ULL, 32ULL
+    };
+    if (kira_elr_plan_tls(&tls_valid, 1U, 8ULL, &tls_plan) != KIRA_ELR_OK ||
+        tls_plan.present != 1U || tls_plan.slab_offset != 32ULL ||
+        tls_plan.slab_size != 96ULL || tls_plan.align != 32ULL) {
+        return -59;
+    }
+    if (kira_elr_materialize_tls(&tls_plan, tls_src, sizeof(tls_src),
+                                 tls_slab, sizeof(tls_slab)) != KIRA_ELR_OK) {
+        return -59;
+    }
+    for (size_t k = 0U; k < 24U; ++k) {
+        if (tls_slab[32U + k] != 0x5AU) {
+            return -59;
+        }
+    }
+    for (size_t k = 24U; k < 56U; ++k) {
+        if (tls_slab[32U + k] != 0x00U) {
+            return -59;
+        }
+    }
+
+    const kira_elr_phdr_t relro_seal_phdrs[3] = {
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x0ULL, 0x0ULL, 0x0ULL,
+          0x300ULL, 0x1000ULL, 0x1000ULL },
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_W, 0x0ULL, 0x1000ULL, 0x1000ULL,
+          0x200ULL, 0x1000ULL, 0x1000ULL },
+        { KIRA_ELR_PT_GNU_RELRO, KIRA_ELR_PF_R, 0x0ULL, 0x1000ULL, 0x1000ULL,
+          0x200ULL, 0x1000ULL, 0x1000ULL }
+    };
+    kira_elr_arena_t relro_arena;
+    kira_elr_plan_t relro_plan;
+    kira_elr_relro_seal_t relro_seal;
+    selftest_write_elf64_image(elf_img, relro_seal_phdrs, 3U);
+    if (kira_elr_map_elf_arena(elf_img, sizeof(elf_img), relro_seal_phdrs, 3U,
+                               0x30000000ULL, false, &relro_arena, &relro_plan) != KIRA_ELR_OK) {
+        return -60;
+    }
+    if (kira_elr_plan_relro_seal(relro_seal_phdrs, 3U, 0x30000000ULL,
+                                 &relro_plan, &relro_seal) != KIRA_ELR_OK ||
+        relro_seal.present != 1U ||
+        relro_seal.seal_vaddr != 0x30001000ULL ||
+        relro_seal.seal_size != 0x1000ULL ||
+        kira_elr_seal_relro(&relro_arena, &relro_seal) != KIRA_ELR_OK ||
+        relro_seal.sealed != 1U || relro_seal.rolled_back != 0U) {
+        kira_elr_unmap_arena(&relro_arena);
+        return -60;
+    }
+
+    const kira_elr_phdr_t relro_misaligned[3] = {
+        relro_seal_phdrs[0],
+        relro_seal_phdrs[1],
+        { KIRA_ELR_PT_GNU_RELRO, KIRA_ELR_PF_R, 0x0ULL, 0x1080ULL, 0x1080ULL,
+          0x800ULL, 0x800ULL, 16ULL }
+    };
+    kira_elr_relro_seal_t relro_bad_seal;
+    if (kira_elr_plan_relro_seal(relro_misaligned, 3U, 0x30000000ULL,
+                                 &relro_plan, &relro_bad_seal) != KIRA_ELR_ERR_ALIGN ||
+        relro_bad_seal.present != 0U) {
+        kira_elr_unmap_arena(&relro_arena);
+        return -61;
+    }
+
+    if (elr_seal_relro_impl(&relro_arena, &relro_seal, true) != KIRA_ELR_ERR_ARGS ||
+        relro_seal.sealed != 0U || relro_seal.rolled_back != 1U) {
+        kira_elr_unmap_arena(&relro_arena);
+        return -62;
+    }
+    kira_elr_unmap_arena(&relro_arena);
 
     return 0;
 }

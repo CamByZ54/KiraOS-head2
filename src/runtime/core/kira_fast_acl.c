@@ -1984,13 +1984,335 @@ static bool kira_l3_hns_dir_lookup(kira_l3_handle_ns_t *ns,
     return false;
 }
 
+/* --------------------------------------------------------------------------
+ * Layer-3 Unified MIC + PRIVILEGE_SET (ANY/ALL) + 0-float INT8 Guard Policy
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_L3_PRIV_MODE_ALL       0U
+#define KIRA_L3_PRIV_MODE_ANY       1U
+#define KIRA_L3_GUARD_MAX_DIM       32U
+#define KIRA_L3_GUARD_FAIL_CLOSED   ((int8_t)127)
+
+#define KIRA_L3_POLICY_FLAG_MIC     (1U << 0)
+#define KIRA_L3_POLICY_FLAG_PRIV    (1U << 1)
+#define KIRA_L3_POLICY_FLAG_GUARD   (1U << 2)
+#define KIRA_L3_POLICY_FLAG_VALID   (KIRA_L3_POLICY_FLAG_MIC | \
+                                     KIRA_L3_POLICY_FLAG_PRIV | \
+                                     KIRA_L3_POLICY_FLAG_GUARD)
+
+typedef struct {
+    uint64_t      required_privs;  /* Privilege bitmask to satisfy */
+    const int8_t *guard_feat;      /* Optional INT8 feature vector */
+    const int8_t *guard_wt;        /* Optional INT8 weight vector */
+    uint32_t      obj_mic_policy;  /* KIRA_L3_MIC_* policy bits */
+    uint16_t      subj_il;         /* kira_l3_integrity_level_t */
+    uint16_t      obj_il;          /* kira_l3_integrity_level_t */
+    uint8_t       priv_mode;       /* KIRA_L3_PRIV_MODE_ALL or ANY */
+    uint8_t       guard_dim;       /* Vector length [0..KIRA_L3_GUARD_MAX_DIM] */
+    int8_t        guard_threshold; /* Deny if score >= threshold (<= 126) */
+    uint8_t       flags;           /* KIRA_L3_POLICY_FLAG_* */
+    uint32_t      reserved;        /* Explicit padding (zero) */
+} kira_l3_policy_ctx_t;
+
+typedef struct {
+    uint64_t used_privs;    /* Satisfied privilege bitmask used for access */
+    uint64_t missing_privs; /* Unsatisfied required privilege bits */
+    uint64_t proof_seq;     /* Chained proof sequence number */
+    uint64_t proof_hash;    /* Chained proof FNV-1a digest */
+    int32_t  decision;      /* kira_acl_decision_t */
+    uint32_t granted_caps;  /* Effective granted capability mask */
+    uint32_t epoch_seen;    /* Handle namespace token_epoch snapshot */
+    int8_t   anomaly_score; /* 0-float INT8 anomaly score [0..127] */
+    int8_t   guard_score;   /* 0-float INT8 dot guard [0..126] or 127 fail-closed */
+    uint8_t  mic_checked;   /* 1 iff MIC check executed */
+    uint8_t  priv_checked;  /* 1 iff PRIVILEGE_SET check executed */
+    uint8_t  guard_checked; /* 1 iff INT8 dot guard executed */
+    uint8_t  restricted_ok; /* 1 iff restricted_sids pass executed */
+    uint8_t  unix_gate_ok;  /* 1 iff AF_UNIX gate executed */
+    uint8_t  reserved;      /* Explicit padding (zero) */
+    uint32_t reserved2;     /* Explicit padding (zero) */
+} kira_l3_srm_policy_verdict_t;
+
+_Static_assert(sizeof(kira_l3_policy_ctx_t) <= 40U,
+               "kira_l3_policy_ctx_t must be <= 40 bytes");
+_Static_assert(sizeof(kira_l3_srm_policy_verdict_t) <= 64U,
+               "kira_l3_srm_policy_verdict_t must be <= 64 bytes");
+
+/*
+ * Truss contract: kira_l3_srm_guard_dot_i8
+ *   requires:   features != NULL && weights != NULL && 1 <= dim <= KIRA_L3_GUARD_MAX_DIM.
+ *   ensures:    0-float INT8xINT8 dot product clamped to [0..126] for valid inputs;
+ *               returns KIRA_L3_GUARD_FAIL_CLOSED (127) on NULL or invalid dim.
+ *   terminates: always (bounded by KIRA_L3_GUARD_MAX_DIM).
+ *   effects:    none (pure).
+ */
+static int8_t kira_l3_srm_guard_dot_i8(const int8_t *features,
+                                       const int8_t *weights,
+                                       uint8_t dim) {
+    if (features == NULL || weights == NULL ||
+        dim == 0U || dim > KIRA_L3_GUARD_MAX_DIM) {
+        return KIRA_L3_GUARD_FAIL_CLOSED;
+    }
+    int32_t acc = 0;
+    for (uint8_t i = 0U; i < dim; ++i) {
+        acc += (int32_t)features[i] * (int32_t)weights[i];
+    }
+    if (acc < 0) {
+        return 0;
+    }
+    if (acc > 126) {
+        return 126;
+    }
+    return (int8_t)acc;
+}
+
+/*
+ * Truss contract: kira_l3_srm_check_privileges
+ *   requires:   tok != NULL, mode in {KIRA_L3_PRIV_MODE_ALL, KIRA_L3_PRIV_MODE_ANY}.
+ *   ensures:    evaluates effective privileges (priv_present & priv_enabled) against
+ *               required_privs under ALL or ANY semantics; populates *out_used_privs
+ *               with the matched bits on pass and *out_missing_privs on fail.
+ *   terminates: always (O(1)).
+ *   effects:    writes optional *out_used_privs and *out_missing_privs.
+ */
+static bool kira_l3_srm_check_privileges(const kira_l3_token_t *tok,
+                                         uint64_t required_privs,
+                                         uint8_t mode,
+                                         uint64_t *out_used_privs,
+                                         uint64_t *out_missing_privs) {
+    if (out_used_privs != NULL) {
+        *out_used_privs = 0ULL;
+    }
+    if (out_missing_privs != NULL) {
+        *out_missing_privs = 0ULL;
+    }
+    if (tok == NULL ||
+        (mode != KIRA_L3_PRIV_MODE_ALL && mode != KIRA_L3_PRIV_MODE_ANY)) {
+        if (out_missing_privs != NULL) {
+            *out_missing_privs = required_privs;
+        }
+        return false;
+    }
+    if (required_privs == KIRA_L3_PRIV_NONE) {
+        return true;
+    }
+    uint64_t effective = tok->priv_present & tok->priv_enabled;
+    uint64_t matched = required_privs & effective;
+    if (mode == KIRA_L3_PRIV_MODE_ALL) {
+        uint64_t missing = required_privs & ~effective;
+        if (missing == 0ULL) {
+            if (out_used_privs != NULL) {
+                *out_used_privs = matched;
+            }
+            return true;
+        }
+        if (out_missing_privs != NULL) {
+            *out_missing_privs = missing;
+        }
+        return false;
+    }
+    /* KIRA_L3_PRIV_MODE_ANY */
+    if (matched != 0ULL) {
+        if (out_used_privs != NULL) {
+            *out_used_privs = matched;
+        }
+        return true;
+    }
+    if (out_missing_privs != NULL) {
+        *out_missing_privs = required_privs;
+    }
+    return false;
+}
+
+/*
+ * Truss contract: kira_l3_srm_evaluate_policy
+ *   requires:   arena initialized, tok != NULL, ctx != NULL, valid desired_caps.
+ *   ensures:    enforces impersonation floor, MIC (via kira_l3_srm_check_mic) BEFORE DACL,
+ *               PRIVILEGE_SET (ALL/ANY + used_privs), 0-float INT8xINT8 guard (127 fail-closed),
+ *               and delegates DACL / restricted_sids / AF_UNIX gate to kira_l3_srm_evaluate;
+ *               snapshots opt_ns->token_epoch when opt_ns is initialized.
+ *   terminates: always (bounded by ACL/group/restricted_sid/guard/path capacities).
+ *   effects:    emits chained proof record into arena->proof_buf and writes *out_verdict if non-NULL.
+ */
+static kira_acl_decision_t kira_l3_srm_evaluate_policy(
+    kira_l3_srm_arena_t *arena,
+    const kira_l3_token_t *tok,
+    const kira_l3_policy_ctx_t *ctx,
+    uint32_t desired_caps,
+    const char *opt_path,
+    const kira_l3_handle_ns_t *opt_ns,
+    kira_l3_srm_policy_verdict_t *out_verdict) {
+    if (out_verdict != NULL) {
+        memset(out_verdict, 0, sizeof(*out_verdict));
+        out_verdict->decision = (int32_t)KIRA_ACL_DECISION_DENY_INVALID;
+        out_verdict->guard_score = KIRA_L3_GUARD_FAIL_CLOSED;
+    }
+    if (arena == NULL || arena->magic != KIRA_L3_SRM_ARENA_MAGIC ||
+        arena->proof_buf.ptr == NULL || arena->proof_capacity == 0U ||
+        tok == NULL || ctx == NULL ||
+        (ctx->flags & ~KIRA_L3_POLICY_FLAG_VALID) != 0U ||
+        !kira_acl_cap_mask_valid(desired_caps)) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+
+    uint32_t epoch_seen = (opt_ns != NULL && opt_ns->magic == KIRA_L3_HNS_MAGIC)
+                              ? opt_ns->token_epoch
+                              : 0U;
+    uint64_t path_hash = 0ULL;
+    uint8_t eval_flags = 0U;
+    if (opt_path != NULL) {
+        eval_flags |= KIRA_L3_SRM_FLAG_UNIX_GATE;
+        path_hash = kira_l3_srm_fnv1a_bytes(opt_path, strlen(opt_path), KIRA_L3_SRM_CHAIN_SEED);
+    }
+
+    kira_l3_srm_verdict_t base_v;
+    memset(&base_v, 0, sizeof(base_v));
+
+    /* 1. Impersonation floor check */
+    if (tok->is_impersonating && tok->imp_level < KIRA_L3_IMP_IMPERSONATION) {
+        kira_acl_decision_t dec = kira_l3_srm_emit_proof(
+            arena, tok, KIRA_ACL_DECISION_DENY_IMPERSONATION,
+            desired_caps, 0U, ctx->required_privs, 0ULL,
+            path_hash, eval_flags, &base_v);
+        if (out_verdict != NULL) {
+            out_verdict->decision = (int32_t)dec;
+            out_verdict->epoch_seen = epoch_seen;
+            out_verdict->anomaly_score = base_v.anomaly_score;
+            out_verdict->proof_seq = base_v.proof_seq;
+            out_verdict->proof_hash = base_v.proof_hash;
+        }
+        return dec;
+    }
+
+    /* 2. Mandatory Integrity Control (MIC) checked strictly BEFORE DACL */
+    uint8_t mic_checked = 0U;
+    if ((ctx->flags & KIRA_L3_POLICY_FLAG_MIC) != 0U) {
+        mic_checked = 1U;
+        eval_flags |= KIRA_L3_SRM_FLAG_MIC_CHECKED;
+        kira_acl_decision_t mic_dec = kira_l3_srm_check_mic(
+            (kira_l3_integrity_level_t)ctx->subj_il,
+            (kira_l3_integrity_level_t)ctx->obj_il,
+            ctx->obj_mic_policy,
+            desired_caps);
+        if (mic_dec != KIRA_ACL_DECISION_ALLOW) {
+            int8_t mic_score = kira_l3_mic_score_anomaly_i8(mic_dec, arena->prior_denies);
+            (void)kira_l3_srm_emit_proof(
+                arena, tok, mic_dec,
+                desired_caps, 0U, ctx->required_privs, 0ULL,
+                path_hash, eval_flags, &base_v);
+            if (out_verdict != NULL) {
+                out_verdict->decision = (int32_t)mic_dec;
+                out_verdict->epoch_seen = epoch_seen;
+                out_verdict->anomaly_score = mic_score;
+                out_verdict->mic_checked = mic_checked;
+                out_verdict->proof_seq = base_v.proof_seq;
+                out_verdict->proof_hash = base_v.proof_hash;
+            }
+            return mic_dec;
+        }
+    }
+
+    /* 3. PRIVILEGE_SET (ALL / ANY) + used_privs bitmask */
+    uint8_t priv_checked = 0U;
+    uint64_t used_privs = 0ULL;
+    uint64_t missing_privs = 0ULL;
+    if ((ctx->flags & KIRA_L3_POLICY_FLAG_PRIV) != 0U) {
+        priv_checked = 1U;
+        if (!kira_l3_srm_check_privileges(tok, ctx->required_privs, ctx->priv_mode,
+                                          &used_privs, &missing_privs)) {
+            kira_acl_decision_t pdec = kira_l3_srm_emit_proof(
+                arena, tok, KIRA_ACL_DECISION_DENY_PRIVILEGE,
+                desired_caps, 0U, ctx->required_privs, missing_privs,
+                path_hash, eval_flags, &base_v);
+            if (out_verdict != NULL) {
+                out_verdict->decision = (int32_t)pdec;
+                out_verdict->missing_privs = missing_privs;
+                out_verdict->epoch_seen = epoch_seen;
+                out_verdict->anomaly_score = base_v.anomaly_score;
+                out_verdict->mic_checked = mic_checked;
+                out_verdict->priv_checked = priv_checked;
+                out_verdict->proof_seq = base_v.proof_seq;
+                out_verdict->proof_hash = base_v.proof_hash;
+            }
+            return pdec;
+        }
+    }
+
+    /* 4. 0-float INT8xINT8 risk guard (127 = fail-closed) */
+    uint8_t guard_checked = 0U;
+    int8_t guard_score = 0;
+    if ((ctx->flags & KIRA_L3_POLICY_FLAG_GUARD) != 0U) {
+        guard_checked = 1U;
+        guard_score = kira_l3_srm_guard_dot_i8(ctx->guard_feat, ctx->guard_wt, ctx->guard_dim);
+        if (guard_score == KIRA_L3_GUARD_FAIL_CLOSED) {
+            kira_acl_decision_t gdec = kira_l3_srm_emit_proof(
+                arena, tok, KIRA_ACL_DECISION_DENY_INVALID,
+                desired_caps, 0U, ctx->required_privs, 0ULL,
+                path_hash, eval_flags, &base_v);
+            if (out_verdict != NULL) {
+                out_verdict->decision = (int32_t)gdec;
+                out_verdict->used_privs = used_privs;
+                out_verdict->epoch_seen = epoch_seen;
+                out_verdict->anomaly_score = base_v.anomaly_score;
+                out_verdict->guard_score = guard_score;
+                out_verdict->mic_checked = mic_checked;
+                out_verdict->priv_checked = priv_checked;
+                out_verdict->guard_checked = guard_checked;
+                out_verdict->proof_seq = base_v.proof_seq;
+                out_verdict->proof_hash = base_v.proof_hash;
+            }
+            return gdec;
+        }
+        if (ctx->guard_threshold > 0 && guard_score >= ctx->guard_threshold) {
+            kira_acl_decision_t gdec = kira_l3_srm_emit_proof(
+                arena, tok, KIRA_ACL_DECISION_DENY_EXPLICIT,
+                desired_caps, 0U, ctx->required_privs, 0ULL,
+                path_hash, eval_flags, &base_v);
+            if (out_verdict != NULL) {
+                out_verdict->decision = (int32_t)gdec;
+                out_verdict->used_privs = used_privs;
+                out_verdict->epoch_seen = epoch_seen;
+                out_verdict->anomaly_score = base_v.anomaly_score;
+                out_verdict->guard_score = guard_score;
+                out_verdict->mic_checked = mic_checked;
+                out_verdict->priv_checked = priv_checked;
+                out_verdict->guard_checked = guard_checked;
+                out_verdict->proof_seq = base_v.proof_seq;
+                out_verdict->proof_hash = base_v.proof_hash;
+            }
+            return gdec;
+        }
+    }
+
+    /* 5. DACL + dual-pass restricted_sids + optional AF_UNIX gate */
+    kira_acl_decision_t final_dec = kira_l3_srm_evaluate(
+        arena, tok, desired_caps, KIRA_L3_PRIV_NONE, opt_path, &base_v);
+    if (out_verdict != NULL) {
+        out_verdict->decision = (int32_t)final_dec;
+        out_verdict->granted_caps = base_v.granted_caps;
+        out_verdict->used_privs = used_privs;
+        out_verdict->missing_privs = base_v.missing_privs;
+        out_verdict->epoch_seen = epoch_seen;
+        out_verdict->anomaly_score = base_v.anomaly_score;
+        out_verdict->guard_score = guard_score;
+        out_verdict->mic_checked = mic_checked;
+        out_verdict->priv_checked = priv_checked;
+        out_verdict->guard_checked = guard_checked;
+        out_verdict->restricted_ok = base_v.restricted_pass_checked ? 1U : 0U;
+        out_verdict->unix_gate_ok = base_v.unix_gate_checked ? 1U : 0U;
+        out_verdict->proof_seq = base_v.proof_seq;
+        out_verdict->proof_hash = base_v.proof_hash;
+    }
+    return final_dec;
+}
+
 /*
  * Truss contract: kira_fast_acl_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain,
  *               bitmask, 0-float INT8 anomaly scorer, Layer-3 SRM impersonation,
- *               DENY_ONLY group, restricted_sids, privilege, proof-chain, MIC, and
- *               Study 157 Q4 handle namespace / silo directory checks pass.
+ *               DENY_ONLY group, restricted_sids, privilege, proof-chain, MIC,
+ *               handle namespace / silo directory, and unified policy (P1-P5) checks pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    none outside stack frame and temporary SRM/handle hugepage arenas.
  */
@@ -2297,6 +2619,140 @@ int kira_fast_acl_selftest(void) {
         kira_l3_hns_destroy(&hns);
         kira_l3_srm_arena_destroy(&srm);
         return -31;
+    }
+
+    /* 8. Unified MIC + PRIVILEGE_SET (ALL/ANY) + 0-float INT8 guard proofs (P1-P5) */
+    _Static_assert(sizeof(kira_acl_token_t) + sizeof(kira_acl_unix_gate_t) +
+                       sizeof(kira_l3_srm_arena_t) + sizeof(kira_l3_token_t) +
+                       sizeof(kira_l3_srm_verdict_t) + sizeof(kira_l3_handle_ns_t) +
+                       sizeof(kira_l3_policy_ctx_t) + sizeof(kira_l3_srm_policy_verdict_t) < 65536U,
+                   "kira_fast_acl_selftest stack frame with policy ctx must stay under 64 KiB");
+
+    kira_l3_policy_ctx_t pctx;
+    kira_l3_srm_policy_verdict_t pv;
+
+    /* P1: MIC deny strictly BEFORE DACL (even when DACL ALLOW ACE grants KIRA_ACL_CAP_WRITE) */
+    if (kira_acl_add_ace(&srm.gate.acl, KIRA_ACL_EFFECT_ALLOW,
+                         KIRA_ACL_MATCH_GROUP, 200U,
+                         KIRA_ACL_CAP_WRITE) != KIRA_ACL_OK) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -32;
+    }
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.obj_mic_policy = KIRA_L3_MIC_NO_WRITE_UP;
+    pctx.subj_il = (uint16_t)KIRA_L3_IL_LOW;
+    pctx.obj_il = (uint16_t)KIRA_L3_IL_HIGH;
+    pctx.flags = KIRA_L3_POLICY_FLAG_MIC;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_WRITE,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        pv.mic_checked != 1U || pv.granted_caps != 0U) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -33;
+    }
+
+    /* P2: ALL privilege semantics pass/fail */
+    l3tok.priv_present = KIRA_L3_PRIV_IMPERSONATE | KIRA_L3_PRIV_AUDIT;
+    l3tok.priv_enabled = KIRA_L3_PRIV_IMPERSONATE;
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.required_privs = KIRA_L3_PRIV_IMPERSONATE | KIRA_L3_PRIV_AUDIT;
+    pctx.priv_mode = KIRA_L3_PRIV_MODE_ALL;
+    pctx.flags = KIRA_L3_POLICY_FLAG_PRIV;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_DENY_PRIVILEGE ||
+        pv.priv_checked != 1U || pv.missing_privs != KIRA_L3_PRIV_AUDIT ||
+        pv.used_privs != 0ULL) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -34;
+    }
+    l3tok.priv_enabled = KIRA_L3_PRIV_IMPERSONATE | KIRA_L3_PRIV_AUDIT;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_ALLOW ||
+        pv.used_privs != (KIRA_L3_PRIV_IMPERSONATE | KIRA_L3_PRIV_AUDIT) ||
+        pv.missing_privs != 0ULL) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -35;
+    }
+
+    /* P3: ANY privilege semantics + exact used_privs bitmask */
+    l3tok.priv_enabled = KIRA_L3_PRIV_AUDIT;
+    pctx.required_privs = KIRA_L3_PRIV_AUDIT | KIRA_L3_PRIV_SECURITY;
+    pctx.priv_mode = KIRA_L3_PRIV_MODE_ANY;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_ALLOW ||
+        pv.used_privs != KIRA_L3_PRIV_AUDIT) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -36;
+    }
+    l3tok.priv_enabled = 0ULL;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_DENY_PRIVILEGE ||
+        pv.missing_privs != (KIRA_L3_PRIV_AUDIT | KIRA_L3_PRIV_SECURITY)) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -37;
+    }
+
+    /* P4: 0-float INT8xINT8 guard fail-closed (127) and threshold deny */
+    static const int8_t feat_ok[4] = { 2, 3, 1, 0 };
+    static const int8_t wt_ok[4]   = { 4, 5, 2, 0 }; /* dot = 25 */
+    static const int8_t wt_hi[4]   = { 10, 10, 10, 0 }; /* dot = 60 */
+    if (kira_l3_srm_guard_dot_i8(NULL, wt_ok, 4U) != KIRA_L3_GUARD_FAIL_CLOSED ||
+        kira_l3_srm_guard_dot_i8(feat_ok, wt_ok, 0U) != KIRA_L3_GUARD_FAIL_CLOSED ||
+        kira_l3_srm_guard_dot_i8(feat_ok, wt_ok, (uint8_t)(KIRA_L3_GUARD_MAX_DIM + 1U)) !=
+            KIRA_L3_GUARD_FAIL_CLOSED ||
+        kira_l3_srm_guard_dot_i8(feat_ok, wt_ok, 4U) != 25) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -38;
+    }
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.guard_feat = feat_ok;
+    pctx.guard_wt = wt_ok;
+    pctx.guard_dim = 4U;
+    pctx.guard_threshold = 40;
+    pctx.flags = KIRA_L3_POLICY_FLAG_GUARD;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_ALLOW ||
+        pv.guard_checked != 1U || pv.guard_score != 25) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -39;
+    }
+    pctx.guard_wt = wt_hi;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        pv.guard_score != 60) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -40;
+    }
+    pctx.guard_feat = NULL;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_DENY_INVALID ||
+        pv.guard_score != KIRA_L3_GUARD_FAIL_CLOSED) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -41;
+    }
+
+    /* P5: Epoch safety snapshot & wraparound invariant */
+    uint32_t epoch_before = pv.epoch_seen;
+    kira_l3_hns_invalidate_epoch(&hns);
+    pctx.guard_feat = feat_ok;
+    pctx.guard_wt = wt_ok;
+    if (kira_l3_srm_evaluate_policy(&srm, &l3tok, &pctx, KIRA_ACL_CAP_READ,
+                                    NULL, &hns, &pv) != KIRA_ACL_DECISION_ALLOW ||
+        pv.epoch_seen == epoch_before ||
+        (pv.epoch_seen & 0xFFFFU) == 0U ||
+        !kira_l3_srm_verify_proof_chain(&srm)) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -42;
     }
 
     kira_l3_hns_destroy(&hns);

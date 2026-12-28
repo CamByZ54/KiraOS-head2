@@ -2351,15 +2351,512 @@ static int kira_mvm_l3_proof_selftest(void) {
     return 0;
 }
 
+/* =========================================================================
+ * Out-of-Band Hugepage Region Descriptor Table (kira_mvm_rdt_t)
+ * ========================================================================= */
+
+#define KIRA_MVM_RDT_MAGIC          0x4B524454u /* "KRDT" */
+#define KIRA_MVM_RDT_VERSION        1u
+#define KIRA_MVM_RDT_MAX_EXT        64u
+#define KIRA_MVM_RDT_EXT_ALLOC      (1u << 0)
+#define KIRA_MVM_RDT_EXT_PINNED     (1u << 1)
+#define KIRA_MVM_RDT_EXT_VALID_MASK (KIRA_MVM_RDT_EXT_ALLOC | KIRA_MVM_RDT_EXT_PINNED)
+#define KIRA_MVM_RDT_AGE_SHIFT_MAX  3u
+
+typedef struct kira_mvm_rdt_ext {
+    uint64_t offset;      /* byte offset from backing base (4 KiB-aligned) */
+    uint32_t length;      /* byte length of extent (4 KiB-aligned, > 0) */
+    uint32_t owner_id;    /* owner tag (0 when free) */
+    uint16_t flags;       /* KIRA_MVM_RDT_EXT_* */
+    uint8_t  age_bin;     /* 0=hot, 1=warm, 2=cool, 3=cold */
+    uint8_t  access_bits; /* clock-hand reference history */
+    uint32_t reserved;    /* reserved, must be 0 */
+} kira_mvm_rdt_ext_t;
+
+_Static_assert(sizeof(kira_mvm_rdt_ext_t) == 24u,
+               "kira_mvm_rdt_ext_t must be 24 bytes");
+
+typedef struct kira_mvm_rdt {
+    uint32_t           magic;
+    uint32_t           version;
+    uint64_t           total_bytes;
+    uint64_t           used_bytes;
+    uint64_t           free_bytes;
+    uint32_t           ext_count;
+    uint32_t           clock_hand;
+    uint32_t           alloc_ops;
+    uint32_t           free_ops;
+    kira_mvm_rdt_ext_t exts[KIRA_MVM_RDT_MAX_EXT];
+} kira_mvm_rdt_t;
+
+_Static_assert(sizeof(kira_mvm_rdt_t) == 1584u,
+               "kira_mvm_rdt_t must be 1584 bytes");
+
+/*
+ * Contract: kira_mvm_rdt_init
+ *   requires:   rdt != NULL; backing != NULL && backing->ptr != NULL;
+ *               effective span is page-aligned, >= KIRA_MVM_PAGE_SIZE,
+ *               and <= UINT32_MAX (no 4 MiB cap)
+ *   ensures:    returns KIRA_MVM_OK with one free extent covering [0, span),
+ *               used_bytes == 0, free_bytes == total_bytes == span, ext_count == 1;
+ *               returns KIRA_MVM_ERR_INVALID otherwise
+ *   terminates: O(1)
+ *   effects:    zeros and initializes *rdt; zero heap allocation, zero .bss
+ */
+kira_mvm_err_t kira_mvm_rdt_init(kira_mvm_rdt_t *rdt,
+                                 const kira_huge_buf_t *backing,
+                                 uint64_t backing_bytes) {
+    if (rdt == NULL || backing == NULL || backing->ptr == NULL) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    uint64_t span = (backing->mapped_len > 0u)
+                        ? (uint64_t)backing->mapped_len
+                        : backing_bytes;
+    if (backing_bytes > 0u && backing->mapped_len > 0u &&
+        backing_bytes > (uint64_t)backing->mapped_len) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+    if (span < KIRA_MVM_PAGE_SIZE ||
+        (span & (KIRA_MVM_PAGE_SIZE - 1ULL)) != 0ULL ||
+        span > (uint64_t)UINT32_MAX) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    memset(rdt, 0, sizeof(*rdt));
+    rdt->magic       = KIRA_MVM_RDT_MAGIC;
+    rdt->version     = KIRA_MVM_RDT_VERSION;
+    rdt->total_bytes = span;
+    rdt->used_bytes  = 0u;
+    rdt->free_bytes  = span;
+    rdt->ext_count   = 1u;
+    rdt->clock_hand  = 0u;
+
+    rdt->exts[0].offset      = 0u;
+    rdt->exts[0].length      = (uint32_t)span;
+    rdt->exts[0].owner_id    = 0u;
+    rdt->exts[0].flags       = 0u;
+    rdt->exts[0].age_bin     = 3u;
+    rdt->exts[0].access_bits = 0u;
+    rdt->exts[0].reserved    = 0u;
+    return KIRA_MVM_OK;
+}
+
+/*
+ * Contract: kira_mvm_rdt_alloc_2m
+ *   requires:   rdt initialized with valid magic/version; owner_id != 0;
+ *               req_bytes > 0; flags subset of KIRA_MVM_RDT_EXT_VALID_MASK;
+ *               out_offset != NULL
+ *   ensures:    on KIRA_MVM_OK, allocates a 4 KiB-aligned owner-tagged extent
+ *               (splitting a larger free extent when ext_count < KIRA_MVM_RDT_MAX_EXT),
+ *               sets *out_offset, and preserves used_bytes + free_bytes == total_bytes;
+ *               on error, leaves *rdt unchanged and *out_offset == 0
+ *   terminates: bounded by KIRA_MVM_RDT_MAX_EXT
+ *   effects:    mutates *rdt descriptor slots and accounting counters, and *out_offset
+ */
+kira_mvm_err_t kira_mvm_rdt_alloc_2m(kira_mvm_rdt_t *rdt,
+                                     uint32_t owner_id,
+                                     uint32_t req_bytes,
+                                     uint16_t flags,
+                                     uint64_t *out_offset) {
+    if (out_offset != NULL) {
+        *out_offset = 0u;
+    }
+    if (rdt == NULL || out_offset == NULL ||
+        rdt->magic != KIRA_MVM_RDT_MAGIC ||
+        rdt->version != KIRA_MVM_RDT_VERSION ||
+        rdt->ext_count == 0u || rdt->ext_count > KIRA_MVM_RDT_MAX_EXT ||
+        owner_id == 0u || req_bytes == 0u ||
+        (flags & ~KIRA_MVM_RDT_EXT_VALID_MASK) != 0u) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+    if (rdt->used_bytes > rdt->total_bytes ||
+        rdt->free_bytes != (rdt->total_bytes - rdt->used_bytes)) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    const uint32_t page_mask = (uint32_t)(KIRA_MVM_PAGE_SIZE - 1ULL);
+    if (req_bytes > UINT32_MAX - page_mask) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+    const uint32_t alloc_len = (req_bytes + page_mask) & ~page_mask;
+    if (alloc_len == 0u || (uint64_t)alloc_len > rdt->free_bytes) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    for (uint32_t i = 0u; i < rdt->ext_count; ++i) {
+        kira_mvm_rdt_ext_t *e = &rdt->exts[i];
+        if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) != 0u || e->length < alloc_len) {
+            continue;
+        }
+        if (e->length > alloc_len) {
+            if (rdt->ext_count >= KIRA_MVM_RDT_MAX_EXT) {
+                /* Cannot split; keep scanning for an exact-fit free extent */
+                continue;
+            }
+            for (uint32_t j = rdt->ext_count; j > i + 1u; --j) {
+                rdt->exts[j] = rdt->exts[j - 1u];
+            }
+            kira_mvm_rdt_ext_t *rem = &rdt->exts[i + 1u];
+            rem->offset      = e->offset + (uint64_t)alloc_len;
+            rem->length      = e->length - alloc_len;
+            rem->owner_id    = 0u;
+            rem->flags       = 0u;
+            rem->age_bin     = 3u;
+            rem->access_bits = 0u;
+            rem->reserved    = 0u;
+            rdt->ext_count++;
+            e->length = alloc_len;
+        }
+
+        e->owner_id    = owner_id;
+        e->flags       = (uint16_t)(KIRA_MVM_RDT_EXT_ALLOC |
+                                    (flags & KIRA_MVM_RDT_EXT_PINNED));
+        e->age_bin     = 0u;
+        e->access_bits = 1u;
+        e->reserved    = 0u;
+
+        rdt->used_bytes += (uint64_t)alloc_len;
+        rdt->free_bytes -= (uint64_t)alloc_len;
+        if (rdt->alloc_ops < UINT32_MAX) {
+            rdt->alloc_ops++;
+        }
+        *out_offset = e->offset;
+        return KIRA_MVM_OK;
+    }
+
+    return KIRA_MVM_ERR_INVALID;
+}
+
+/*
+ * Contract: kira_mvm_rdt_free_coalesce
+ *   requires:   rdt initialized with valid magic/version; owner_id != 0;
+ *               matching extent exists at offset, is allocated, unpinned,
+ *               and matches owner_id exactly
+ *   ensures:    on KIRA_MVM_OK, frees the extent, optionally issues MADV_DONTNEED
+ *               on mapped backing, performs immediate bidirectional adjacent
+ *               coalescing, and preserves used_bytes + free_bytes == total_bytes;
+ *               on error (owner mismatch, pinned, missing), leaves *rdt unchanged
+ *   terminates: bounded by KIRA_MVM_RDT_MAX_EXT
+ *   effects:    mutates *rdt descriptor slots/counters; optional MADV_DONTNEED
+ */
+kira_mvm_err_t kira_mvm_rdt_free_coalesce(kira_mvm_rdt_t *rdt,
+                                          kira_huge_buf_t *backing,
+                                          uint64_t offset,
+                                          uint32_t owner_id,
+                                          bool dontneed) {
+    if (rdt == NULL ||
+        rdt->magic != KIRA_MVM_RDT_MAGIC ||
+        rdt->version != KIRA_MVM_RDT_VERSION ||
+        rdt->ext_count == 0u || rdt->ext_count > KIRA_MVM_RDT_MAX_EXT ||
+        owner_id == 0u) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+    if (rdt->used_bytes > rdt->total_bytes ||
+        rdt->free_bytes != (rdt->total_bytes - rdt->used_bytes)) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    uint32_t idx = rdt->ext_count;
+    for (uint32_t i = 0u; i < rdt->ext_count; ++i) {
+        if (rdt->exts[i].offset == offset) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= rdt->ext_count) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    kira_mvm_rdt_ext_t *e = &rdt->exts[idx];
+    if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) == 0u ||
+        e->owner_id != owner_id ||
+        (e->flags & KIRA_MVM_RDT_EXT_PINNED) != 0u) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    const uint32_t freed_len = e->length;
+    if ((uint64_t)freed_len > rdt->used_bytes) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    if (dontneed && backing != NULL && backing->ptr != NULL &&
+        backing->mapped_len > 0u) {
+        (void)mvm_reclaim_guest_ram_2m(backing, (size_t)offset, (size_t)freed_len);
+    }
+
+    e->owner_id    = 0u;
+    e->flags       = 0u;
+    e->age_bin     = 3u;
+    e->access_bits = 0u;
+    e->reserved    = 0u;
+
+    rdt->used_bytes -= (uint64_t)freed_len;
+    rdt->free_bytes += (uint64_t)freed_len;
+    if (rdt->free_ops < UINT32_MAX) {
+        rdt->free_ops++;
+    }
+
+    /* Immediate right-adjacent coalesce */
+    while (idx + 1u < rdt->ext_count) {
+        kira_mvm_rdt_ext_t *cur = &rdt->exts[idx];
+        kira_mvm_rdt_ext_t *nxt = &rdt->exts[idx + 1u];
+        if ((nxt->flags & KIRA_MVM_RDT_EXT_ALLOC) != 0u ||
+            cur->offset + (uint64_t)cur->length != nxt->offset ||
+            cur->length > UINT32_MAX - nxt->length) {
+            break;
+        }
+        cur->length += nxt->length;
+        for (uint32_t j = idx + 1u; j + 1u < rdt->ext_count; ++j) {
+            rdt->exts[j] = rdt->exts[j + 1u];
+        }
+        rdt->ext_count--;
+        memset(&rdt->exts[rdt->ext_count], 0, sizeof(rdt->exts[0]));
+    }
+
+    /* Immediate left-adjacent coalesce */
+    if (idx > 0u) {
+        kira_mvm_rdt_ext_t *prv = &rdt->exts[idx - 1u];
+        kira_mvm_rdt_ext_t *cur = &rdt->exts[idx];
+        if ((prv->flags & KIRA_MVM_RDT_EXT_ALLOC) == 0u &&
+            prv->offset + (uint64_t)prv->length == cur->offset &&
+            prv->length <= UINT32_MAX - cur->length) {
+            prv->length += cur->length;
+            for (uint32_t j = idx; j + 1u < rdt->ext_count; ++j) {
+                rdt->exts[j] = rdt->exts[j + 1u];
+            }
+            rdt->ext_count--;
+            memset(&rdt->exts[rdt->ext_count], 0, sizeof(rdt->exts[0]));
+        }
+    }
+
+    if (rdt->clock_hand >= rdt->ext_count) {
+        rdt->clock_hand = 0u;
+    }
+    return KIRA_MVM_OK;
+}
+
+/*
+ * Contract: kira_mvm_rdt_age_and_bins
+ *   requires:   rdt initialized with valid magic/version and conserved byte totals;
+ *               balloon may be NULL
+ *   ensures:    advances clock hand by min(scan_steps, ext_count) aging unpinned
+ *               allocated extents toward cold bin 3, updates balloon->ws_bin_bytes[0..3]
+ *               when balloon != NULL, and returns a 0-float INT8 pressure/fragmentation
+ *               score in [0, 126], or 127 fail-closed on invalid/inconsistent state
+ *   terminates: bounded by KIRA_MVM_RDT_MAX_EXT
+ *   effects:    mutates rdt clock_hand/age_bin/access_bits and optional balloon->ws_bin_bytes
+ */
+int8_t kira_mvm_rdt_age_and_bins(kira_mvm_rdt_t *rdt,
+                                 kira_mvm_balloon_t *balloon,
+                                 uint32_t scan_steps) {
+    if (rdt == NULL ||
+        rdt->magic != KIRA_MVM_RDT_MAGIC ||
+        rdt->version != KIRA_MVM_RDT_VERSION ||
+        rdt->total_bytes == 0u ||
+        rdt->ext_count == 0u || rdt->ext_count > KIRA_MVM_RDT_MAX_EXT ||
+        rdt->used_bytes > rdt->total_bytes ||
+        rdt->free_bytes != (rdt->total_bytes - rdt->used_bytes)) {
+        return 127;
+    }
+
+    const uint32_t steps = (scan_steps > rdt->ext_count)
+                               ? rdt->ext_count
+                               : scan_steps;
+    for (uint32_t s = 0u; s < steps; ++s) {
+        uint32_t idx = rdt->clock_hand % rdt->ext_count;
+        rdt->clock_hand = (idx + 1u) % rdt->ext_count;
+        kira_mvm_rdt_ext_t *e = &rdt->exts[idx];
+        if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) == 0u ||
+            (e->flags & KIRA_MVM_RDT_EXT_PINNED) != 0u) {
+            continue;
+        }
+        if (e->access_bits != 0u) {
+            e->access_bits >>= 1u;
+        } else if (e->age_bin < KIRA_MVM_RDT_AGE_SHIFT_MAX) {
+            e->age_bin++;
+        }
+    }
+
+    uint64_t bins[KIRA_MVM_WS_BINS] = {0u, 0u, 0u, 0u};
+    uint64_t sum_used = 0u;
+    uint64_t sum_free = 0u;
+    for (uint32_t i = 0u; i < rdt->ext_count; ++i) {
+        const kira_mvm_rdt_ext_t *e = &rdt->exts[i];
+        if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) != 0u) {
+            uint8_t b = (e->age_bin < KIRA_MVM_WS_BINS) ? e->age_bin : 3u;
+            bins[b] = sat_add_u64(bins[b], (uint64_t)e->length);
+            sum_used = sat_add_u64(sum_used, (uint64_t)e->length);
+        } else {
+            sum_free = sat_add_u64(sum_free, (uint64_t)e->length);
+        }
+    }
+
+    if (sum_used != rdt->used_bytes || sum_free != rdt->free_bytes ||
+        sat_add_u64(sum_used, sum_free) != rdt->total_bytes) {
+        return 127;
+    }
+
+    if (balloon != NULL) {
+        for (uint32_t b = 0u; b < KIRA_MVM_WS_BINS; ++b) {
+            balloon->ws_bin_bytes[b] = bins[b];
+        }
+    }
+
+    /* 0-float INT8 score in [0, 126]: used share + cold share + fragmentation */
+    uint64_t used_bps = (rdt->used_bytes <= (UINT64_MAX / 10000u))
+                            ? ((rdt->used_bytes * 10000u) / rdt->total_bytes)
+                            : 10000u;
+    uint32_t used_pts = (uint32_t)((used_bps * 70u) / 10000u);
+
+    uint32_t cold_pts = 0u;
+    if (rdt->used_bytes > 0u) {
+        uint64_t cold_bps = (bins[3] <= (UINT64_MAX / 10000u))
+                                ? ((bins[3] * 10000u) / rdt->used_bytes)
+                                : 10000u;
+        cold_pts = (uint32_t)((cold_bps * 30u) / 10000u);
+    }
+
+    uint32_t frag_pts = (rdt->ext_count * 26u) / KIRA_MVM_RDT_MAX_EXT;
+    uint32_t score = used_pts + cold_pts + frag_pts;
+    if (score > 126u) {
+        score = 126u;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_mvm_rdt_selftest
+ *   requires:   true
+ *   ensures:    returns 0 iff alloc/split, owner-mismatch reject, pinned-free reject,
+ *               bidirectional coalesce, clock-hand aging bins, and total byte
+ *               conservation checks all pass
+ *   terminates: O(1)
+ *   effects:    stack-local test state and bounded 2 MiB test mmap/munmap only
+ */
+static int kira_mvm_rdt_selftest(void) {
+    kira_huge_buf_t arena = {0};
+    if (!mvm_alloc_guest_ram_2m(KIRA_HUGEPAGE_SIZE, &arena)) {
+        return -1;
+    }
+
+    kira_mvm_rdt_t rdt;
+    kira_mvm_balloon_t bl;
+    memset(&bl, 0, sizeof(bl));
+    const uint64_t span = (arena.mapped_len > 0u)
+                              ? (uint64_t)arena.mapped_len
+                              : (uint64_t)KIRA_HUGEPAGE_SIZE;
+
+    /* 1. Init & conservation */
+    if (kira_mvm_rdt_init(NULL, &arena, span) != KIRA_MVM_ERR_INVALID ||
+        kira_mvm_rdt_init(&rdt, &arena, span) != KIRA_MVM_OK ||
+        rdt.ext_count != 1u ||
+        rdt.used_bytes != 0u ||
+        rdt.free_bytes != span ||
+        rdt.total_bytes != span) {
+        kira_huge_free(&arena);
+        return -2;
+    }
+
+    /* 2. Alloc & split (3 extents: A=256 KiB, B=512 KiB, C=256 KiB pinned) */
+    uint64_t off_a = 0u, off_b = 0u, off_c = 0u;
+    const uint32_t sz_a = 256u * 1024u;
+    const uint32_t sz_b = 512u * 1024u;
+    const uint32_t sz_c = 256u * 1024u;
+    if (kira_mvm_rdt_alloc_2m(&rdt, 101u, sz_a, 0u, &off_a) != KIRA_MVM_OK ||
+        kira_mvm_rdt_alloc_2m(&rdt, 202u, sz_b, 0u, &off_b) != KIRA_MVM_OK ||
+        kira_mvm_rdt_alloc_2m(&rdt, 303u, sz_c, KIRA_MVM_RDT_EXT_PINNED, &off_c) != KIRA_MVM_OK) {
+        kira_huge_free(&arena);
+        return -3;
+    }
+    if (off_a != 0u || off_b != (uint64_t)sz_a || off_c != (uint64_t)(sz_a + sz_b) ||
+        rdt.ext_count != 4u ||
+        rdt.used_bytes + rdt.free_bytes != rdt.total_bytes) {
+        kira_huge_free(&arena);
+        return -4;
+    }
+
+    /* 3. Owner-mismatch reject & pinned-free reject (state must stay intact) */
+    const uint64_t used_before = rdt.used_bytes;
+    if (kira_mvm_rdt_free_coalesce(&rdt, &arena, off_a, 999u, false) != KIRA_MVM_ERR_INVALID ||
+        kira_mvm_rdt_free_coalesce(&rdt, &arena, off_c, 303u, false) != KIRA_MVM_ERR_INVALID ||
+        rdt.used_bytes != used_before || rdt.ext_count != 4u) {
+        kira_huge_free(&arena);
+        return -5;
+    }
+
+    /* 4. Clock-hand aging feeds ws_bin_bytes[0..3] with INT8 guard [0..126] */
+    int8_t s0 = kira_mvm_rdt_age_and_bins(&rdt, &bl, rdt.ext_count);
+    if (s0 < 0 || s0 >= 127 ||
+        bl.ws_bin_bytes[0] != (uint64_t)(sz_a + sz_b + sz_c)) {
+        kira_huge_free(&arena);
+        return -6;
+    }
+    /* Three more full passes age unpinned A+B from hot(0)->cold(3); pinned C stays hot(0) */
+    for (int pass = 0; pass < 3; ++pass) {
+        int8_t sp = kira_mvm_rdt_age_and_bins(&rdt, &bl, rdt.ext_count);
+        if (sp < 0 || sp >= 127) {
+            kira_huge_free(&arena);
+            return -7;
+        }
+    }
+    if (bl.ws_bin_bytes[0] != (uint64_t)sz_c ||
+        bl.ws_bin_bytes[3] != (uint64_t)(sz_a + sz_b)) {
+        kira_huge_free(&arena);
+        return -8;
+    }
+
+    /* Fail-closed 127 on NULL or corrupted byte accounting */
+    if (kira_mvm_rdt_age_and_bins(NULL, &bl, 1u) != 127) {
+        kira_huge_free(&arena);
+        return -9;
+    }
+    rdt.free_bytes ^= 0x1000ULL;
+    if (kira_mvm_rdt_age_and_bins(&rdt, &bl, 1u) != 127) {
+        kira_huge_free(&arena);
+        return -10;
+    }
+    rdt.free_bytes ^= 0x1000ULL;
+
+    /* 5. Bidirectional adjacent coalescing + optional MADV_DONTNEED */
+    /* Unpin C, free C (right-coalesce with tail free), free A, free B (bridges A + C) */
+    rdt.exts[2].flags &= (uint16_t)(~KIRA_MVM_RDT_EXT_PINNED);
+    if (kira_mvm_rdt_free_coalesce(&rdt, &arena, off_c, 303u, true) != KIRA_MVM_OK ||
+        rdt.ext_count != 3u) {
+        kira_huge_free(&arena);
+        return -11;
+    }
+    if (kira_mvm_rdt_free_coalesce(&rdt, &arena, off_a, 101u, false) != KIRA_MVM_OK ||
+        rdt.ext_count != 3u) {
+        kira_huge_free(&arena);
+        return -12;
+    }
+    if (kira_mvm_rdt_free_coalesce(&rdt, &arena, off_b, 202u, true) != KIRA_MVM_OK ||
+        rdt.ext_count != 1u ||
+        rdt.used_bytes != 0u ||
+        rdt.free_bytes != rdt.total_bytes ||
+        rdt.exts[0].offset != 0u ||
+        rdt.exts[0].length != (uint32_t)rdt.total_bytes) {
+        kira_huge_free(&arena);
+        return -13;
+    }
+
+    kira_huge_free(&arena);
+    return 0;
+}
+
 /*
  * requires: true
- * ensures:  returns 0 iff all seccomp syscall anomaly scorer and proof ledger checks pass
+ * ensures:  returns 0 iff all seccomp syscall anomaly scorer, RDT, and proof ledger checks pass
  * terminates: O(1)
- * effects:  none (pure)
+ * effects:  stack-local test state and bounded test mmap/munmap only
  */
 int kira_seccomp_anomaly_selftest_with_proof(void) {
     if (kira_seccomp_anomaly_selftest() != 0) {
         return -1;
+    }
+    if (kira_mvm_rdt_selftest() != 0) {
+        return -2;
     }
     return kira_mvm_l3_proof_selftest();
 }

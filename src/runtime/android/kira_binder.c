@@ -1,5 +1,12 @@
-#include "kira_binder.h"
+#if !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200809L)
+#undef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 
+#include "kira_binder.h"
+#include "kira_hugepage.h"
+
+#include <stdatomic.h>
 #include <string.h>
 
 /*
@@ -328,9 +335,13 @@ kira_binder_status_t kira_binder_parcel_write_string16(kira_binder_parcel_t *p,
         return kira_binder_parcel_write_i32(p, -1);
     }
 
-    /* Pass 1: validate UTF-8 and count UTF-16 code units */
+    /* Pass 1: bounded scan, validate UTF-8, and count UTF-16 code units */
     const uint8_t *src = (const uint8_t *)utf8;
-    size_t src_len = strlen(utf8);
+    size_t max_utf8_bytes = (size_t)KIRA_BINDER_MAX_STRING16_UNITS * 3U;
+    size_t src_len = strnlen(utf8, max_utf8_bytes + 1U);
+    if (src_len > max_utf8_bytes) {
+        return KIRA_BINDER_ERR_OVERFLOW;
+    }
     size_t idx = 0U;
     size_t u16_units = 0U;
     while (idx < src_len) {
@@ -765,7 +776,7 @@ kira_binder_status_t kira_binder_sm_add(kira_binder_sm_t *sm,
     if (!sm || !name || name[0] == '\0' || handle == KIRA_BINDER_SM_HANDLE) {
         return KIRA_BINDER_ERR_INVAL;
     }
-    size_t name_len = strlen(name);
+    size_t name_len = strnlen(name, KIRA_BINDER_SERVICE_NAME_MAX);
     if (name_len >= KIRA_BINDER_SERVICE_NAME_MAX) {
         return KIRA_BINDER_ERR_INVAL;
     }
@@ -981,4 +992,496 @@ const char *kira_binder_status_str(kira_binder_status_t status) {
         case KIRA_BINDER_ERR_CONFLICT:   return "ECONFLICT";
         default:                         return "EUNKNOWN";
     }
+}
+
+/* --------------------------------------------------------------------------
+ * Dual-View Identity-Pinned Zero-Copy Binder Channel
+ * -------------------------------------------------------------------------- */
+#define KIRA_BINDER_VIEW_MAX_SLOTS    64U
+#define KIRA_BINDER_VIEW_GUARD_MAX_OK 126
+#define KIRA_BINDER_VIEW_GUARD_FAIL   127
+
+#define KIRA_BINDER_VIEW_STATE_FREE        0U
+#define KIRA_BINDER_VIEW_STATE_PUBLISHED   1U
+#define KIRA_BINDER_VIEW_STATE_ACQUIRED_RO 2U
+
+#define KIRA_BINDER_VIEW_FLAG_RO_SEALED 0x00000001U
+
+typedef struct kira_binder_view_desc {
+    uint64_t           msg_id;
+    uint64_t           callback_id;
+    uint64_t           offset;
+    uint32_t           len;
+    uint32_t           generation;
+    uint32_t           sender_uid;
+    uint32_t           receiver_uid;
+    _Atomic uint32_t   state;
+    uint32_t           flags;
+    int8_t             guard_score;
+    uint8_t            reserved[7];
+    _Atomic uint64_t   epoch;
+} kira_binder_view_desc_t;
+
+_Static_assert(sizeof(kira_binder_view_desc_t) == 64U,
+               "kira_binder_view_desc_t must be exactly 64 bytes");
+
+typedef struct kira_binder_view_channel {
+    uint8_t                 *rw_base;
+    const uint8_t           *ro_base;
+    size_t                   backing_len;
+    uint32_t                 pinned_sender_uid;
+    uint32_t                 pinned_receiver_uid;
+    _Atomic uint64_t         next_epoch;
+    _Atomic uint32_t         next_generation;
+    kira_binder_view_desc_t  slots[KIRA_BINDER_VIEW_MAX_SLOTS];
+} kira_binder_view_channel_t;
+
+/*
+ * Zero-float INT8 guard for dual-view acquire/publish validation.
+ * requires:   ch != NULL.
+ * ensures:    returns score in [0..126] when identity, span, and caller score are valid;
+ *             returns KIRA_BINDER_VIEW_GUARD_FAIL (127) fail-closed otherwise.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static int8_t kira_binder_view_guard_i8(const kira_binder_view_channel_t *ch,
+                                        uint64_t offset,
+                                        uint32_t len,
+                                        uint32_t sender_uid,
+                                        uint32_t receiver_uid,
+                                        int8_t caller_guard_score) {
+    if (!ch || !ch->ro_base || ch->backing_len == 0U || len == 0U) {
+        return (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL;
+    }
+    if (offset > (uint64_t)ch->backing_len ||
+        (uint64_t)len > (uint64_t)ch->backing_len - offset) {
+        return (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL;
+    }
+    if (sender_uid != ch->pinned_sender_uid ||
+        receiver_uid != ch->pinned_receiver_uid) {
+        return (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL;
+    }
+    if (caller_guard_score < 0 ||
+        caller_guard_score > (int8_t)KIRA_BINDER_VIEW_GUARD_MAX_OK) {
+        return (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL;
+    }
+    return caller_guard_score;
+}
+
+/*
+ * Check whether [offset, offset + len) overlaps any currently active slot.
+ * requires:   ch != NULL, offset + len does not wrap.
+ * ensures:    returns true iff an active slot intersects [offset, offset + len).
+ * terminates: O(KIRA_BINDER_VIEW_MAX_SLOTS).
+ * effects:    none (reads slot atomics with acquire ordering).
+ */
+static bool kira_binder_view_has_overlap(const kira_binder_view_channel_t *ch,
+                                         uint64_t offset,
+                                         uint32_t len) {
+    uint64_t end = offset + (uint64_t)len;
+    for (size_t i = 0U; i < KIRA_BINDER_VIEW_MAX_SLOTS; ++i) {
+        uint32_t st = atomic_load_explicit(&ch->slots[i].state, memory_order_acquire);
+        if (st == KIRA_BINDER_VIEW_STATE_FREE) {
+            continue;
+        }
+        uint64_t s_off = ch->slots[i].offset;
+        uint64_t s_end = s_off + (uint64_t)ch->slots[i].len;
+        if (offset < s_end && s_off < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Initialize a dual-view identity-pinned zero-copy Binder channel over backing memory.
+ * requires:   ch != NULL, backing != NULL, backing_len > 0, no integer wrap on backing span.
+ * ensures:    binds rw_base/ro_base dual views, pins sender/receiver UIDs, initializes
+ *             all KIRA_BINDER_VIEW_MAX_SLOTS descriptors to FREE with generation 0.
+ * terminates: O(KIRA_BINDER_VIEW_MAX_SLOTS).
+ * effects:    writes *ch.
+ */
+kira_binder_status_t kira_binder_view_channel_init(kira_binder_view_channel_t *ch,
+                                                   void *backing,
+                                                   size_t backing_len,
+                                                   uint32_t pinned_sender_uid,
+                                                   uint32_t pinned_receiver_uid) {
+    if (!ch || !backing || backing_len == 0U ||
+        !kira_huge_truss_range_valid(backing, backing_len)) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
+    memset(ch, 0, sizeof(*ch));
+    ch->rw_base = (uint8_t *)backing;
+    ch->ro_base = (const uint8_t *)backing;
+    ch->backing_len = backing_len;
+    ch->pinned_sender_uid = pinned_sender_uid;
+    ch->pinned_receiver_uid = pinned_receiver_uid;
+    atomic_init(&ch->next_epoch, 1ULL);
+    atomic_init(&ch->next_generation, 1U);
+    for (size_t i = 0U; i < KIRA_BINDER_VIEW_MAX_SLOTS; ++i) {
+        atomic_init(&ch->slots[i].state, KIRA_BINDER_VIEW_STATE_FREE);
+        atomic_init(&ch->slots[i].epoch, 0ULL);
+    }
+    return KIRA_BINDER_OK;
+}
+
+/*
+ * Publish a zero-copy RO-sealed view descriptor into the channel.
+ * requires:   ch != NULL, offset/len within backing_len and non-overlapping with active slots,
+ *             sender_uid == ch->pinned_sender_uid, receiver_uid == ch->pinned_receiver_uid,
+ *             guard_score in [0..126] (127 fails closed), out_slot/out_generation non-NULL.
+ * ensures:    claims a FREE slot atomically, stamps (msg_id, callback_id, generation, epoch),
+ *             sets KIRA_BINDER_VIEW_FLAG_RO_SEALED, and transitions slot to PUBLISHED.
+ * terminates: O(KIRA_BINDER_VIEW_MAX_SLOTS).
+ * effects:    updates selected slot descriptor, channel epoch/generation atomics, and outputs.
+ */
+kira_binder_status_t kira_binder_view_publish(kira_binder_view_channel_t *ch,
+                                              uint64_t msg_id,
+                                              uint64_t callback_id,
+                                              uint64_t offset,
+                                              uint32_t len,
+                                              uint32_t sender_uid,
+                                              uint32_t receiver_uid,
+                                              int8_t guard_score,
+                                              uint32_t *out_slot,
+                                              uint32_t *out_generation) {
+    if (!ch || !ch->rw_base || !out_slot || !out_generation) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
+    if (kira_binder_view_guard_i8(ch, offset, len, sender_uid, receiver_uid, guard_score) ==
+        (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+    if (kira_binder_view_has_overlap(ch, offset, len)) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+
+    for (size_t i = 0U; i < KIRA_BINDER_VIEW_MAX_SLOTS; ++i) {
+        uint32_t expected = KIRA_BINDER_VIEW_STATE_FREE;
+        if (!atomic_compare_exchange_strong_explicit(
+                &ch->slots[i].state, &expected,
+                KIRA_BINDER_VIEW_STATE_PUBLISHED,
+                memory_order_acq_rel, memory_order_acquire)) {
+            continue;
+        }
+        uint32_t gen = atomic_fetch_add_explicit(&ch->next_generation, 1U, memory_order_relaxed);
+        if (gen == 0U) {
+            gen = atomic_fetch_add_explicit(&ch->next_generation, 1U, memory_order_relaxed);
+        }
+        uint64_t ep = atomic_fetch_add_explicit(&ch->next_epoch, 1ULL, memory_order_relaxed);
+
+        ch->slots[i].msg_id = msg_id;
+        ch->slots[i].callback_id = callback_id;
+        ch->slots[i].offset = offset;
+        ch->slots[i].len = len;
+        ch->slots[i].generation = gen;
+        ch->slots[i].sender_uid = sender_uid;
+        ch->slots[i].receiver_uid = receiver_uid;
+        ch->slots[i].flags = KIRA_BINDER_VIEW_FLAG_RO_SEALED;
+        ch->slots[i].guard_score = guard_score;
+        memset(ch->slots[i].reserved, 0, sizeof(ch->slots[i].reserved));
+        atomic_store_explicit(&ch->slots[i].epoch, ep, memory_order_release);
+
+        *out_slot = (uint32_t)i;
+        *out_generation = gen;
+        return KIRA_BINDER_OK;
+    }
+    return KIRA_BINDER_ERR_FULL;
+}
+
+/*
+ * Acquire a read-only zero-copy parcel view of a published RO-sealed slot.
+ * requires:   ch != NULL, slot_idx < KIRA_BINDER_VIEW_MAX_SLOTS, out_parcel != NULL,
+ *             caller_uid == ch->pinned_receiver_uid, matching (msg_id, callback_id, expected_gen).
+ * ensures:    verifies RO_SEALED flag, 0-float INT8 guard in [0..126] (127 fail-closed),
+ *             identity pin, and correlation tuple; transitions PUBLISHED -> ACQUIRED_RO
+ *             atomically and initializes *out_parcel as read-only over ch->ro_base + offset.
+ * terminates: O(1).
+ * effects:    updates slot state/epoch atomics and writes *out_parcel on KIRA_BINDER_OK.
+ */
+kira_binder_status_t kira_binder_view_acquire_ro(kira_binder_view_channel_t *ch,
+                                                 uint32_t slot_idx,
+                                                 uint64_t expected_msg_id,
+                                                 uint64_t expected_callback_id,
+                                                 uint32_t expected_gen,
+                                                 uint32_t caller_uid,
+                                                 kira_binder_parcel_t *out_parcel) {
+    if (!ch || !ch->ro_base || !out_parcel || slot_idx >= KIRA_BINDER_VIEW_MAX_SLOTS) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
+    if (caller_uid != ch->pinned_receiver_uid) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+
+    kira_binder_view_desc_t *slot = &ch->slots[slot_idx];
+    uint32_t expected_state = KIRA_BINDER_VIEW_STATE_PUBLISHED;
+    if (!atomic_compare_exchange_strong_explicit(
+            &slot->state, &expected_state,
+            KIRA_BINDER_VIEW_STATE_ACQUIRED_RO,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+
+    /* Validate correlation, RO seal, identity pin, and INT8 guard after exclusive claim */
+    int8_t g = kira_binder_view_guard_i8(ch, slot->offset, slot->len,
+                                         slot->sender_uid, caller_uid,
+                                         slot->guard_score);
+    bool ok = ((slot->flags & KIRA_BINDER_VIEW_FLAG_RO_SEALED) != 0U) &&
+              (slot->generation == expected_gen) &&
+              (slot->msg_id == expected_msg_id) &&
+              (slot->callback_id == expected_callback_id) &&
+              (g != (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL);
+    if (!ok) {
+        /* Roll back slot to PUBLISHED fail-closed without releasing ownership */
+        atomic_store_explicit(&slot->state, KIRA_BINDER_VIEW_STATE_PUBLISHED, memory_order_release);
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+
+    uint64_t ep = atomic_fetch_add_explicit(&ch->next_epoch, 1ULL, memory_order_relaxed);
+    atomic_store_explicit(&slot->epoch, ep, memory_order_release);
+    kira_binder_parcel_init_ro(out_parcel, ch->ro_base + (size_t)slot->offset, (size_t)slot->len);
+    return KIRA_BINDER_OK;
+}
+
+/*
+ * Release a previously acquired zero-copy view slot back to FREE.
+ * requires:   ch != NULL, slot_idx < KIRA_BINDER_VIEW_MAX_SLOTS,
+ *             caller_uid == ch->pinned_receiver_uid, matching expected_gen.
+ * ensures:    transitions ACQUIRED_RO -> FREE only when generation and receiver UID match;
+ *             leaves slot untouched and returns KIRA_BINDER_ERR_CONFLICT on mismatch.
+ * terminates: O(1).
+ * effects:    clears slot descriptor metadata and advances epoch atomic on KIRA_BINDER_OK.
+ */
+kira_binder_status_t kira_binder_view_release(kira_binder_view_channel_t *ch,
+                                              uint32_t slot_idx,
+                                              uint32_t expected_gen,
+                                              uint32_t caller_uid) {
+    if (!ch || slot_idx >= KIRA_BINDER_VIEW_MAX_SLOTS) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
+    if (caller_uid != ch->pinned_receiver_uid) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+
+    kira_binder_view_desc_t *slot = &ch->slots[slot_idx];
+    uint32_t cur_state = atomic_load_explicit(&slot->state, memory_order_acquire);
+    if (cur_state != KIRA_BINDER_VIEW_STATE_ACQUIRED_RO) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+    if (slot->generation != expected_gen || slot->receiver_uid != caller_uid) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+
+    uint64_t ep = atomic_fetch_add_explicit(&ch->next_epoch, 1ULL, memory_order_relaxed);
+    slot->msg_id = 0ULL;
+    slot->callback_id = 0ULL;
+    slot->offset = 0ULL;
+    slot->len = 0U;
+    slot->generation = 0U;
+    slot->sender_uid = 0U;
+    slot->receiver_uid = 0U;
+    slot->flags = 0U;
+    slot->guard_score = 0;
+    atomic_store_explicit(&slot->epoch, ep, memory_order_release);
+    atomic_store_explicit(&slot->state, KIRA_BINDER_VIEW_STATE_FREE, memory_order_release);
+    return KIRA_BINDER_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * Identity-Pinned Service Manager Registration
+ * -------------------------------------------------------------------------- */
+typedef struct kira_binder_sm_pin_entry {
+    bool      in_use;
+    uintptr_t sm_id;
+    uint32_t  handle;
+    uint32_t  owner_uid;
+} kira_binder_sm_pin_entry_t;
+
+static kira_binder_sm_pin_entry_t g_sm_pins[KIRA_BINDER_SM_MAX_SERVICES];
+
+/*
+ * Register or update a service with explicit owner/caller UID pinning.
+ * requires:   sm != NULL, name != NULL && name[0] != '\0', handle != 0,
+ *             strnlen(name, KIRA_BINDER_SERVICE_NAME_MAX) < KIRA_BINDER_SERVICE_NAME_MAX.
+ * ensures:    rejects registration when caller_uid != owner_uid or when an existing
+ *             service/handle pin belongs to a different owner_uid; delegates to
+ *             kira_binder_sm_add and records owner pin on KIRA_BINDER_OK.
+ * terminates: O(KIRA_BINDER_SM_MAX_SERVICES).
+ * effects:    mutates *sm and internal pin table g_sm_pins on KIRA_BINDER_OK.
+ */
+kira_binder_status_t kira_binder_sm_add_pinned(kira_binder_sm_t *sm,
+                                               const char *name,
+                                               uint32_t handle,
+                                               uint32_t owner_uid,
+                                               uint32_t caller_uid) {
+    if (!sm || !name || name[0] == '\0' || handle == KIRA_BINDER_SM_HANDLE) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
+    if (caller_uid != owner_uid) {
+        return KIRA_BINDER_ERR_CONFLICT;
+    }
+    size_t name_len = strnlen(name, KIRA_BINDER_SERVICE_NAME_MAX);
+    if (name_len >= KIRA_BINDER_SERVICE_NAME_MAX) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
+
+    uintptr_t sm_id = (uintptr_t)sm;
+    int existing_idx = sm_find_by_name(sm, name);
+    int pin_idx = -1;
+    int free_pin = -1;
+
+    for (size_t i = 0U; i < KIRA_BINDER_SM_MAX_SERVICES; ++i) {
+        if (!g_sm_pins[i].in_use) {
+            if (free_pin < 0) {
+                free_pin = (int)i;
+            }
+            continue;
+        }
+        if (g_sm_pins[i].sm_id == sm_id && g_sm_pins[i].handle == handle) {
+            pin_idx = (int)i;
+            if (g_sm_pins[i].owner_uid != caller_uid) {
+                return KIRA_BINDER_ERR_CONFLICT;
+            }
+        }
+        if (existing_idx >= 0 &&
+            g_sm_pins[i].sm_id == sm_id &&
+            g_sm_pins[i].handle == sm->entries[existing_idx].handle) {
+            if (g_sm_pins[i].owner_uid != caller_uid) {
+                return KIRA_BINDER_ERR_CONFLICT;
+            }
+            if (pin_idx < 0) {
+                pin_idx = (int)i;
+            }
+        }
+    }
+
+    if (pin_idx < 0 && free_pin < 0) {
+        return KIRA_BINDER_ERR_FULL;
+    }
+
+    kira_binder_status_t st = kira_binder_sm_add(sm, name, handle);
+    if (st != KIRA_BINDER_OK) {
+        return st;
+    }
+
+    int target = (pin_idx >= 0) ? pin_idx : free_pin;
+    g_sm_pins[target].in_use = true;
+    g_sm_pins[target].sm_id = sm_id;
+    g_sm_pins[target].handle = handle;
+    g_sm_pins[target].owner_uid = owner_uid;
+    return KIRA_BINDER_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * Replayable Selftest: Dual-View Binder Channel & UID Pinning
+ * -------------------------------------------------------------------------- */
+/*
+ * Execute replayable selftest covering UID pin mismatch, zero-copy lifecycle,
+ * stale generation rejection, correlation mismatch rejection, and INT8 guard fail-closed.
+ * requires:   none.
+ * ensures:    returns true iff all 5 proof cases pass with deterministic outcomes.
+ * terminates: bounded O(KIRA_BINDER_VIEW_MAX_SLOTS).
+ * effects:    uses stack-local channel/buffer (< 16 KiB) and temporary SM pin entries.
+ */
+bool kira_binder_view_selftest(void) {
+    /* Case 1: UID pin mismatch on service registration */
+    kira_binder_sm_t sm;
+    kira_binder_sm_init(&sm);
+    if (kira_binder_sm_add_pinned(&sm, "kira.test.svc", 11U, 1000U, 2000U) !=
+        KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+    if (kira_binder_sm_add_pinned(&sm, "kira.test.svc", 11U, 1000U, 1000U) !=
+        KIRA_BINDER_OK) {
+        return false;
+    }
+    if (kira_binder_sm_add_pinned(&sm, "kira.test.svc", 11U, 2000U, 2000U) !=
+        KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+
+    /* Case 2: Zero-copy publish / acquire_ro / release */
+    uint8_t backing[256];
+    memset(backing, 0, sizeof(backing));
+    backing[0] = 0x5AU;
+    backing[1] = 0xA5U;
+    backing[2] = 0xC3U;
+    backing[3] = 0x3CU;
+
+    kira_binder_view_channel_t ch;
+    if (kira_binder_view_channel_init(&ch, backing, sizeof(backing), 1000U, 2000U) !=
+        KIRA_BINDER_OK) {
+        return false;
+    }
+
+    uint32_t slot = 0U;
+    uint32_t gen = 0U;
+    if (kira_binder_view_publish(&ch, 0x101ULL, 0x202ULL, 0ULL, 16U,
+                                 1000U, 2000U, 10, &slot, &gen) != KIRA_BINDER_OK) {
+        return false;
+    }
+
+    kira_binder_parcel_t ro;
+    if (kira_binder_view_acquire_ro(&ch, slot, 0x101ULL, 0x202ULL, gen, 2000U, &ro) !=
+        KIRA_BINDER_OK) {
+        return false;
+    }
+    if (!ro.read_only || ro.data != ch.ro_base || ro.size != 16U) {
+        return false;
+    }
+    if (kira_binder_view_release(&ch, slot, gen, 2000U) != KIRA_BINDER_OK) {
+        return false;
+    }
+
+    /* Case 3: Stale generation reject */
+    uint32_t slot2 = 0U;
+    uint32_t gen2 = 0U;
+    if (kira_binder_view_publish(&ch, 0x303ULL, 0x404ULL, 0ULL, 16U,
+                                 1000U, 2000U, 12, &slot2, &gen2) != KIRA_BINDER_OK) {
+        return false;
+    }
+    if (kira_binder_view_acquire_ro(&ch, slot2, 0x303ULL, 0x404ULL, gen, 2000U, &ro) !=
+        KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+
+    /* Case 4: Correlation mismatch reject (msg_id & callback_id) */
+    if (kira_binder_view_acquire_ro(&ch, slot2, 0x999ULL, 0x404ULL, gen2, 2000U, &ro) !=
+        KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+    if (kira_binder_view_acquire_ro(&ch, slot2, 0x303ULL, 0x888ULL, gen2, 2000U, &ro) !=
+        KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+    if (kira_binder_view_acquire_ro(&ch, slot2, 0x303ULL, 0x404ULL, gen2, 2000U, &ro) !=
+        KIRA_BINDER_OK) {
+        return false;
+    }
+    if (kira_binder_view_release(&ch, slot2, gen2, 2000U) != KIRA_BINDER_OK) {
+        return false;
+    }
+
+    /* Case 5: INT8 guard fail-closed (127 and negative) */
+    uint32_t bad_slot = 0U;
+    uint32_t bad_gen = 0U;
+    if (kira_binder_view_publish(&ch, 0x505ULL, 0x606ULL, 32ULL, 16U,
+                                 1000U, 2000U, (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL,
+                                 &bad_slot, &bad_gen) != KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+    if (kira_binder_view_publish(&ch, 0x505ULL, 0x606ULL, 32ULL, 16U,
+                                 1000U, 2000U, (int8_t)-1,
+                                 &bad_slot, &bad_gen) != KIRA_BINDER_ERR_CONFLICT) {
+        return false;
+    }
+
+    /* Cleanup temporary pin entries created for stack-local sm */
+    uintptr_t sm_id = (uintptr_t)&sm;
+    for (size_t i = 0U; i < KIRA_BINDER_SM_MAX_SERVICES; ++i) {
+        if (g_sm_pins[i].in_use && g_sm_pins[i].sm_id == sm_id) {
+            memset(&g_sm_pins[i], 0, sizeof(g_sm_pins[i]));
+        }
+    }
+    return true;
 }
