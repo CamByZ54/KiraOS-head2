@@ -3982,6 +3982,426 @@ static bool mg_exc_port_verify_chain(const mg_exc_port_ring_t *ring,
     return true;
 }
 
+/* =========================================================================
+ * Hardened Mach Guard-Registry Arena (2 MiB+ HugePage tier, no 4 MiB cap)
+ * Enforces immutable guard context tokens via constant-time equality,
+ * blocks unguarded port destruction and PID/domain impersonation, rejects
+ * W^X (WRITE|EXECUTE) transitions under strict CS policy, and emits a
+ * deterministic 0-float INT8 integrity/anomaly score (127 fail-closed).
+ * ========================================================================= */
+
+#define KIRA_MG_REG_MAGIC           0x4B4D475245473130ULL /* "KMGREG10" */
+#define KIRA_MG_REG_VERSION         1U
+
+#define KIRA_MG_REG_STATE_FREE      0U
+#define KIRA_MG_REG_STATE_GUARDED   1U
+#define KIRA_MG_REG_STATE_DESTROYED 2U
+
+#define KIRA_MG_REG_OP_USE          1U
+#define KIRA_MG_REG_OP_DESTROY      2U
+#define KIRA_MG_REG_OP_VM_PROT      3U
+#define KIRA_MG_REG_OP_EXC_SET      4U
+
+#define KIRA_MG_REG_SCORE_OK        ((int8_t)0)
+#define KIRA_MG_REG_SCORE_FAIL      ((int8_t)127)
+
+typedef struct mg_reg_entry {
+    uint64_t guard_token;
+    uint64_t generation;
+    uint64_t seal_digest;
+    uint32_t port_name;
+    uint32_t owner_pid;
+    uint32_t rights;
+    uint32_t caller_domain;
+    uint32_t state;
+    uint32_t cs_strict;
+} mg_reg_entry_t;
+
+typedef struct mg_reg_arena_hdr {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t capacity;
+    uint64_t arena_bytes;
+    uint64_t next_generation;
+    uint32_t active_count;
+    uint32_t violation_count;
+    int8_t   last_anomaly_score;
+    uint8_t  reserved[7];
+} mg_reg_arena_hdr_t;
+
+typedef struct mg_reg_arena {
+    kira_huge_buf_t buf;
+    uint64_t        usable_bytes;
+} mg_reg_arena_t;
+
+/*
+ * Contract: mg_reg_ct_eq_u64
+ *   requires:   none
+ *   ensures:    returns true iff expected == presented using constant-time
+ *               byte-wise volatile XOR accumulation with no early branch.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_reg_ct_eq_u64(uint64_t expected, uint64_t presented) {
+    volatile uint8_t acc = 0U;
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        uint8_t ea = (uint8_t)((expected >> (i * 8U)) & 0xFFULL);
+        uint8_t eb = (uint8_t)((presented >> (i * 8U)) & 0xFFULL);
+        acc = (uint8_t)(acc | (uint8_t)(ea ^ eb));
+    }
+    return acc == 0U;
+}
+
+/*
+ * Contract: mg_reg_entry_seal
+ *   requires:   entry != NULL
+ *   ensures:    returns deterministic FNV-1a64 integrity seal over all fields
+ *               of *entry excluding seal_digest itself.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t mg_reg_entry_seal(const mg_reg_entry_t *entry) {
+    if (entry == NULL) {
+        return 0ULL;
+    }
+    uint64_t h = mg_exc_port_fnv64_u64(KIRA_MG_EXCPORT_FNV64_OFFSET,
+                                       entry->guard_token);
+    h = mg_exc_port_fnv64_u64(h, entry->generation);
+    h = mg_exc_port_fnv64_u32(h, entry->port_name);
+    h = mg_exc_port_fnv64_u32(h, entry->owner_pid);
+    h = mg_exc_port_fnv64_u32(h, entry->rights);
+    h = mg_exc_port_fnv64_u32(h, entry->caller_domain);
+    h = mg_exc_port_fnv64_u32(h, entry->state);
+    h = mg_exc_port_fnv64_u32(h, entry->cs_strict);
+    return h;
+}
+
+/*
+ * Contract: mg_reg_arena_hdr_ro
+ *   requires:   arena may be NULL
+ *   ensures:    returns a validated const header pointer iff *arena is
+ *               initialized, truss-valid, and capacity fits inside usable_bytes.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static const mg_reg_arena_hdr_t *mg_reg_arena_hdr_ro(
+    const mg_reg_arena_t *arena) {
+    if (arena == NULL || arena->buf.ptr == NULL) {
+        return NULL;
+    }
+    if (arena->usable_bytes < sizeof(mg_reg_arena_hdr_t) ||
+        arena->usable_bytes > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    if (arena->buf.mapped_len > 0U &&
+        arena->usable_bytes > (uint64_t)arena->buf.mapped_len) {
+        return NULL;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->buf, (size_t)arena->usable_bytes) ||
+        !kira_huge_truss_range_valid(arena->buf.ptr, (size_t)arena->usable_bytes)) {
+        return NULL;
+    }
+    const mg_reg_arena_hdr_t *hdr = (const mg_reg_arena_hdr_t *)arena->buf.ptr;
+    if (hdr->magic != KIRA_MG_REG_MAGIC ||
+        hdr->version != KIRA_MG_REG_VERSION ||
+        hdr->next_generation == 0ULL ||
+        hdr->arena_bytes < sizeof(mg_reg_arena_hdr_t) ||
+        hdr->arena_bytes > arena->usable_bytes ||
+        hdr->capacity == 0U ||
+        hdr->active_count > hdr->capacity) {
+        return NULL;
+    }
+    uint64_t payload = hdr->arena_bytes - (uint64_t)sizeof(mg_reg_arena_hdr_t);
+    uint64_t max_slots = payload / (uint64_t)sizeof(mg_reg_entry_t);
+    if ((uint64_t)hdr->capacity > max_slots) {
+        return NULL;
+    }
+    return hdr;
+}
+
+/*
+ * Contract: mg_reg_arena_destroy
+ *   requires:   arena may be NULL
+ *   ensures:    releases the backing HugePage allocation and clears *arena.
+ *   terminates: O(1)
+ *   effects:    frees arena->buf and zeroes arena->usable_bytes
+ */
+static void mg_reg_arena_destroy(mg_reg_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    arena->usable_bytes = 0ULL;
+}
+
+/*
+ * Contract: mg_reg_arena_init
+ *   requires:   arena != NULL
+ *   ensures:    allocates at least max(min_bytes, 2 MiB) aligned to
+ *               KIRA_HUGE_TIER_2M via kira_huge_alloc_tier (no 4 MiB cap),
+ *               initializes the registry header, and returns 0 on success or
+ *               -1 on failure.
+ *   terminates: O(1) allocation
+ *   effects:    allocates arena->buf and writes header into backing memory
+ */
+static int mg_reg_arena_init(mg_reg_arena_t *arena, size_t min_bytes) {
+    if (arena == NULL) {
+        return -1;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    size_t req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    size_t aligned_bytes = kira_huge_align_up(req_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes == 0U) {
+        return -1;
+    }
+
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf)) {
+        return -1;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->buf, aligned_bytes)) {
+        kira_huge_free(&arena->buf);
+        return -1;
+    }
+
+    size_t usable = (arena->buf.mapped_len > 0U) ? arena->buf.mapped_len : aligned_bytes;
+    if (usable < sizeof(mg_reg_arena_hdr_t) + sizeof(mg_reg_entry_t)) {
+        kira_huge_free(&arena->buf);
+        return -1;
+    }
+
+    uint64_t payload = (uint64_t)(usable - sizeof(mg_reg_arena_hdr_t));
+    uint64_t slots = payload / (uint64_t)sizeof(mg_reg_entry_t);
+    if (slots == 0ULL) {
+        kira_huge_free(&arena->buf);
+        return -1;
+    }
+
+    mg_reg_arena_hdr_t *hdr = (mg_reg_arena_hdr_t *)arena->buf.ptr;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->magic = KIRA_MG_REG_MAGIC;
+    hdr->version = KIRA_MG_REG_VERSION;
+    hdr->capacity = (slots > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)slots;
+    hdr->arena_bytes = (uint64_t)usable;
+    hdr->next_generation = 1ULL;
+    hdr->last_anomaly_score = KIRA_MG_REG_SCORE_OK;
+
+    arena->usable_bytes = (uint64_t)usable;
+    return 0;
+}
+
+/*
+ * Contract: mg_reg_bind
+ *   requires:   arena initialized, port_name != 0, owner_pid != 0,
+ *               guard_token != 0, out_generation != NULL
+ *   ensures:    binds an immutable guard context token and integrity seal to
+ *               port_name in a free slot with monotonic generation; rejects
+ *               duplicate active port names and invalid rights/domains.
+ *   terminates: O(capacity)
+ *   effects:    writes one registry slot, increments active_count and
+ *               next_generation, writes *out_generation
+ */
+static int mg_reg_bind(mg_reg_arena_t *arena,
+                       uint32_t port_name,
+                       uint32_t owner_pid,
+                       uint32_t rights,
+                       uint32_t caller_domain,
+                       uint64_t guard_token,
+                       bool cs_strict,
+                       uint64_t *out_generation) {
+    if (out_generation != NULL) {
+        *out_generation = 0ULL;
+    }
+    if (mg_reg_arena_hdr_ro(arena) == NULL || out_generation == NULL) {
+        return -1;
+    }
+    if (port_name == 0U || owner_pid == 0U || guard_token == 0ULL) {
+        return -1;
+    }
+    if (rights == 0U || (rights & ~KIRA_MPORT_RIGHT_ALL) != 0U) {
+        return -1;
+    }
+    if (caller_domain == 0U || (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return -1;
+    }
+
+    mg_reg_arena_hdr_t *hdr = (mg_reg_arena_hdr_t *)arena->buf.ptr;
+    mg_reg_entry_t *entries =
+        (mg_reg_entry_t *)((uint8_t *)arena->buf.ptr + sizeof(mg_reg_arena_hdr_t));
+
+    uint32_t free_idx = hdr->capacity;
+    for (uint32_t i = 0U; i < hdr->capacity; ++i) {
+        if (entries[i].state == KIRA_MG_REG_STATE_GUARDED &&
+            entries[i].port_name == port_name) {
+            return -1;
+        }
+        if (free_idx == hdr->capacity && entries[i].state == KIRA_MG_REG_STATE_FREE) {
+            free_idx = i;
+        }
+    }
+    if (free_idx == hdr->capacity) {
+        return -1;
+    }
+
+    uint64_t gen = hdr->next_generation;
+    hdr->next_generation = (gen == UINT64_MAX) ? 1ULL : (gen + 1ULL);
+
+    mg_reg_entry_t *slot = &entries[free_idx];
+    slot->guard_token = guard_token;
+    slot->generation = gen;
+    slot->port_name = port_name;
+    slot->owner_pid = owner_pid;
+    slot->rights = rights;
+    slot->caller_domain = caller_domain;
+    slot->state = KIRA_MG_REG_STATE_GUARDED;
+    slot->cs_strict = cs_strict ? 1U : 0U;
+    slot->seal_digest = mg_reg_entry_seal(slot);
+
+    hdr->active_count++;
+    *out_generation = gen;
+    return 0;
+}
+
+/*
+ * Contract: mg_reg_check_op
+ *   requires:   arena initialized, out_score may be NULL
+ *   ensures:    verifies slot integrity seal, GUARDED state, constant-time
+ *               immutable guard_token and generation match, PID/domain
+ *               anti-impersonation, and strict CS W^X policy for OP_VM_PROT;
+ *               on any violation emits *out_score = 127 (fail-closed) and
+ *               increments violation_count; on allow emits *out_score = 0.
+ *   terminates: O(capacity)
+ *   effects:    updates header violation_count/last_anomaly_score; transitions
+ *               entry state to DESTROYED on authorized OP_DESTROY
+ */
+static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
+                                         uint32_t port_name,
+                                         uint64_t presented_gen,
+                                         uint64_t presented_token,
+                                         uint32_t caller_pid,
+                                         uint32_t caller_domain,
+                                         uint32_t op,
+                                         uint32_t next_vm_prot,
+                                         int8_t *out_score) {
+    if (out_score != NULL) {
+        *out_score = KIRA_MG_REG_SCORE_FAIL;
+    }
+    if (mg_reg_arena_hdr_ro(arena) == NULL) {
+        return KIRA_MG_DENY_ANOMALY;
+    }
+    mg_reg_arena_hdr_t *hdr = (mg_reg_arena_hdr_t *)arena->buf.ptr;
+    mg_reg_entry_t *entries =
+        (mg_reg_entry_t *)((uint8_t *)arena->buf.ptr + sizeof(mg_reg_arena_hdr_t));
+
+    if (port_name == 0U || caller_domain == 0U ||
+        (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    mg_reg_entry_t *slot = NULL;
+    for (uint32_t i = 0U; i < hdr->capacity; ++i) {
+        if (entries[i].port_name == port_name &&
+            entries[i].state != KIRA_MG_REG_STATE_FREE) {
+            slot = &entries[i];
+            break;
+        }
+    }
+    if (slot == NULL) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    /* Fail closed on in-memory tampering of the guard entry */
+    if (!mg_reg_ct_eq_u64(slot->seal_digest, mg_reg_entry_seal(slot))) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_ANOMALY;
+    }
+
+    /* Block operations against already-destroyed or unguarded ports */
+    if (slot->state != KIRA_MG_REG_STATE_GUARDED) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    /* Constant-time verification of immutable guard context token & generation */
+    if (presented_token == 0ULL ||
+        !mg_reg_ct_eq_u64(slot->guard_token, presented_token) ||
+        presented_gen == 0ULL ||
+        !mg_reg_ct_eq_u64(slot->generation, presented_gen)) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    /* Anti-impersonation check: owner PID or trusted SIP/SEP domain required */
+    bool trusted_domain =
+        (caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U;
+    if (caller_pid != slot->owner_pid && !trusted_domain) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+    if ((caller_domain & slot->caller_domain) == 0U && !trusted_domain) {
+        hdr->violation_count++;
+        hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+        return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+
+    switch (op) {
+        case KIRA_MG_REG_OP_USE:
+            break;
+
+        case KIRA_MG_REG_OP_DESTROY:
+            slot->state = KIRA_MG_REG_STATE_DESTROYED;
+            slot->seal_digest = mg_reg_entry_seal(slot);
+            if (hdr->active_count > 0U) {
+                hdr->active_count--;
+            }
+            break;
+
+        case KIRA_MG_REG_OP_VM_PROT: {
+            if ((next_vm_prot & ~KIRA_MG_VM_PROT_ALL) != 0U) {
+                hdr->violation_count++;
+                hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+                return KIRA_MG_DENY_WX_VIOLATION;
+            }
+            uint32_t wx_bits = KIRA_MG_VM_PROT_WRITE | KIRA_MG_VM_PROT_EXECUTE;
+            if (slot->cs_strict != 0U && (next_vm_prot & wx_bits) == wx_bits) {
+                hdr->violation_count++;
+                hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+                return KIRA_MG_DENY_WX_VIOLATION;
+            }
+            break;
+        }
+
+        case KIRA_MG_REG_OP_EXC_SET:
+            if (kira_mach_guard_check_port_rights(
+                    slot->rights,
+                    KIRA_MPORT_RIGHT_SEND | KIRA_MPORT_RIGHT_RECEIVE) != KIRA_MG_ALLOW) {
+                hdr->violation_count++;
+                hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+                return KIRA_MG_DENY_RIGHTS;
+            }
+            break;
+
+        default:
+            hdr->violation_count++;
+            hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
+            return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    hdr->last_anomaly_score = KIRA_MG_REG_SCORE_OK;
+    if (out_score != NULL) {
+        *out_score = KIRA_MG_REG_SCORE_OK;
+    }
+    return KIRA_MG_ALLOW;
+}
+
 /*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
@@ -4969,6 +5389,125 @@ int kira_mach_guard_selftest(void) {
     mg_exc_port_ring_destroy(&ep_ring);
     if (ep_ring.buf.ptr != NULL || ep_ring.buf.mapped_len != 0U || ep_ring.usable_bytes != 0ULL) {
         return -142;
+    }
+
+    /* 23. Hardened Mach guard-registry arena (6 MiB HugePage tier, no 4 MiB cap):
+     *     immutable context token, anti-impersonation, W^X rejection, guarded
+     *     destroy block, and deterministic 0-float INT8 anomaly=127 on tamper. */
+    mg_reg_arena_t reg_arena;
+    if (mg_reg_arena_init(&reg_arena, 3U * KIRA_HUGEPAGE_SIZE) != 0 ||
+        reg_arena.usable_bytes < 3U * KIRA_HUGEPAGE_SIZE ||
+        mg_reg_arena_hdr_ro(&reg_arena) == NULL) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -143;
+    }
+
+    uint64_t reg_gen = 0ULL;
+    const uint64_t reg_tok_good = 0xD00DF00DCAFE1234ULL;
+    const uint64_t reg_tok_bad  = 0xD00DF00DCAFE1235ULL;
+    int8_t reg_score = -1;
+
+    if (mg_reg_bind(&reg_arena, 0x606U, 5150U,
+                    KIRA_MPORT_RIGHT_SEND | KIRA_MPORT_RIGHT_RECEIVE,
+                    KIRA_MG_DOMAIN_APP_SANDBOX,
+                    reg_tok_good, true, &reg_gen) != 0 || reg_gen == 0ULL) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -144;
+    }
+    /* Duplicate active port bind must fail closed */
+    uint64_t dup_gen = 0ULL;
+    if (mg_reg_bind(&reg_arena, 0x606U, 5150U,
+                    KIRA_MPORT_RIGHT_SEND,
+                    KIRA_MG_DOMAIN_APP_SANDBOX,
+                    reg_tok_bad, true, &dup_gen) == 0) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -145;
+    }
+
+    /* Positive: valid guarded op and exception-port set with matching token */
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_USE, 0U, &reg_score) != KIRA_MG_ALLOW ||
+        reg_score != 0) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -146;
+    }
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_EXC_SET, 0U, &reg_score) != KIRA_MG_ALLOW ||
+        reg_score != 0) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -147;
+    }
+
+    /* Negative: wrong guard context token rejected with INT8 anomaly=127 */
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_bad, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_USE, 0U, &reg_score) != KIRA_MG_DENY_EXC_GUARD ||
+        reg_score != 127) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -148;
+    }
+
+    /* Negative: W^X (VM_PROT_WRITE|VM_PROT_EXECUTE) rejected under strict CS */
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_VM_PROT,
+                        KIRA_MG_VM_PROT_WRITE | KIRA_MG_VM_PROT_EXECUTE,
+                        &reg_score) != KIRA_MG_DENY_WX_VIOLATION ||
+        reg_score != 127) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -149;
+    }
+
+    /* Negative: unguarded destroy & PID impersonation blocked with anomaly=127 */
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, 0ULL, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_DESTROY, 0U, &reg_score) != KIRA_MG_DENY_EXC_GUARD ||
+        reg_score != 127) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -150;
+    }
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 9999U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_DESTROY, 0U, &reg_score) != KIRA_MG_DENY_SIP_BOUNDARY ||
+        reg_score != 127) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -151;
+    }
+
+    /* Negative: in-memory tamper triggers seal failure & INT8 anomaly=127 */
+    mg_reg_entry_t *reg_entries =
+        (mg_reg_entry_t *)((uint8_t *)reg_arena.buf.ptr + sizeof(mg_reg_arena_hdr_t));
+    reg_entries[0].guard_token ^= 1ULL;
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_USE, 0U, &reg_score) != KIRA_MG_DENY_ANOMALY ||
+        reg_score != 127) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -152;
+    }
+    /* Restore token and confirm authorized destroy succeeds, then subsequent use fails */
+    reg_entries[0].guard_token ^= 1ULL;
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_DESTROY, 0U, &reg_score) != KIRA_MG_ALLOW ||
+        reg_score != 0) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -153;
+    }
+    if (mg_reg_check_op(&reg_arena, 0x606U, reg_gen, reg_tok_good, 5150U,
+                        KIRA_MG_DOMAIN_APP_SANDBOX,
+                        KIRA_MG_REG_OP_USE, 0U, &reg_score) != KIRA_MG_DENY_EXC_GUARD ||
+        reg_score != 127) {
+        mg_reg_arena_destroy(&reg_arena);
+        return -154;
+    }
+
+    mg_reg_arena_destroy(&reg_arena);
+    if (reg_arena.buf.ptr != NULL || reg_arena.buf.mapped_len != 0U ||
+        reg_arena.usable_bytes != 0ULL) {
+        return -155;
     }
 
     return 0;

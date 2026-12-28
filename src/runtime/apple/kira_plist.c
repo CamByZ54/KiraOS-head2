@@ -1559,11 +1559,12 @@ static int bplist_stage_and_verify_offset_table(const uint8_t *buf,
 /*
  * Contract: bplist_parse_header_and_validate
  *   requires:   buf != NULL, tr != NULL.
- *   ensures:    validates bplist00 magic, 32-byte trailer, offset-table bounds,
+ *   ensures:    validates bplist00 magic, 32-byte trailer, overflow-safe offset-table
+ *               bounds and pairwise offset distinctness (via bplist_stage_and_verify_offset_table),
  *               and full reachable object graph (cycle/DAG-checked, depth <= KIRA_PLIST_MAX_DEPTH)
- *               using a 2 MiB MADV_HUGEPAGE arena for large plists.
+ *               using a 2 MiB MADV_HUGEPAGE arena for large plists (no 4 MiB cap).
  *   terminates: O(V + E).
- *   effects:    writes *tr; allocates/frees temporary validation arena.
+ *   effects:    writes *tr; allocates/frees temporary validation and offset-staging arenas.
  */
 static int bplist_parse_header_and_validate(const uint8_t *buf, size_t len,
                                             bplist_trailer_t *tr) {
@@ -1577,6 +1578,10 @@ static int bplist_parse_header_and_validate(const uint8_t *buf, size_t len,
         return KIRA_PLIST_ERR_FORMAT;
     }
     int rc = bplist_validate_trailer(buf + (len - 32u), len, tr);
+    if (rc != KIRA_PLIST_OK) {
+        return rc;
+    }
+    rc = bplist_stage_and_verify_offset_table(buf, tr, len, NULL);
     if (rc != KIRA_PLIST_OK) {
         return rc;
     }
@@ -1874,7 +1879,8 @@ static bool xml_starts_with(const xml_cursor_t *c, const char *lit) {
  * Contract: xml_skip_ignored
  *   requires:   c != NULL, c->p != NULL.
  *   ensures:    skips whitespace, comments, PIs, and simple DOCTYPEs while rejecting
- *               internal DTD subsets, NUL/control bytes, and invalid UTF-8 sequences.
+ *               internal DTD subsets, standalone <!ENTITY/<!ELEMENT/<!ATTLIST/<!NOTATION
+ *               declarations, NUL/control bytes, and invalid UTF-8 sequences fail-closed.
  *   terminates: O(c->len - c->pos).
  *   effects:    mutates c->pos.
  */
@@ -1885,6 +1891,12 @@ static int xml_skip_ignored(xml_cursor_t *c) {
     for (;;) {
         xml_skip_ws(c);
         if (c->pos < c->len && is_illegal_xml_ctrl(c->p[c->pos])) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        if (xml_starts_with(c, "<!ENTITY") ||
+            xml_starts_with(c, "<!ELEMENT") ||
+            xml_starts_with(c, "<!ATTLIST") ||
+            xml_starts_with(c, "<!NOTATION")) {
             return KIRA_PLIST_ERR_FORMAT;
         }
         if (xml_starts_with(c, "<!--")) {
@@ -5687,10 +5699,12 @@ int kira_plist_selftest(void) {
     memcpy(big_bp + pos, "CFBundleIdentifier", 18u);
     pos += 18u;
 
-    /* obj 2..2500: "k" */
-    uint32_t off_k_rest = (uint32_t)pos;
-    big_bp[pos++] = 0x51u;
-    big_bp[pos++] = 'k';
+    /* obj 2..2500: distinct "k" entries (pairwise distinct offsets required by verifier) */
+    uint32_t off_k_rest_base = (uint32_t)pos;
+    for (uint32_t i = 1u; i < n_pairs; i++) {
+        big_bp[pos++] = 0x51u;
+        big_bp[pos++] = 'k';
+    }
 
     /* obj 2501: "org.kiraos.bigbin" */
     uint32_t off_v0 = (uint32_t)pos;
@@ -5700,7 +5714,7 @@ int kira_plist_selftest(void) {
     memcpy(big_bp + pos, "org.kiraos.bigbin", 17u);
     pos += 17u;
 
-    /* obj 2502..5000: large 4.5 MiB string on obj 2502, "v" on rest */
+    /* obj 2502..5000: large 4.5 MiB string on obj 2502, distinct "v" entries on rest */
     uint32_t off_v_big = (uint32_t)pos;
     uint32_t big_str_len = 4500000u;
     big_bp[pos++] = 0x5Fu;
@@ -5710,21 +5724,23 @@ int kira_plist_selftest(void) {
     memset(big_bp + pos, 'Z', big_str_len);
     pos += big_str_len;
 
-    uint32_t off_v_rest = (uint32_t)pos;
-    big_bp[pos++] = 0x51u;
-    big_bp[pos++] = 'v';
+    uint32_t off_v_rest_base = (uint32_t)pos;
+    for (uint32_t i = 2u; i < n_pairs; i++) {
+        big_bp[pos++] = 0x51u;
+        big_bp[pos++] = 'v';
+    }
 
     /* 4-byte offset table */
     uint64_t off_tbl = (uint64_t)pos;
     selftest_put_be32(big_bp + pos, off0); pos += 4u;
     selftest_put_be32(big_bp + pos, off_k0); pos += 4u;
     for (uint32_t i = 1u; i < n_pairs; i++) {
-        selftest_put_be32(big_bp + pos, off_k_rest); pos += 4u;
+        selftest_put_be32(big_bp + pos, off_k_rest_base + (i - 1u) * 2u); pos += 4u;
     }
     selftest_put_be32(big_bp + pos, off_v0); pos += 4u;
     selftest_put_be32(big_bp + pos, off_v_big); pos += 4u;
     for (uint32_t i = 2u; i < n_pairs; i++) {
-        selftest_put_be32(big_bp + pos, off_v_rest); pos += 4u;
+        selftest_put_be32(big_bp + pos, off_v_rest_base + (i - 2u) * 2u); pos += 4u;
     }
 
     memset(big_bp + pos, 0, 32u);
@@ -6120,6 +6136,115 @@ int kira_plist_selftest(void) {
                                              sizeof(bplist_oob_off),
                                              NULL) != KIRA_PLIST_ERR_OVERFLOW) {
         return -53;
+    }
+    /* End-to-end bplist00 parse must reject aliased offset table via staged verifier */
+    if (kira_plist_parse_buf(bplist_aliased_off, sizeof(bplist_aliased_off), &info) != KIRA_PLIST_ERR_FORMAT) {
+        return -54;
+    }
+
+    /* Valid nested XML and bplist00 property lists must parse cleanly */
+    static const char xml_nested_ok[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<plist version=\"1.0\"><dict>"
+        "<key>CFBundleIdentifier</key><string>org.kiraos.nested</string>"
+        "<key>items</key><array><dict><key>nested</key><string>ok</string></dict></array>"
+        "</dict></plist>";
+    if (kira_plist_parse_buf((const uint8_t *)xml_nested_ok,
+                             sizeof(xml_nested_ok) - 1u, &info) != KIRA_PLIST_OK ||
+        info.is_binary || info.entry_count != 2u ||
+        strcmp(info.bundle_id, "org.kiraos.nested") != 0) {
+        return -55;
+    }
+    static const uint8_t bplist_nested_ok[] = {
+        'b','p','l','i','s','t','0','0',
+        0xD1, 0x01, 0x02, /* obj 0 @  8: dict(1): "k" -> array */
+        0x51, 'k',        /* obj 1 @ 11: "k" */
+        0xA1, 0x03,       /* obj 2 @ 13: array(1) -> dict */
+        0xD1, 0x04, 0x05, /* obj 3 @ 15: dict(1): "n" -> "v" */
+        0x51, 'n',        /* obj 4 @ 18: "n" */
+        0x51, 'v',        /* obj 5 @ 20: "v" */
+        8, 11, 13, 15, 18, 20, /* offset table @ 22 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,6,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,22
+    };
+    if (kira_plist_parse_buf(bplist_nested_ok, sizeof(bplist_nested_ok), &info) != KIRA_PLIST_OK ||
+        !info.is_binary || info.entry_count != 1u) {
+        return -56;
+    }
+
+    /* XML nesting-depth bomb (> KIRA_PLIST_MAX_DEPTH) must fail closed with DEPTH */
+    {
+        char xml_depth_bomb[768];
+        size_t pos = 0u;
+        static const char xhdr[] = "<plist><dict><key>a</key>";
+        static const char xopen[] = "<array>";
+        static const char xclose[] = "</array>";
+        static const char xftr[] = "</dict></plist>";
+        memcpy(xml_depth_bomb + pos, xhdr, sizeof(xhdr) - 1u);
+        pos += sizeof(xhdr) - 1u;
+        for (uint32_t d = 0u; d < KIRA_PLIST_MAX_DEPTH + 2u; d++) {
+            memcpy(xml_depth_bomb + pos, xopen, sizeof(xopen) - 1u);
+            pos += sizeof(xopen) - 1u;
+        }
+        for (uint32_t d = 0u; d < KIRA_PLIST_MAX_DEPTH + 2u; d++) {
+            memcpy(xml_depth_bomb + pos, xclose, sizeof(xclose) - 1u);
+            pos += sizeof(xclose) - 1u;
+        }
+        memcpy(xml_depth_bomb + pos, xftr, sizeof(xftr) - 1u);
+        pos += sizeof(xftr) - 1u;
+        if (kira_plist_parse_buf((const uint8_t *)xml_depth_bomb, pos, &info) != KIRA_PLIST_ERR_DEPTH) {
+            return -57;
+        }
+    }
+
+    /* Acyclic bplist00 nesting-depth bomb (> KIRA_PLIST_MAX_DEPTH) must fail with DEPTH */
+    {
+        const uint32_t n_objs = KIRA_PLIST_MAX_DEPTH + 3u;
+        uint8_t bp_depth[8u + (KIRA_PLIST_MAX_DEPTH + 3u) * 3u + 32u];
+        size_t off_tbl = 8u + (size_t)(n_objs - 1u) * 2u + 1u;
+        size_t total = off_tbl + (size_t)n_objs + 32u;
+        memcpy(bp_depth, "bplist00", 8u);
+        for (uint32_t i = 0u; i < n_objs - 1u; i++) {
+            bp_depth[8u + i * 2u] = 0xA1u;
+            bp_depth[8u + i * 2u + 1u] = (uint8_t)(i + 1u);
+            bp_depth[off_tbl + i] = (uint8_t)(8u + i * 2u);
+        }
+        bp_depth[8u + (n_objs - 1u) * 2u] = 0x09u; /* leaf: true */
+        bp_depth[off_tbl + (n_objs - 1u)] = (uint8_t)(8u + (n_objs - 1u) * 2u);
+        uint8_t *tr = bp_depth + off_tbl + n_objs;
+        memset(tr, 0, 32u);
+        tr[6] = 1u;
+        tr[7] = 1u;
+        selftest_put_be64(tr + 8, (uint64_t)n_objs);
+        selftest_put_be64(tr + 16, 0u);
+        selftest_put_be64(tr + 24, (uint64_t)off_tbl);
+        if (kira_plist_parse_buf(bp_depth, total, &info) != KIRA_PLIST_ERR_DEPTH) {
+            return -58;
+        }
+    }
+
+    /* Offset-table truncation (num_objects * offset_int_size exceeds available table bytes) */
+    static const uint8_t bplist_off_trunc[] = {
+        'b','p','l','i','s','t','0','0',
+        0x09, 0x09, 0x09, 0x09, /* 4 body bytes @ 8..11 */
+        0x00, 0x08, 0x00, 0x09, /* only 4 offset-table bytes, need 4 * 2 = 8 */
+        0,0,0,0,0,0, 2, 1,
+        0,0,0,0,0,0,0,4,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,12
+    };
+    if (kira_plist_parse_buf(bplist_off_trunc, sizeof(bplist_off_trunc), &info) != KIRA_PLIST_ERR_OVERFLOW) {
+        return -59;
+    }
+
+    /* Standalone XML <!ENTITY declaration bomb must fail closed with FORMAT */
+    static const char xml_standalone_entity[] =
+        "<!ENTITY lol \"lol\"><plist><dict/></plist>";
+    if (kira_plist_parse_buf((const uint8_t *)xml_standalone_entity,
+                             sizeof(xml_standalone_entity) - 1u, &info) != KIRA_PLIST_ERR_FORMAT) {
+        return -60;
     }
 
     return 0;

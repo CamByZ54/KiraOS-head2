@@ -4014,6 +4014,557 @@ static int uikit_frame_event_ring_pop(uikit_frame_event_ring_t *ring,
     return 0;
 }
 
+#define KIRA_UIKIT_SCENE_CMD_MAGIC 0x55494B53U
+#define KIRA_UIKIT_CMD_FREE_NONE   UINT32_MAX
+
+typedef enum {
+    UIKIT_SCENE_CMD_NONE           = 0U,
+    UIKIT_SCENE_CMD_LAYER_UPSERT   = 1U,
+    UIKIT_SCENE_CMD_LAYER_REMOVE   = 2U,
+    UIKIT_SCENE_CMD_TOUCH_EVENT    = 3U,
+    UIKIT_SCENE_CMD_DISPLAY_COMMIT = 4U
+} uikit_scene_cmd_kind_t;
+
+typedef struct uikit_scene_layer_slot {
+    uint32_t       generation;
+    uint32_t       z_order;
+    uint32_t       opacity_q16;
+    uint32_t       next_free;
+    kira_cg_rect_t bounds;
+    bool           alive;
+} uikit_scene_layer_slot_t;
+
+typedef struct uikit_scene_cmd_record {
+    uint64_t       seq;
+    uint64_t       layer_handle;
+    uint32_t       kind;
+    uint32_t       flags;
+    kira_cg_rect_t rect;
+    int32_t        touch_x_q16;
+    int32_t        touch_y_q16;
+    uint32_t       touch_id;
+    uint32_t       touch_opcode;
+} uikit_scene_cmd_record_t;
+
+typedef struct uikit_scene_layer_cmd_arena {
+    kira_huge_buf_t           backing;
+    uikit_scene_layer_slot_t *layers;
+    uikit_scene_cmd_record_t *cmds;
+    uint32_t                  magic;
+    uint32_t                  viewport_w;
+    uint32_t                  viewport_h;
+    uint32_t                  stride_bytes;
+    uint32_t                  bpp;
+    uint32_t                  layer_cap;
+    uint32_t                  layer_live;
+    uint32_t                  layer_free_head;
+    uint32_t                  layer_next_unused;
+    size_t                    cmd_cap;
+    size_t                    cmd_count;
+    uint64_t                  last_event_seq;
+    bool                      has_event_seq;
+    uint64_t                  commit_epoch;
+    size_t                    total_bytes;
+} uikit_scene_layer_cmd_arena_t;
+
+/*
+ * Contract: uikit_validate_layer_rect_overflow_safe
+ *   requires:   rect != NULL; viewport_w, viewport_h in [1..KIRA_CAMETAL_MAX_DIM].
+ *   ensures:    returns -EINVAL on NULL, zero/oversized viewport, or zero rect extent;
+ *               returns -EOVERFLOW if rect->x + rect->width or rect->y + rect->height
+ *               overflows uint32_t; returns -ERANGE if rect lies outside viewport;
+ *               returns 0 iff rect is non-empty and strictly contained in viewport.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int uikit_validate_layer_rect_overflow_safe(const kira_cg_rect_t *rect,
+                                                   uint32_t viewport_w,
+                                                   uint32_t viewport_h) {
+    if (rect == NULL || !is_valid_dim(viewport_w) || !is_valid_dim(viewport_h)) {
+        return -EINVAL;
+    }
+    if (rect->width == 0U || rect->height == 0U) {
+        return -EINVAL;
+    }
+    if (rect->x > UINT32_MAX - rect->width ||
+        rect->y > UINT32_MAX - rect->height) {
+        return -EOVERFLOW;
+    }
+    if (rect->x >= viewport_w || rect->y >= viewport_h) {
+        return -ERANGE;
+    }
+    if (rect->width > (viewport_w - rect->x) ||
+        rect->height > (viewport_h - rect->y)) {
+        return -ERANGE;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_destroy
+ *   requires:   none (safe on NULL or already-destroyed arena).
+ *   ensures:    releases arena->backing via kira_huge_free and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees arena backing and zeroes *arena.
+ */
+static void uikit_scene_cmd_arena_destroy(uikit_scene_layer_cmd_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->backing);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_init
+ *   requires:   arena != NULL; viewport_w/h, stride_bytes, bpp form a valid surface;
+ *               layer_cap > 0; cmd_cap > 0.
+ *   ensures:    zeroes *arena on error; rejects multiply/add overflow (-EOVERFLOW) with
+ *               no 4 MiB cap; on 0, allocates backing >= KIRA_HUGEPAGE_SIZE via
+ *               kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...) passing
+ *               kira_huge_truss_buf_valid and partitions aligned layer and command arrays.
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap backing into arena->backing and initializes *arena.
+ */
+static int uikit_scene_cmd_arena_init(uikit_scene_layer_cmd_arena_t *arena,
+                                      uint32_t viewport_w,
+                                      uint32_t viewport_h,
+                                      uint32_t stride_bytes,
+                                      uint32_t bpp,
+                                      size_t layer_cap,
+                                      size_t cmd_cap) {
+    if (arena == NULL) {
+        return -EINVAL;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    if (layer_cap == 0U || cmd_cap == 0U) {
+        return -EINVAL;
+    }
+    if (layer_cap > (size_t)UINT32_MAX) {
+        return -ERANGE;
+    }
+
+    uint64_t surf_bytes = 0ULL;
+    int rc = uikit_validate_viewport_surface(viewport_w, viewport_h, stride_bytes, bpp, &surf_bytes);
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (layer_cap > SIZE_MAX / sizeof(uikit_scene_layer_slot_t)) {
+        return -EOVERFLOW;
+    }
+    size_t layers_raw = layer_cap * sizeof(uikit_scene_layer_slot_t);
+    size_t layers_bytes = kira_huge_align_up(layers_raw, KIRA_UIKIT_ARENA_ALIGN);
+    if (layers_bytes == 0U) {
+        return -EOVERFLOW;
+    }
+
+    if (cmd_cap > SIZE_MAX / sizeof(uikit_scene_cmd_record_t)) {
+        return -EOVERFLOW;
+    }
+    size_t cmds_raw = cmd_cap * sizeof(uikit_scene_cmd_record_t);
+    size_t cmds_bytes = kira_huge_align_up(cmds_raw, KIRA_UIKIT_ARENA_ALIGN);
+    if (cmds_bytes == 0U || layers_bytes > SIZE_MAX - cmds_bytes) {
+        return -EOVERFLOW;
+    }
+
+    size_t total_needed = layers_bytes + cmds_bytes;
+    size_t alloc_bytes = (total_needed < KIRA_HUGEPAGE_SIZE)
+                         ? KIRA_HUGEPAGE_SIZE
+                         : total_needed;
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &arena->backing)) {
+        memset(arena, 0, sizeof(*arena));
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->backing, alloc_bytes)) {
+        uikit_scene_cmd_arena_destroy(arena);
+        return -ENOMEM;
+    }
+
+    uint8_t *base = (uint8_t *)arena->backing.ptr;
+    arena->layers            = (uikit_scene_layer_slot_t *)base;
+    arena->cmds              = (uikit_scene_cmd_record_t *)(base + layers_bytes);
+    arena->magic             = KIRA_UIKIT_SCENE_CMD_MAGIC;
+    arena->viewport_w        = viewport_w;
+    arena->viewport_h        = viewport_h;
+    arena->stride_bytes      = stride_bytes;
+    arena->bpp               = bpp;
+    arena->layer_cap         = layer_cap;
+    arena->layer_live        = 0U;
+    arena->layer_free_head   = KIRA_UIKIT_CMD_FREE_NONE;
+    arena->layer_next_unused = 0U;
+    arena->cmd_cap           = cmd_cap;
+    arena->cmd_count         = 0U;
+    arena->last_event_seq    = 0ULL;
+    arena->has_event_seq     = false;
+    arena->commit_epoch      = 0ULL;
+    arena->total_bytes       = (arena->backing.mapped_len > 0U)
+                               ? arena->backing.mapped_len
+                               : alloc_bytes;
+    return 0;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_lookup_layer
+ *   requires:   arena initialized, out_slot != NULL.
+ *   ensures:    zeroes *out_slot on error; rejects uninitialized arena (-EINVAL),
+ *               malformed handle (-EINVAL), out-of-range slot (-ERANGE), and freed
+ *               or generation-mismatched handles (-ESTALE). On 0, writes live slot index.
+ *   terminates: O(1)
+ *   effects:    writes *out_slot only.
+ */
+static int uikit_scene_cmd_arena_lookup_layer(const uikit_scene_layer_cmd_arena_t *arena,
+                                              uint64_t layer_handle,
+                                              uint32_t *out_slot) {
+    if (out_slot != NULL) {
+        *out_slot = 0U;
+    }
+    if (arena == NULL || out_slot == NULL || arena->magic != KIRA_UIKIT_SCENE_CMD_MAGIC ||
+        arena->layers == NULL || arena->layer_cap == 0U ||
+        arena->layer_live > arena->layer_cap) {
+        return -EINVAL;
+    }
+
+    uint32_t idx = 0U;
+    uint32_t gen = 0U;
+    int rc = uikit_gen_handle_unpack(layer_handle, &idx, &gen);
+    if (rc != 0) {
+        return rc;
+    }
+    if (idx >= arena->layer_cap) {
+        return -ERANGE;
+    }
+    const uikit_scene_layer_slot_t *slot = &arena->layers[idx];
+    if (!slot->alive || slot->generation != gen) {
+        return -ESTALE;
+    }
+    *out_slot = idx;
+    return 0;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_create_layer
+ *   requires:   arena initialized, bounds != NULL, out_handle != NULL, opacity_q16 <= 65536.
+ *   ensures:    zeroes *out_handle on error; validates bounds with overflow-safe math
+ *               against arena viewport; returns -ENOSPC when capacity is exhausted; on 0,
+ *               activates a slot with generation in [1..UINT32_MAX-1] and writes handle.
+ *   terminates: O(1)
+ *   effects:    updates layer slot table, free list / cursor, layer_live, and *out_handle.
+ */
+static int uikit_scene_cmd_arena_create_layer(uikit_scene_layer_cmd_arena_t *arena,
+                                              const kira_cg_rect_t *bounds,
+                                              uint32_t z_order,
+                                              uint32_t opacity_q16,
+                                              uint64_t *out_handle) {
+    if (out_handle != NULL) {
+        *out_handle = 0ULL;
+    }
+    if (arena == NULL || bounds == NULL || out_handle == NULL ||
+        arena->magic != KIRA_UIKIT_SCENE_CMD_MAGIC || arena->layers == NULL ||
+        arena->layer_cap == 0U || arena->layer_live > arena->layer_cap ||
+        arena->layer_next_unused > arena->layer_cap) {
+        return -EINVAL;
+    }
+    if (opacity_q16 > 65536U) {
+        return -EINVAL;
+    }
+
+    int rc = uikit_validate_layer_rect_overflow_safe(bounds, arena->viewport_w, arena->viewport_h);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint32_t idx = KIRA_UIKIT_CMD_FREE_NONE;
+    if (arena->layer_free_head != KIRA_UIKIT_CMD_FREE_NONE) {
+        if (arena->layer_free_head >= arena->layer_cap) {
+            return -EINVAL;
+        }
+        idx = arena->layer_free_head;
+        arena->layer_free_head = arena->layers[idx].next_free;
+    } else if (arena->layer_next_unused < arena->layer_cap) {
+        idx = arena->layer_next_unused++;
+    } else {
+        return -ENOSPC;
+    }
+
+    uikit_scene_layer_slot_t *slot = &arena->layers[idx];
+    if (slot->alive || slot->generation == UINT32_MAX) {
+        return -ESTALE;
+    }
+    uint32_t gen = (slot->generation == 0U) ? 1U : slot->generation;
+    slot->generation  = gen;
+    slot->z_order     = z_order;
+    slot->opacity_q16 = opacity_q16;
+    slot->next_free   = KIRA_UIKIT_CMD_FREE_NONE;
+    slot->bounds      = *bounds;
+    slot->alive       = true;
+    arena->layer_live++;
+
+    *out_handle = uikit_gen_handle_pack(idx, gen);
+    return (*out_handle != 0ULL) ? 0 : -EINVAL;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_destroy_layer
+ *   requires:   arena initialized.
+ *   ensures:    fails closed with -ESTALE on stale/double-free handles; on 0, clears
+ *               slot fields, increments generation (retiring at UINT32_MAX), links
+ *               slot onto free list if reusable, and decrements layer_live.
+ *   terminates: O(1)
+ *   effects:    mutates layer slot, free list, and layer_live.
+ */
+static int uikit_scene_cmd_arena_destroy_layer(uikit_scene_layer_cmd_arena_t *arena,
+                                               uint64_t layer_handle) {
+    uint32_t idx = 0U;
+    int rc = uikit_scene_cmd_arena_lookup_layer(arena, layer_handle, &idx);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uikit_scene_layer_slot_t *slot = &arena->layers[idx];
+    uint32_t old_gen = slot->generation;
+    memset(slot, 0, sizeof(*slot));
+    if (old_gen >= (UINT32_MAX - 1U)) {
+        slot->generation = UINT32_MAX;
+        slot->next_free  = KIRA_UIKIT_CMD_FREE_NONE;
+    } else {
+        slot->generation = old_gen + 1U;
+        slot->next_free  = arena->layer_free_head;
+        arena->layer_free_head = idx;
+    }
+    if (arena->layer_live > 0U) {
+        arena->layer_live--;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_validate_touch_coords
+ *   requires:   viewport_w, viewport_h in [1..KIRA_CAMETAL_MAX_DIM].
+ *   ensures:    returns -EINVAL on invalid viewport; returns -ERANGE if x_q16 or y_q16
+ *               is negative or exceeds (viewport_w/h << 16); returns 0 otherwise.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int uikit_scene_cmd_arena_validate_touch_coords(int32_t x_q16,
+                                                       int32_t y_q16,
+                                                       uint32_t viewport_w,
+                                                       uint32_t viewport_h) {
+    if (!is_valid_dim(viewport_w) || !is_valid_dim(viewport_h)) {
+        return -EINVAL;
+    }
+    if (x_q16 < 0 || y_q16 < 0) {
+        return -ERANGE;
+    }
+    uint64_t max_x_q16 = (uint64_t)viewport_w << 16;
+    uint64_t max_y_q16 = (uint64_t)viewport_h << 16;
+    if ((uint64_t)(uint32_t)x_q16 > max_x_q16 ||
+        (uint64_t)(uint32_t)y_q16 > max_y_q16) {
+        return -ERANGE;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_record_touch
+ *   requires:   arena initialized, ev != NULL.
+ *   ensures:    rejects stale layer handles (-ESTALE), invalid touch phase/id (-EINVAL),
+ *               out-of-bounds touch coordinates (-ERANGE), pressure > max (-EINVAL),
+ *               non-monotonic/UINT64_MAX event_seq (-EINVAL/-EOVERFLOW), and full command
+ *               buffer (-ENOSPC) without mutating arena state. On 0, appends one command
+ *               record and advances last_event_seq.
+ *   terminates: O(1)
+ *   effects:    appends to arena->cmds and updates cmd_count, last_event_seq, has_event_seq.
+ */
+static int uikit_scene_cmd_arena_record_touch(uikit_scene_layer_cmd_arena_t *arena,
+                                              uint64_t layer_handle,
+                                              const kira_uitouch_event_t *ev,
+                                              uint64_t event_seq) {
+    if (arena == NULL || ev == NULL || arena->magic != KIRA_UIKIT_SCENE_CMD_MAGIC ||
+        arena->cmds == NULL || arena->cmd_cap == 0U || arena->cmd_count > arena->cmd_cap) {
+        return -EINVAL;
+    }
+
+    uint32_t slot_idx = 0U;
+    int rc = uikit_scene_cmd_arena_lookup_layer(arena, layer_handle, &slot_idx);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint32_t opcode = 0U;
+    rc = uikit_sanitize_touch_event(ev, &opcode);
+    if (rc != 0) {
+        return rc;
+    }
+    if (ev->pressure_q16 > KIRA_UIKIT_PRESSURE_MAX_Q16) {
+        return -EINVAL;
+    }
+    rc = uikit_scene_cmd_arena_validate_touch_coords(ev->x_q16,
+                                                     ev->y_q16,
+                                                     arena->viewport_w,
+                                                     arena->viewport_h);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint64_t next_seq = 0ULL;
+    if (arena->has_event_seq) {
+        rc = uikit_advance_monotonic_seq(arena->last_event_seq, event_seq, &next_seq);
+        if (rc != 0) {
+            return rc;
+        }
+    } else {
+        if (event_seq == UINT64_MAX) {
+            return -EOVERFLOW;
+        }
+        next_seq = event_seq;
+    }
+
+    if (arena->cmd_count == arena->cmd_cap) {
+        return -ENOSPC;
+    }
+
+    uikit_scene_cmd_record_t *rec = &arena->cmds[arena->cmd_count];
+    memset(rec, 0, sizeof(*rec));
+    rec->seq          = next_seq;
+    rec->layer_handle = layer_handle;
+    rec->kind         = UIKIT_SCENE_CMD_TOUCH_EVENT;
+    rec->flags        = 0U;
+    rec->touch_x_q16  = ev->x_q16;
+    rec->touch_y_q16  = ev->y_q16;
+    rec->touch_id     = ev->touch_id;
+    rec->touch_opcode = opcode;
+    arena->cmd_count++;
+    arena->last_event_seq = next_seq;
+    arena->has_event_seq  = true;
+    return 0;
+}
+
+/*
+ * Contract: uikit_scene_cmd_arena_commit_batch
+ *   requires:   arena initialized, batch != NULL, batch_count > 0.
+ *   ensures:    zeroes *out_commit_epoch (if non-NULL) on error; performs fail-closed
+ *               two-phase validation of every command (flags, kind, strict sequence
+ *               monotonicity, live generation-tagged layer handles, overflow-safe rect
+ *               bounds, touch coords/id) before mutating arena state. Returns -ENOSPC if
+ *               batch_count exceeds remaining capacity. On 0, commits batch atomically,
+ *               advances cmd_count, last_event_seq, and commit_epoch.
+ *   terminates: O(batch_count)
+ *   effects:    appends validated batch to arena->cmds and updates arena counters on 0 only.
+ */
+static int uikit_scene_cmd_arena_commit_batch(uikit_scene_layer_cmd_arena_t *arena,
+                                              const uikit_scene_cmd_record_t *batch,
+                                              size_t batch_count,
+                                              uint64_t *out_commit_epoch) {
+    if (out_commit_epoch != NULL) {
+        *out_commit_epoch = 0ULL;
+    }
+    if (arena == NULL || batch == NULL || batch_count == 0U ||
+        arena->magic != KIRA_UIKIT_SCENE_CMD_MAGIC ||
+        arena->cmds == NULL || arena->cmd_cap == 0U ||
+        arena->cmd_count > arena->cmd_cap) {
+        return -EINVAL;
+    }
+    if (batch_count > (arena->cmd_cap - arena->cmd_count)) {
+        return -ENOSPC;
+    }
+
+    uint64_t cur_seq = arena->last_event_seq;
+    bool has_seq = arena->has_event_seq;
+
+    for (size_t i = 0U; i < batch_count; ++i) {
+        const uikit_scene_cmd_record_t *cmd = &batch[i];
+        if (cmd->flags != 0U) {
+            return -EINVAL;
+        }
+
+        uint64_t next_seq = 0ULL;
+        if (has_seq) {
+            int seq_rc = uikit_advance_monotonic_seq(cur_seq, cmd->seq, &next_seq);
+            if (seq_rc != 0) {
+                return seq_rc;
+            }
+        } else {
+            if (cmd->seq == UINT64_MAX) {
+                return -EOVERFLOW;
+            }
+            next_seq = cmd->seq;
+        }
+
+        uint32_t slot_idx = 0U;
+        int rc = 0;
+        switch (cmd->kind) {
+        case UIKIT_SCENE_CMD_LAYER_UPSERT:
+            rc = uikit_scene_cmd_arena_lookup_layer(arena, cmd->layer_handle, &slot_idx);
+            if (rc != 0) {
+                return rc;
+            }
+            rc = uikit_validate_layer_rect_overflow_safe(&cmd->rect,
+                                                         arena->viewport_w,
+                                                         arena->viewport_h);
+            if (rc != 0) {
+                return rc;
+            }
+            break;
+
+        case UIKIT_SCENE_CMD_LAYER_REMOVE:
+            rc = uikit_scene_cmd_arena_lookup_layer(arena, cmd->layer_handle, &slot_idx);
+            if (rc != 0) {
+                return rc;
+            }
+            break;
+
+        case UIKIT_SCENE_CMD_TOUCH_EVENT:
+            rc = uikit_scene_cmd_arena_lookup_layer(arena, cmd->layer_handle, &slot_idx);
+            if (rc != 0) {
+                return rc;
+            }
+            if (cmd->touch_id > KIRA_UITOUCH_MAX_ID) {
+                return -EINVAL;
+            }
+            rc = uikit_scene_cmd_arena_validate_touch_coords(cmd->touch_x_q16,
+                                                             cmd->touch_y_q16,
+                                                             arena->viewport_w,
+                                                             arena->viewport_h);
+            if (rc != 0) {
+                return rc;
+            }
+            break;
+
+        case UIKIT_SCENE_CMD_DISPLAY_COMMIT:
+            rc = uikit_validate_layer_rect_overflow_safe(&cmd->rect,
+                                                         arena->viewport_w,
+                                                         arena->viewport_h);
+            if (rc != 0) {
+                return rc;
+            }
+            break;
+
+        default:
+            return -EINVAL;
+        }
+
+        cur_seq = next_seq;
+        has_seq = true;
+    }
+
+    for (size_t i = 0U; i < batch_count; ++i) {
+        arena->cmds[arena->cmd_count + i] = batch[i];
+    }
+    arena->cmd_count      += batch_count;
+    arena->last_event_seq  = cur_seq;
+    arena->has_event_seq   = has_seq;
+    if (arena->commit_epoch < UINT64_MAX) {
+        arena->commit_epoch++;
+    }
+    if (out_commit_epoch != NULL) {
+        *out_commit_epoch = arena->commit_epoch;
+    }
+    return 0;
+}
+
 /*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
@@ -5314,6 +5865,136 @@ int kira_ios_uikit_bridge_selftest(void) {
     uikit_frame_event_ring_destroy(&fering);
     if (fering.entries != NULL || fering.capacity != 0U) {
         return -123;
+    }
+
+    /* Hardened 2 MiB hugepage-backed scene-layer command arena (no 4 MiB cap) */
+    uikit_scene_layer_cmd_arena_t cmd_arena;
+    if (uikit_scene_cmd_arena_init(&cmd_arena, 3840U, 2160U, 3840U * 4U, 4U, 16U, 64U) != 0 ||
+        !kira_huge_truss_buf_valid(&cmd_arena.backing, KIRA_HUGEPAGE_SIZE) ||
+        cmd_arena.magic != KIRA_UIKIT_SCENE_CMD_MAGIC) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -124;
+    }
+
+    /* Integer-overflow and out-of-range layer rect rejection */
+    kira_cg_rect_t valid_rect = { .x = 32U, .y = 64U, .width = 800U, .height = 600U };
+    kira_cg_rect_t ovf_rect   = { .x = UINT32_MAX - 8U, .y = 0U, .width = 32U, .height = 32U };
+    kira_cg_rect_t oob_rect   = { .x = 3800U, .y = 0U, .width = 100U, .height = 100U };
+    uint64_t l_handle = 0ULL;
+    uint64_t l_handle_next = 0ULL;
+    if (uikit_scene_cmd_arena_create_layer(&cmd_arena, &ovf_rect, 1U, 65536U, &l_handle) != -EOVERFLOW ||
+        uikit_scene_cmd_arena_create_layer(&cmd_arena, &oob_rect, 1U, 65536U, &l_handle) != -ERANGE ||
+        l_handle != 0ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -125;
+    }
+
+    /* Valid scene + layer + touch + display commit batch */
+    if (uikit_scene_cmd_arena_create_layer(&cmd_arena, &valid_rect, 2U, 65536U, &l_handle) != 0 ||
+        l_handle == 0ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -126;
+    }
+    kira_uitouch_event_t sc_touch = {
+        .touch_id     = 1U,
+        .x_q16        = (int32_t)(120U << 16),
+        .y_q16        = (int32_t)(240U << 16),
+        .pressure_q16 = 32768U,
+        .phase        = KIRA_UITOUCH_PHASE_BEGAN,
+        .timestamp_ms = 500U
+    };
+    if (uikit_scene_cmd_arena_record_touch(&cmd_arena, l_handle, &sc_touch, 10ULL) != 0 ||
+        cmd_arena.cmd_count != 1U || cmd_arena.last_event_seq != 10ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -127;
+    }
+
+    /* Non-monotonic event sequence and out-of-range touch coord rejection */
+    if (uikit_scene_cmd_arena_record_touch(&cmd_arena, l_handle, &sc_touch, 10ULL) != -EINVAL ||
+        uikit_scene_cmd_arena_record_touch(&cmd_arena, l_handle, &sc_touch, 9ULL) != -EINVAL ||
+        uikit_scene_cmd_arena_record_touch(&cmd_arena, l_handle, &sc_touch, UINT64_MAX) != -EOVERFLOW) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -128;
+    }
+    kira_uitouch_event_t bad_touch = sc_touch;
+    bad_touch.x_q16 = -1;
+    if (uikit_scene_cmd_arena_record_touch(&cmd_arena, l_handle, &bad_touch, 11ULL) != -ERANGE) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -128;
+    }
+
+    uikit_scene_cmd_record_t ok_batch[3] = {
+        {
+            .seq = 11ULL, .layer_handle = l_handle,
+            .kind = UIKIT_SCENE_CMD_LAYER_UPSERT, .flags = 0U,
+            .rect = valid_rect
+        },
+        {
+            .seq = 12ULL, .layer_handle = l_handle,
+            .kind = UIKIT_SCENE_CMD_TOUCH_EVENT, .flags = 0U,
+            .touch_x_q16 = (int32_t)(160U << 16),
+            .touch_y_q16 = (int32_t)(280U << 16),
+            .touch_id = 1U, .touch_opcode = KIRA_WL_TOUCH_MOTION
+        },
+        {
+            .seq = 13ULL, .layer_handle = 0ULL,
+            .kind = UIKIT_SCENE_CMD_DISPLAY_COMMIT, .flags = 0U,
+            .rect = { .x = 0U, .y = 0U, .width = 3840U, .height = 2160U }
+        }
+    };
+    uint64_t commit_epoch = 0ULL;
+    if (uikit_scene_cmd_arena_commit_batch(&cmd_arena, ok_batch, 3U, &commit_epoch) != 0 ||
+        commit_epoch != 1ULL || cmd_arena.cmd_count != 4U || cmd_arena.last_event_seq != 13ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -129;
+    }
+
+    /* Fail-closed batch rejection on non-monotonic seq and integer-overflow rect */
+    uikit_scene_cmd_record_t bad_batch_seq[2] = { ok_batch[0], ok_batch[1] };
+    bad_batch_seq[0].seq = 14ULL;
+    bad_batch_seq[1].seq = 14ULL;
+    if (uikit_scene_cmd_arena_commit_batch(&cmd_arena, bad_batch_seq, 2U, &commit_epoch) != -EINVAL ||
+        commit_epoch != 0ULL || cmd_arena.cmd_count != 4U || cmd_arena.last_event_seq != 13ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -130;
+    }
+    uikit_scene_cmd_record_t bad_batch_ovf = ok_batch[2];
+    bad_batch_ovf.seq = 14ULL;
+    bad_batch_ovf.rect = ovf_rect;
+    if (uikit_scene_cmd_arena_commit_batch(&cmd_arena, &bad_batch_ovf, 1U, &commit_epoch) != -EOVERFLOW ||
+        cmd_arena.cmd_count != 4U || cmd_arena.commit_epoch != 1ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -130;
+    }
+
+    /* Stale / use-after-free generation-tagged layer handle rejection */
+    uint32_t tmp_slot = 0U;
+    if (uikit_scene_cmd_arena_destroy_layer(&cmd_arena, l_handle) != 0 ||
+        uikit_scene_cmd_arena_lookup_layer(&cmd_arena, l_handle, &tmp_slot) != -ESTALE ||
+        uikit_scene_cmd_arena_destroy_layer(&cmd_arena, l_handle) != -ESTALE ||
+        uikit_scene_cmd_arena_record_touch(&cmd_arena, l_handle, &sc_touch, 14ULL) != -ESTALE) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -131;
+    }
+    uikit_scene_cmd_record_t stale_cmd = ok_batch[0];
+    stale_cmd.seq = 14ULL;
+    if (uikit_scene_cmd_arena_commit_batch(&cmd_arena, &stale_cmd, 1U, &commit_epoch) != -ESTALE ||
+        cmd_arena.cmd_count != 4U || cmd_arena.commit_epoch != 1ULL) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -131;
+    }
+    /* Slot reuse bumps generation; old handle remains stale */
+    if (uikit_scene_cmd_arena_create_layer(&cmd_arena, &valid_rect, 3U, 65536U, &l_handle_next) != 0 ||
+        l_handle_next == l_handle ||
+        uikit_scene_cmd_arena_lookup_layer(&cmd_arena, l_handle, &tmp_slot) != -ESTALE ||
+        uikit_scene_cmd_arena_lookup_layer(&cmd_arena, l_handle_next, &tmp_slot) != 0) {
+        uikit_scene_cmd_arena_destroy(&cmd_arena);
+        return -132;
+    }
+
+    uikit_scene_cmd_arena_destroy(&cmd_arena);
+    if (cmd_arena.layers != NULL || cmd_arena.cmds != NULL || cmd_arena.magic != 0U) {
+        return -133;
     }
 
     return 0;

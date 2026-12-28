@@ -4508,6 +4508,617 @@ static int mach_trailer_ring_selftest(void) {
     return (ring.backing.ptr == NULL) ? 0 : -103;
 }
 
+/* ============================================================================
+ * Hardened Mach Port-Right Table & Bounded Message-Descriptor Queue
+ * (2 MiB MADV_HUGEPAGE-backed, no 4 MiB cap, generation-tagged handles,
+ *  send-once single-use enforcement, checked OOL bounds, audit-token provenance)
+ * ============================================================================ */
+
+#define KIRA_MACH_HQUEUE_DEFAULT_PORTS 1024u
+#define KIRA_MACH_HQUEUE_DEFAULT_MSGS  512u
+#define KIRA_MACH_HQUEUE_MIN_POOL      KIRA_HUGEPAGE_SIZE
+#define KIRA_MACH_HQUEUE_MAX_INLINE    (64u * 1024u)
+#define KIRA_MACH_HQUEUE_MAX_OOL_DESC  KIRA_MACH_MSG_MAX_DESCS
+
+typedef struct {
+    uint32_t val[8]; /* auid, euid, egid, ruid, rgid, pid, asid, pidversion */
+} kira_mach_audit_token_t;
+
+typedef struct {
+    uint32_t handle;
+    uint32_t generation;
+    uint32_t owner_uid;
+    int32_t  owner_pid;
+    uint32_t rights_mask;
+    uint32_t send_refs;
+    uint32_t receive_refs;
+    uint32_t send_once_refs;
+    uint8_t  send_once_consumed;
+    uint8_t  active;
+    uint16_t reserved;
+} kira_mach_hport_entry_t;
+
+typedef struct {
+    uint32_t                dest_handle;
+    uint32_t                reply_handle;
+    uint32_t                voucher_handle;
+    int32_t                 msg_id;
+    uint32_t                remote_disp;
+    uint32_t                local_disp;
+    uint64_t                ool_offset;
+    uint64_t                ool_size;
+    uint32_t                ool_count;
+    uint32_t                inline_len;
+    uint64_t                seq_no;
+    kira_mach_audit_token_t audit_token;
+    uint8_t                 in_use;
+    uint8_t                 pad[3];
+    uint32_t                reserved;
+} kira_mach_hmsg_entry_t;
+
+typedef struct {
+    kira_huge_buf_t          backing;
+    kira_mach_hport_entry_t *ports;
+    kira_mach_hmsg_entry_t  *msgs;
+    uint32_t                 port_capacity;
+    uint32_t                 msg_capacity;
+    uint32_t                 active_ports;
+    uint32_t                 msg_head;
+    uint32_t                 msg_tail;
+    uint32_t                 msg_count;
+    uint32_t                 next_gen;
+    uint64_t                 next_seq;
+    uint64_t                 ool_pool_bytes;
+    uint64_t                 rejected_count;
+} kira_mach_hqueue_t;
+
+/*
+ * Release the 2 MiB HugePage backing of a hardened Mach port/message queue.
+ * requires:   hq != NULL (no-op if NULL).
+ * ensures:    backing freed and all fields zeroed.
+ * terminates: O(1)
+ * effects:    unmaps/frees hq->backing; mutates *hq.
+ */
+static void mach_hqueue_destroy(kira_mach_hqueue_t *hq) {
+    if (hq == NULL) {
+        return;
+    }
+    kira_huge_free(&hq->backing);
+    memset(hq, 0, sizeof(*hq));
+}
+
+/*
+ * Initialize a hardened Mach port-right table and bounded message-descriptor queue
+ * backed by KIRA_HUGE_TIER_2M (no 4 MiB cap).
+ * requires:   hq != NULL; port_cap <= KIRA_MACH_HANDLE_INDEX_MASK - 1.
+ * ensures:    on KIRA_MACH_OK, hq->backing is allocated via kira_huge_alloc_tier at
+ *             KIRA_HUGE_TIER_2M with mapped size >= KIRA_HUGEPAGE_SIZE (or larger if needed).
+ * terminates: O(1)
+ * effects:    allocates KIRA_HUGE_TIER_2M backing via kira_huge_alloc_tier; mutates *hq.
+ */
+static kira_mach_err_t mach_hqueue_init(kira_mach_hqueue_t *hq,
+                                        uint32_t port_cap,
+                                        uint32_t msg_cap,
+                                        uint64_t ool_pool_bytes) {
+    if (hq == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(hq, 0, sizeof(*hq));
+
+    uint32_t pcap = (port_cap == 0u) ? KIRA_MACH_HQUEUE_DEFAULT_PORTS : port_cap;
+    uint32_t mcap = (msg_cap == 0u) ? KIRA_MACH_HQUEUE_DEFAULT_MSGS : msg_cap;
+    uint64_t pool = (ool_pool_bytes == 0u) ? (uint64_t)KIRA_MACH_HQUEUE_MIN_POOL : ool_pool_bytes;
+
+    if (pcap > (KIRA_MACH_HANDLE_INDEX_MASK - 1u)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    size_t port_bytes = (size_t)pcap * sizeof(kira_mach_hport_entry_t);
+    if (port_bytes / sizeof(kira_mach_hport_entry_t) != (size_t)pcap) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t msg_offset = kira_huge_align_up(port_bytes, 64u);
+    if (msg_offset == 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t msg_bytes = (size_t)mcap * sizeof(kira_mach_hmsg_entry_t);
+    if (msg_bytes / sizeof(kira_mach_hmsg_entry_t) != (size_t)mcap ||
+        msg_offset > SIZE_MAX - msg_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t total_bytes = msg_offset + msg_bytes;
+    size_t alloc_bytes = (total_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : total_bytes;
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &hq->backing)) {
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&hq->backing, alloc_bytes)) {
+        mach_hqueue_destroy(hq);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+
+    hq->ports = (kira_mach_hport_entry_t *)hq->backing.ptr;
+    hq->msgs = (kira_mach_hmsg_entry_t *)((uint8_t *)hq->backing.ptr + msg_offset);
+    hq->port_capacity = pcap;
+    hq->msg_capacity = mcap;
+    hq->active_ports = 0u;
+    hq->msg_head = 0u;
+    hq->msg_tail = 0u;
+    hq->msg_count = 0u;
+    hq->next_gen = 1u;
+    hq->next_seq = 1u;
+    hq->ool_pool_bytes = pool;
+    hq->rejected_count = 0u;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Allocate a generation-tagged Mach port entry in the hardened queue table.
+ * requires:   hq != NULL, hq->ports != NULL, out_handle != NULL, owner_pid > 0.
+ * ensures:    on KIRA_MACH_OK, *out_handle encodes (slot_idx + 1, fresh_generation) and
+ *             active_ports increments by 1.
+ * terminates: O(hq->port_capacity)
+ * effects:    mutates matching slot in hq->ports, hq->next_gen, hq->active_ports, *out_handle.
+ */
+static kira_mach_err_t mach_hqueue_port_alloc(kira_mach_hqueue_t *hq,
+                                              uint32_t owner_uid,
+                                              int32_t owner_pid,
+                                              uint32_t rights_mask,
+                                              uint32_t *out_handle) {
+    if (out_handle != NULL) {
+        *out_handle = KIRA_MACH_PORT_NULL;
+    }
+    if (hq == NULL || hq->ports == NULL || out_handle == NULL || owner_pid <= 0) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if ((rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if (hq->active_ports >= hq->port_capacity) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    for (uint32_t i = 0u; i < hq->port_capacity; ++i) {
+        kira_mach_hport_entry_t *e = &hq->ports[i];
+        if (!e->active) {
+            uint32_t gen = next_port_gen((e->generation != 0u) ? e->generation : hq->next_gen);
+            hq->next_gen = next_port_gen(gen);
+            e->generation = gen;
+            e->handle = encode_port_handle(i, gen);
+            e->owner_uid = owner_uid;
+            e->owner_pid = owner_pid;
+            e->rights_mask = rights_mask;
+            e->send_refs = ((rights_mask & KIRA_MACH_RIGHT_SEND) != 0u) ? 1u : 0u;
+            e->receive_refs = ((rights_mask & KIRA_MACH_RIGHT_RECEIVE) != 0u) ? 1u : 0u;
+            e->send_once_refs = ((rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) != 0u) ? 1u : 0u;
+            e->send_once_consumed = 0u;
+            e->reserved = 0u;
+            e->active = 1u;
+            hq->active_ports++;
+            *out_handle = e->handle;
+            return KIRA_MACH_OK;
+        }
+    }
+    return KIRA_MACH_ERR_FULL;
+}
+
+/*
+ * Resolve a generation-tagged Mach port handle, failing closed on stale/ABA handles.
+ * requires:   hq != NULL, hq->ports != NULL, out_entry != NULL.
+ * ensures:    returns KIRA_MACH_OK iff handle is non-null, non-dead, in bounds, active,
+ *             and its embedded generation equals the slot's current generation; returns
+ *             KIRA_MACH_ERR_GUARD on stale generation mismatch.
+ * terminates: O(1)
+ * effects:    writes *out_entry on success; increments hq->rejected_count on failure.
+ */
+static kira_mach_err_t mach_hqueue_port_lookup(kira_mach_hqueue_t *hq,
+                                               uint32_t handle,
+                                               kira_mach_hport_entry_t **out_entry) {
+    if (out_entry != NULL) {
+        *out_entry = NULL;
+    }
+    if (hq == NULL || hq->ports == NULL || out_entry == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (handle == KIRA_MACH_PORT_NULL || handle == KIRA_MACH_PORT_DEAD) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_DEAD_NAME;
+    }
+    uint32_t idx_part = handle & KIRA_MACH_HANDLE_INDEX_MASK;
+    uint32_t gen = (handle >> KIRA_MACH_HANDLE_GEN_SHIFT) & KIRA_MACH_HANDLE_GEN_MASK;
+    if (idx_part == 0u || gen == 0u) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_INVALID;
+    }
+    uint32_t slot_idx = idx_part - 1u;
+    if (slot_idx >= hq->port_capacity) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    kira_mach_hport_entry_t *e = &hq->ports[slot_idx];
+    if (!e->active) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_GUARD;
+    }
+    if (e->generation != gen || e->handle != handle || e->reserved != 0u) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_GUARD;
+    }
+    *out_entry = e;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Destroy a generation-tagged Mach port entry and advance its generation to prevent ABA.
+ * requires:   hq != NULL, hq->ports != NULL.
+ * ensures:    on KIRA_MACH_OK, slot is inactive, generation is bumped, handle is cleared,
+ *             and active_ports decrements by 1.
+ * terminates: O(1)
+ * effects:    mutates matching slot and hq->active_ports.
+ */
+static kira_mach_err_t mach_hqueue_port_destroy(kira_mach_hqueue_t *hq, uint32_t handle) {
+    kira_mach_hport_entry_t *e = NULL;
+    kira_mach_err_t rc = mach_hqueue_port_lookup(hq, handle, &e);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    uint32_t next_g = next_port_gen(e->generation);
+    e->active = 0u;
+    e->handle = KIRA_MACH_PORT_NULL;
+    e->generation = next_g;
+    e->owner_uid = 0u;
+    e->owner_pid = 0;
+    e->rights_mask = 0u;
+    e->send_refs = 0u;
+    e->receive_refs = 0u;
+    e->send_once_refs = 0u;
+    e->send_once_consumed = 0u;
+    if (hq->active_ports > 0u) {
+        hq->active_ports--;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate an out-of-line (OOL) descriptor tuple with overflow-checked arithmetic.
+ * requires:   none
+ * ensures:    returns KIRA_MACH_OK iff count == 0 && size == 0 && offset == 0, OR
+ *             count in [1, KIRA_MACH_HQUEUE_MAX_OOL_DESC], size > 0, inline_len bounded,
+ *             and offset + size fits within pool_bytes without wraparound.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static kira_mach_err_t mach_hqueue_validate_ool(uint64_t ool_offset,
+                                                uint64_t ool_size,
+                                                uint32_t ool_count,
+                                                uint32_t inline_len,
+                                                uint64_t pool_bytes) {
+    if (inline_len > KIRA_MACH_HQUEUE_MAX_INLINE) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (ool_count == 0u) {
+        if (ool_size != 0u || ool_offset != 0u) {
+            return KIRA_MACH_ERR_INVALID;
+        }
+        return KIRA_MACH_OK;
+    }
+    if (ool_count > KIRA_MACH_HQUEUE_MAX_OOL_DESC || ool_size == 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (ool_offset > UINT64_MAX - ool_size) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    uint64_t end = ool_offset + ool_size;
+    if (end > pool_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Enqueue a validated Mach message descriptor with generation-tag check, send-once
+ * single-use consumption, checked OOL bounds, and exact audit-token provenance.
+ * requires:   hq != NULL, hq->msgs != NULL, audit_token != NULL.
+ * ensures:    on KIRA_MACH_OK, message is queued with exact audit_token copy and monotonic
+ *             seq_no; send-once right is atomically consumed on MOVE_SEND_ONCE.
+ * terminates: O(1)
+ * effects:    mutates dest port refcount on send-once, hq->msgs ring, hq->msg_tail/count,
+ *             hq->next_seq, or hq->rejected_count on rejection.
+ */
+static kira_mach_err_t mach_hqueue_send(kira_mach_hqueue_t *hq,
+                                        uint32_t dest_handle,
+                                        uint32_t remote_disp,
+                                        uint32_t reply_handle,
+                                        uint32_t local_disp,
+                                        uint32_t voucher_handle,
+                                        int32_t msg_id,
+                                        uint64_t ool_offset,
+                                        uint64_t ool_size,
+                                        uint32_t ool_count,
+                                        uint32_t inline_len,
+                                        const kira_mach_audit_token_t *audit_token) {
+    if (hq == NULL || hq->msgs == NULL || audit_token == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (hq->msg_count >= hq->msg_capacity) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_FULL;
+    }
+    if (!is_valid_remote_disp(remote_disp)) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+    if (reply_handle != KIRA_MACH_PORT_NULL && !is_valid_reply_disp(local_disp)) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+    kira_mach_err_t ool_rc = mach_hqueue_validate_ool(
+        ool_offset, ool_size, ool_count, inline_len, hq->ool_pool_bytes);
+    if (ool_rc != KIRA_MACH_OK) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return ool_rc;
+    }
+
+    kira_mach_hport_entry_t *dest = NULL;
+    kira_mach_err_t rc = mach_hqueue_port_lookup(hq, dest_handle, &dest);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (reply_handle != KIRA_MACH_PORT_NULL) {
+        kira_mach_hport_entry_t *reply = NULL;
+        rc = mach_hqueue_port_lookup(hq, reply_handle, &reply);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+    }
+    if (voucher_handle != KIRA_MACH_PORT_NULL) {
+        kira_mach_hport_entry_t *voucher = NULL;
+        rc = mach_hqueue_port_lookup(hq, voucher_handle, &voucher);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+    }
+
+    /* Validate and enforce single-use send-once right consumption */
+    if (remote_disp == KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE) {
+        if ((dest->rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) == 0u ||
+            dest->send_once_refs == 0u ||
+            dest->send_once_consumed != 0u) {
+            if (hq->rejected_count < UINT64_MAX) {
+                hq->rejected_count++;
+            }
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+        dest->send_once_refs--;
+        dest->send_once_consumed = 1u;
+        if (dest->send_once_refs == 0u) {
+            dest->rights_mask &= ~KIRA_MACH_RIGHT_SEND_ONCE;
+        }
+    } else if (remote_disp == KIRA_MACH_MSG_TYPE_COPY_SEND ||
+               remote_disp == KIRA_MACH_MSG_TYPE_MOVE_SEND) {
+        if ((dest->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u || dest->send_refs == 0u) {
+            if (hq->rejected_count < UINT64_MAX) {
+                hq->rejected_count++;
+            }
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+    } else if ((dest->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u ||
+               dest->receive_refs == 0u) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+
+    if (hq->next_seq == UINT64_MAX) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    kira_mach_hmsg_entry_t *slot = &hq->msgs[hq->msg_tail];
+    memset(slot, 0, sizeof(*slot));
+    slot->dest_handle = dest_handle;
+    slot->reply_handle = reply_handle;
+    slot->voucher_handle = voucher_handle;
+    slot->msg_id = msg_id;
+    slot->remote_disp = remote_disp;
+    slot->local_disp = local_disp;
+    slot->ool_offset = ool_offset;
+    slot->ool_size = ool_size;
+    slot->ool_count = ool_count;
+    slot->inline_len = inline_len;
+    slot->seq_no = hq->next_seq++;
+    slot->audit_token = *audit_token;
+    slot->in_use = 1u;
+
+    hq->msg_tail = (hq->msg_tail + 1u) % hq->msg_capacity;
+    hq->msg_count++;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Dequeue the next message descriptor addressed to recv_handle, preserving exact
+ * audit-token provenance.
+ * requires:   hq != NULL, hq->msgs != NULL, out_msg != NULL.
+ * ensures:    on KIRA_MACH_OK, *out_msg receives the dequeued entry and its exact
+ *             audit_token; fails closed if recv_handle is stale or lacks RECEIVE right.
+ * terminates: O(1)
+ * effects:    mutates hq->msgs head slot, hq->msg_head, hq->msg_count, and *out_msg.
+ */
+static kira_mach_err_t mach_hqueue_recv(kira_mach_hqueue_t *hq,
+                                        uint32_t recv_handle,
+                                        kira_mach_hmsg_entry_t *out_msg) {
+    if (hq == NULL || hq->msgs == NULL || out_msg == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(out_msg, 0, sizeof(*out_msg));
+
+    kira_mach_hport_entry_t *recv = NULL;
+    kira_mach_err_t rc = mach_hqueue_port_lookup(hq, recv_handle, &recv);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if ((recv->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u || recv->receive_refs == 0u) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if (hq->msg_count == 0u) {
+        return KIRA_MACH_ERR_EMPTY;
+    }
+    kira_mach_hmsg_entry_t *slot = &hq->msgs[hq->msg_head];
+    if (!slot->in_use || slot->dest_handle != recv_handle) {
+        if (hq->rejected_count < UINT64_MAX) {
+            hq->rejected_count++;
+        }
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    *out_msg = *slot;
+    memset(slot, 0, sizeof(*slot));
+    hq->msg_head = (hq->msg_head + 1u) % hq->msg_capacity;
+    hq->msg_count--;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Focused selftest for the hardened Mach port-right table and bounded message-descriptor
+ * queue: valid send+recv with audit token, send-once double-use reject, stale port
+ * generation reject, and OOL overflow reject.
+ * requires:   none
+ * ensures:    returns 0 iff all positive and negative checks pass; negative code otherwise.
+ * terminates: O(1)
+ * effects:    allocates and frees a temporary 2 MiB HugePage queue arena.
+ */
+static int mach_hqueue_selftest(void) {
+    kira_mach_hqueue_t hq;
+    const uint64_t pool_bytes = (uint64_t)KIRA_HUGEPAGE_SIZE;
+    if (mach_hqueue_init(&hq, 64u, 32u, pool_bytes) != KIRA_MACH_OK) {
+        return -110;
+    }
+    if (!kira_huge_truss_buf_valid(&hq.backing, KIRA_HUGEPAGE_SIZE) ||
+        hq.port_capacity != 64u || hq.msg_capacity != 32u) {
+        mach_hqueue_destroy(&hq);
+        return -111;
+    }
+
+    uint32_t svc_port = 0u;
+    uint32_t once_port = 0u;
+    uint32_t voucher_port = 0u;
+    if (mach_hqueue_port_alloc(&hq, 1000u, 4242,
+                               KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                               &svc_port) != KIRA_MACH_OK ||
+        mach_hqueue_port_alloc(&hq, 1000u, 4242,
+                               KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND_ONCE,
+                               &once_port) != KIRA_MACH_OK ||
+        mach_hqueue_port_alloc(&hq, 1000u, 4242,
+                               KIRA_MACH_RIGHT_SEND,
+                               &voucher_port) != KIRA_MACH_OK) {
+        mach_hqueue_destroy(&hq);
+        return -112;
+    }
+
+    /* 1. Positive: valid send + recv with exact audit-token provenance */
+    kira_mach_audit_token_t tx_tok = {
+        { 1000u, 1000u, 1000u, 1000u, 1000u, 4242u, 7u, 99u }
+    };
+    if (mach_hqueue_send(&hq, svc_port, KIRA_MACH_MSG_TYPE_COPY_SEND,
+                         KIRA_MACH_PORT_NULL, 0u, voucher_port,
+                         0x4201, 0u, 4096u, 1u, 128u, &tx_tok) != KIRA_MACH_OK) {
+        mach_hqueue_destroy(&hq);
+        return -113;
+    }
+    kira_mach_hmsg_entry_t rx;
+    if (mach_hqueue_recv(&hq, svc_port, &rx) != KIRA_MACH_OK ||
+        rx.msg_id != 0x4201 || rx.voucher_handle != voucher_port ||
+        rx.ool_size != 4096u || rx.ool_count != 1u ||
+        memcmp(&rx.audit_token, &tx_tok, sizeof(tx_tok)) != 0) {
+        mach_hqueue_destroy(&hq);
+        return -114;
+    }
+
+    /* 2. Negative: send-once single-use consumption succeeds once, double-use rejected */
+    if (mach_hqueue_send(&hq, once_port, KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4202, 0u, 0u, 0u, 64u, &tx_tok) != KIRA_MACH_OK) {
+        mach_hqueue_destroy(&hq);
+        return -115;
+    }
+    if (mach_hqueue_send(&hq, once_port, KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4203, 0u, 0u, 0u, 64u, &tx_tok) != KIRA_MACH_ERR_NO_RIGHT) {
+        mach_hqueue_destroy(&hq);
+        return -116;
+    }
+    if (mach_hqueue_recv(&hq, once_port, &rx) != KIRA_MACH_OK || rx.msg_id != 0x4202) {
+        mach_hqueue_destroy(&hq);
+        return -117;
+    }
+
+    /* 3. Negative: stale port generation rejected after destroy + slot reuse (ABA defense) */
+    uint32_t stale_port = voucher_port;
+    if (mach_hqueue_port_destroy(&hq, voucher_port) != KIRA_MACH_OK) {
+        mach_hqueue_destroy(&hq);
+        return -118;
+    }
+    uint32_t reused_port = 0u;
+    if (mach_hqueue_port_alloc(&hq, 1000u, 4242, KIRA_MACH_RIGHT_SEND,
+                               &reused_port) != KIRA_MACH_OK ||
+        reused_port == stale_port) {
+        mach_hqueue_destroy(&hq);
+        return -119;
+    }
+    if (mach_hqueue_send(&hq, stale_port, KIRA_MACH_MSG_TYPE_COPY_SEND,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4204, 0u, 0u, 0u, 16u, &tx_tok) != KIRA_MACH_ERR_GUARD) {
+        mach_hqueue_destroy(&hq);
+        return -120;
+    }
+
+    /* 4. Negative: OOL overflow, oversized, and inconsistent descriptor rejected */
+    if (mach_hqueue_send(&hq, svc_port, KIRA_MACH_MSG_TYPE_COPY_SEND,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4205, UINT64_MAX - 16u, 64u, 1u, 16u, &tx_tok) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_hqueue_destroy(&hq);
+        return -121;
+    }
+    if (mach_hqueue_send(&hq, svc_port, KIRA_MACH_MSG_TYPE_COPY_SEND,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4206, 0u, pool_bytes + 4096u, 1u, 16u, &tx_tok) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_hqueue_destroy(&hq);
+        return -122;
+    }
+    if (mach_hqueue_send(&hq, svc_port, KIRA_MACH_MSG_TYPE_COPY_SEND,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4207, 0u, 128u, 0u, 16u, &tx_tok) != KIRA_MACH_ERR_INVALID) {
+        mach_hqueue_destroy(&hq);
+        return -123;
+    }
+    if (mach_hqueue_send(&hq, svc_port, KIRA_MACH_MSG_TYPE_COPY_SEND,
+                         KIRA_MACH_PORT_NULL, 0u, KIRA_MACH_PORT_NULL,
+                         0x4208, 0u, 0u, 0u, KIRA_MACH_HQUEUE_MAX_INLINE + 1u, &tx_tok) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_hqueue_destroy(&hq);
+        return -124;
+    }
+
+    mach_hqueue_destroy(&hq);
+    return (hq.backing.ptr == NULL) ? 0 : -125;
+}
+
 /*
  * Run Mach bridge, HugePage arena, generation tag, IPC/trap, and validation selftest.
  * requires:   none
@@ -5007,6 +5618,10 @@ int kira_mach_bridge_selftest(void) {
     int tr_rc = mach_trailer_ring_selftest();
     if (tr_rc != 0) {
         return tr_rc;
+    }
+    int hq_rc = mach_hqueue_selftest();
+    if (hq_rc != 0) {
+        return hq_rc;
     }
     return 0;
 }

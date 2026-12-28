@@ -2915,6 +2915,450 @@ static int kira_dyld_selftest_slide_staging(void) {
     return 0;
 }
 
+typedef struct {
+    uint64_t vm_addr;
+    uint32_t path_offset;
+    uint32_t path_len;
+    uint64_t path_hash;
+} kira_dyld_hardened_img_slot_t;
+
+typedef struct {
+    kira_dyld_header_t            hdr;
+    kira_huge_buf_t               mapping_arena;
+    kira_dyld_mapping_t          *mappings;
+    uint32_t                      mapping_count;
+    kira_huge_buf_t               image_arena;
+    kira_dyld_hardened_img_slot_t *images;
+    uint32_t                      image_count;
+    bool                          initialized;
+} kira_dyld_hardened_index_t;
+
+/*
+ * requires:   path != NULL || len == 0.
+ * ensures:    returns true iff path[0..len-1] contains a ".." path traversal segment
+ *             bounded by start/end of string or '/' / '\\' separators.
+ * terminates: O(len).
+ * effects:    none (pure).
+ */
+static bool kira_dyld_path_has_traversal(const uint8_t *path, size_t len) {
+    if (!path || len < 2u) {
+        return false;
+    }
+    size_t i = 0u;
+    while (i < len) {
+        while (i < len && (path[i] == '/' || path[i] == '\\')) {
+            i++;
+        }
+        size_t seg_start = i;
+        while (i < len && path[i] != '/' && path[i] != '\\') {
+            i++;
+        }
+        size_t seg_len = i - seg_start;
+        if (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * requires:   buf != NULL, out_len != NULL.
+ * ensures:    on KIRA_DYLD_OK, [path_off, path_off + *out_len + 1) lies strictly within
+ *             [KIRA_DYLD_MIN_HEADER_SIZE, buf_len], is NUL-terminated within
+ *             KIRA_DYLD_MAX_PATH_LEN, contains no ASCII control bytes, contains no ".."
+ *             traversal segment, and does not alias the mapping or image tables.
+ * terminates: O(min(buf_len - path_off, KIRA_DYLD_MAX_PATH_LEN + 1)).
+ * effects:    writes *out_len on success; sets *out_len = 0 on failure.
+ */
+static int kira_dyld_validate_image_path_bytes(const uint8_t *buf, size_t buf_len,
+                                               uint32_t path_off,
+                                               uint64_t map_off, uint64_t map_bytes,
+                                               uint64_t img_off, uint64_t img_bytes,
+                                               size_t *out_len) {
+    if (!buf || !out_len) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    *out_len = 0u;
+    if (path_off < KIRA_DYLD_MIN_HEADER_SIZE || (uint64_t)path_off >= (uint64_t)buf_len) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    size_t max_rem = (size_t)((uint64_t)buf_len - (uint64_t)path_off);
+    if (max_rem > (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u) {
+        max_rem = (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u;
+    }
+    const uint8_t *path_ptr = buf + (size_t)path_off;
+    const uint8_t *nul = (const uint8_t *)memchr(path_ptr, '\0', max_rem);
+    if (!nul) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    size_t plen = (size_t)(nul - path_ptr);
+    if (plen == 0u || plen > KIRA_DYLD_MAX_PATH_LEN) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    if ((img_bytes > 0u &&
+         ranges_overlap_u64((uint64_t)path_off, (uint64_t)plen + 1u, img_off, img_bytes)) ||
+        (map_bytes > 0u &&
+         ranges_overlap_u64((uint64_t)path_off, (uint64_t)plen + 1u, map_off, map_bytes))) {
+        return KIRA_DYLD_ERR_OVERLAP;
+    }
+    for (size_t k = 0u; k < plen; k++) {
+        unsigned char c = (unsigned char)path_ptr[k];
+        if (c < 0x20u || c == 0x7Fu) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+    }
+    if (kira_dyld_path_has_traversal(path_ptr, plen)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    *out_len = plen;
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, a != NULL, b != NULL, both path ranges valid in buf.
+ * ensures:    defines a strict total order by (path_hash, path_len, path_bytes, path_offset).
+ * terminates: O(min(a->path_len, b->path_len)).
+ * effects:    none (pure).
+ */
+static int kira_dyld_img_slot_cmp(const uint8_t *buf,
+                                  const kira_dyld_hardened_img_slot_t *a,
+                                  const kira_dyld_hardened_img_slot_t *b) {
+    if (a->path_hash != b->path_hash) {
+        return (a->path_hash < b->path_hash) ? -1 : 1;
+    }
+    if (a->path_len != b->path_len) {
+        return (a->path_len < b->path_len) ? -1 : 1;
+    }
+    int m = memcmp(buf + (size_t)a->path_offset, buf + (size_t)b->path_offset, (size_t)a->path_len);
+    if (m != 0) {
+        return m;
+    }
+    if (a->path_offset != b->path_offset) {
+        return (a->path_offset < b->path_offset) ? -1 : 1;
+    }
+    return 0;
+}
+
+/*
+ * requires:   buf != NULL, arr != NULL, root < n, n > 0.
+ * ensures:    restores max-heap property rooted at root under kira_dyld_img_slot_cmp.
+ * terminates: O(log n * max_path_len).
+ * effects:    permutes elements of arr[0..n-1].
+ */
+static void kira_dyld_sift_down_img_slots(const uint8_t *buf,
+                                          kira_dyld_hardened_img_slot_t *arr,
+                                          uint32_t root, uint32_t n) {
+    while (root < n / 2u) {
+        uint32_t left = 2u * root + 1u;
+        uint32_t best = left;
+        uint32_t right = left + 1u;
+        if (right < n && kira_dyld_img_slot_cmp(buf, &arr[best], &arr[right]) < 0) {
+            best = right;
+        }
+        if (kira_dyld_img_slot_cmp(buf, &arr[root], &arr[best]) >= 0) {
+            break;
+        }
+        kira_dyld_hardened_img_slot_t tmp = arr[root];
+        arr[root] = arr[best];
+        arr[best] = tmp;
+        root = best;
+    }
+}
+
+/*
+ * requires:   buf != NULL, (arr != NULL || n == 0).
+ * ensures:    arr[0..n-1] is sorted in non-decreasing kira_dyld_img_slot_cmp order.
+ * terminates: O(n log n * max_path_len) worst-case, O(1) stack.
+ * effects:    sorts arr[0..n-1] in place.
+ */
+static void kira_dyld_heapsort_img_slots(const uint8_t *buf,
+                                         kira_dyld_hardened_img_slot_t *arr,
+                                         uint32_t n) {
+    if (!buf || !arr || n <= 1u) {
+        return;
+    }
+    for (uint32_t i = n / 2u; i > 0u; i--) {
+        kira_dyld_sift_down_img_slots(buf, arr, i - 1u, n);
+    }
+    for (uint32_t end = n - 1u; end > 0u; end--) {
+        kira_dyld_hardened_img_slot_t tmp = arr[0];
+        arr[0] = arr[end];
+        arr[end] = tmp;
+        kira_dyld_sift_down_img_slots(buf, arr, 0u, end);
+    }
+}
+
+/*
+ * requires:   none (NULL-safe).
+ * ensures:    releases mapping_arena and image_arena and zeroes *idx.
+ * terminates: O(1).
+ * effects:    frees HugePage arenas owned by idx and zeroes *idx.
+ */
+static void kira_dyld_hardened_index_free(kira_dyld_hardened_index_t *idx) {
+    if (!idx) {
+        return;
+    }
+    kira_huge_free(&idx->mapping_arena);
+    kira_huge_free(&idx->image_arena);
+    memset(idx, 0, sizeof(*idx));
+}
+
+/*
+ * requires:   buf != NULL, out_idx != NULL.
+ * ensures:    on KIRA_DYLD_OK, out_idx holds validated header, non-overlapping overflow-safe
+ *             strict-W^X mappings, and sorted image slots backed by
+ *             kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...) with no 4 MiB cap;
+ *             on error, all temporary arenas are freed and out_idx is zeroed.
+ * terminates: O(mapping_count * log(mapping_count) + images_count * log(images_count) * path_len).
+ * effects:    writes *out_idx and allocates 2 MiB-tier arenas via kira_huge_alloc_tier.
+ */
+static int kira_dyld_hardened_index_build(const uint8_t *buf, size_t len,
+                                          kira_dyld_hardened_index_t *out_idx) {
+    if (!buf || !out_idx) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    memset(out_idx, 0, sizeof(*out_idx));
+
+    int rc = parse_header_fields(buf, len, &out_idx->hdr);
+    if (rc != KIRA_DYLD_OK) {
+        memset(out_idx, 0, sizeof(*out_idx));
+        return rc;
+    }
+
+    uint64_t map_arena_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)out_idx->hdr.mapping_count,
+                         (uint64_t)sizeof(kira_dyld_mapping_t), &map_arena_bytes) ||
+        map_arena_bytes > (uint64_t)SIZE_MAX) {
+        memset(out_idx, 0, sizeof(*out_idx));
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+    if (!kira_huge_alloc_tier((size_t)map_arena_bytes, KIRA_HUGE_TIER_2M, true, &out_idx->mapping_arena) ||
+        !kira_huge_truss_buf_valid(&out_idx->mapping_arena, (size_t)map_arena_bytes)) {
+        kira_dyld_hardened_index_free(out_idx);
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+    out_idx->mappings = (kira_dyld_mapping_t *)out_idx->mapping_arena.ptr;
+    out_idx->mapping_count = out_idx->hdr.mapping_count;
+
+    rc = parse_and_validate_mappings(buf, len, KIRA_DYLD_PARSE_STRICT_WX,
+                                     &out_idx->hdr, out_idx->mappings);
+    if (rc != KIRA_DYLD_OK) {
+        kira_dyld_hardened_index_free(out_idx);
+        return rc;
+    }
+
+    if (out_idx->hdr.images_count > 0u) {
+        uint32_t img_cnt = out_idx->hdr.images_count;
+        uint64_t img_arena_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)img_cnt,
+                             (uint64_t)sizeof(kira_dyld_hardened_img_slot_t), &img_arena_bytes) ||
+            img_arena_bytes > (uint64_t)SIZE_MAX) {
+            kira_dyld_hardened_index_free(out_idx);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        if (!kira_huge_alloc_tier((size_t)img_arena_bytes, KIRA_HUGE_TIER_2M, true, &out_idx->image_arena) ||
+            !kira_huge_truss_buf_valid(&out_idx->image_arena, (size_t)img_arena_bytes)) {
+            kira_dyld_hardened_index_free(out_idx);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        out_idx->images = (kira_dyld_hardened_img_slot_t *)out_idx->image_arena.ptr;
+        out_idx->image_count = img_cnt;
+
+        uint64_t map_off = (uint64_t)out_idx->hdr.mapping_offset;
+        uint64_t map_bytes = (uint64_t)out_idx->mapping_count * (uint64_t)DYLD_MAPPING_ENTRY_SIZE;
+        uint64_t img_off = (uint64_t)out_idx->hdr.images_offset;
+        uint64_t img_bytes = (uint64_t)img_cnt * (uint64_t)DYLD_IMAGE_ENTRY_SIZE;
+
+        for (uint32_t i = 0u; i < img_cnt; i++) {
+            const uint8_t *e = buf + (size_t)(img_off + (uint64_t)i * (uint64_t)DYLD_IMAGE_ENTRY_SIZE);
+            uint64_t vm_addr  = read_le64(e + 0u);
+            uint32_t path_off = read_le32(e + 24u);
+            if (out_idx->hdr.dyld_base_address != 0u && vm_addr < out_idx->hdr.dyld_base_address) {
+                kira_dyld_hardened_index_free(out_idx);
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+            size_t path_len = 0u;
+            rc = kira_dyld_validate_image_path_bytes(buf, len, path_off,
+                                                     map_off, map_bytes,
+                                                     img_off, img_bytes,
+                                                     &path_len);
+            if (rc != KIRA_DYLD_OK) {
+                kira_dyld_hardened_index_free(out_idx);
+                return rc;
+            }
+            out_idx->images[i].vm_addr     = vm_addr;
+            out_idx->images[i].path_offset = path_off;
+            out_idx->images[i].path_len    = (uint32_t)path_len;
+            out_idx->images[i].path_hash   = fnv1a_64(buf + (size_t)path_off, path_len);
+        }
+
+        kira_dyld_heapsort_img_slots(buf, out_idx->images, img_cnt);
+    }
+
+    out_idx->initialized = true;
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, idx != NULL, idx->initialized == true,
+ *             target_path != NULL, out_vm_addr != NULL.
+ * ensures:    rejects invalid or ".." traversal target paths; performs O(log image_count)
+ *             binary search over idx->images with bounds and NUL-termination re-verification;
+ *             writes *out_vm_addr on KIRA_DYLD_OK and zeroes it on error.
+ * terminates: O(log(idx->image_count) * target_len).
+ * effects:    writes *out_vm_addr.
+ */
+static int kira_dyld_hardened_index_lookup(const uint8_t *buf, size_t len,
+                                           const kira_dyld_hardened_index_t *idx,
+                                           const char *target_path,
+                                           uint64_t *out_vm_addr) {
+    if (!buf || !idx || !idx->initialized || !target_path || !out_vm_addr) {
+        if (out_vm_addr) {
+            *out_vm_addr = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    *out_vm_addr = 0u;
+
+    size_t target_len = 0u;
+    if (!validate_target_path(target_path, &target_len) ||
+        kira_dyld_path_has_traversal((const uint8_t *)target_path, target_len)) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    if (idx->image_count == 0u || !idx->images) {
+        return KIRA_DYLD_ERR_NOT_FOUND;
+    }
+
+    uint64_t target_hash = fnv1a_64((const uint8_t *)target_path, target_len);
+    uint32_t lo = 0u;
+    uint32_t hi = idx->image_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        const kira_dyld_hardened_img_slot_t *slot = &idx->images[mid];
+        int cmp = 0;
+        if (slot->path_hash != target_hash) {
+            cmp = (slot->path_hash < target_hash) ? -1 : 1;
+        } else if ((size_t)slot->path_len != target_len) {
+            cmp = ((size_t)slot->path_len < target_len) ? -1 : 1;
+        } else {
+            if (!range_within_u64((uint64_t)slot->path_offset, (uint64_t)slot->path_len + 1u, (uint64_t)len) ||
+                buf[(size_t)slot->path_offset + target_len] != '\0') {
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+            cmp = memcmp(buf + (size_t)slot->path_offset, target_path, target_len);
+        }
+        if (cmp == 0) {
+            *out_vm_addr = slot->vm_addr;
+            return KIRA_DYLD_OK;
+        }
+        if (cmp < 0) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return KIRA_DYLD_ERR_NOT_FOUND;
+}
+
+/*
+ * requires:   none.
+ * ensures:    returns 0 iff hardened 2 MiB-tier index positive lookup and negative
+ *             rejection cases (overlapping mapping, W^X violation, ".." traversal,
+ *             unterminated image path) all behave as specified.
+ * terminates: bounded.
+ * effects:    allocates and frees temporary stack buffer and HugePage arenas.
+ */
+static int kira_dyld_selftest_hardened_index(void) {
+    uint8_t buf[512];
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, "dyld_v1  arm64e", 15u);
+    put_le32(buf + DYLD_OFF_MAP_OFFSET, 64u);
+    put_le32(buf + DYLD_OFF_MAP_COUNT, 2u);
+    put_le32(buf + DYLD_OFF_IMG_OFFSET, 128u);
+    put_le32(buf + DYLD_OFF_IMG_COUNT, 3u);
+    put_le64(buf + DYLD_OFF_BASE_ADDR, 0x180000000ULL);
+
+    /* Mapping 0: R-X [0x180000000, 0x180010000), file [0, 0x10000) */
+    put_le64(buf + 64u + 0u,  0x180000000ULL);
+    put_le64(buf + 64u + 8u,  0x10000ULL);
+    put_le64(buf + 64u + 16u, 0x0ULL);
+    put_le32(buf + 64u + 24u, 5u);
+    put_le32(buf + 64u + 28u, 5u);
+    /* Mapping 1: RW- [0x180010000, 0x180020000), file [0x10000, 0x20000) */
+    put_le64(buf + 96u + 0u,  0x180010000ULL);
+    put_le64(buf + 96u + 8u,  0x10000ULL);
+    put_le64(buf + 96u + 16u, 0x10000ULL);
+    put_le32(buf + 96u + 24u, 3u);
+    put_le32(buf + 96u + 28u, 3u);
+
+    const char *p0 = "/usr/lib/libSystem.B.dylib";
+    const char *p1 = "/usr/lib/libobjc.A.dylib";
+    const char *p2 = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    memcpy(buf + 256u, p0, strlen(p0) + 1u);
+    memcpy(buf + 300u, p1, strlen(p1) + 1u);
+    memcpy(buf + 340u, p2, strlen(p2) + 1u);
+
+    put_le64(buf + 128u + 0u,  0x180001000ULL);
+    put_le32(buf + 128u + 24u, 256u);
+    put_le64(buf + 160u + 0u,  0x180002000ULL);
+    put_le32(buf + 160u + 24u, 300u);
+    put_le64(buf + 192u + 0u,  0x180003000ULL);
+    put_le32(buf + 192u + 24u, 340u);
+
+    /* Positive: valid index build + O(log n) lookup */
+    kira_dyld_hardened_index_t hidx = {0};
+    if (kira_dyld_hardened_index_build(buf, sizeof(buf), &hidx) != KIRA_DYLD_OK) {
+        return -70;
+    }
+    uint64_t vm = 0u;
+    if (kira_dyld_hardened_index_lookup(buf, sizeof(buf), &hidx, p0, &vm) != KIRA_DYLD_OK ||
+        vm != 0x180001000ULL ||
+        kira_dyld_hardened_index_lookup(buf, sizeof(buf), &hidx, p1, &vm) != KIRA_DYLD_OK ||
+        vm != 0x180002000ULL ||
+        kira_dyld_hardened_index_lookup(buf, sizeof(buf), &hidx, p2, &vm) != KIRA_DYLD_OK ||
+        vm != 0x180003000ULL ||
+        kira_dyld_hardened_index_lookup(buf, sizeof(buf), &hidx, "/usr/lib/missing.dylib", &vm) != KIRA_DYLD_ERR_NOT_FOUND ||
+        kira_dyld_hardened_index_lookup(buf, sizeof(buf), &hidx, "/usr/lib/../etc/passwd", &vm) != KIRA_DYLD_ERR_ARG) {
+        kira_dyld_hardened_index_free(&hidx);
+        return -71;
+    }
+    kira_dyld_hardened_index_free(&hidx);
+
+    /* Negative: overlapping vmaddr/size mapping */
+    put_le64(buf + 96u + 0u, 0x180008000ULL);
+    if (kira_dyld_hardened_index_build(buf, sizeof(buf), &hidx) != KIRA_DYLD_ERR_OVERLAP) {
+        kira_dyld_hardened_index_free(&hidx);
+        return -72;
+    }
+    put_le64(buf + 96u + 0u, 0x180010000ULL);
+
+    /* Negative: W^X violation (R|W|X) */
+    put_le32(buf + 96u + 28u, 7u);
+    if (kira_dyld_hardened_index_build(buf, sizeof(buf), &hidx) != KIRA_DYLD_ERR_WX_VIOLATION) {
+        kira_dyld_hardened_index_free(&hidx);
+        return -73;
+    }
+    put_le32(buf + 96u + 28u, 3u);
+
+    /* Negative: ".." path traversal in image entry */
+    const char *bad_trav = "/usr/lib/../evil.dylib";
+    memcpy(buf + 300u, bad_trav, strlen(bad_trav) + 1u);
+    if (kira_dyld_hardened_index_build(buf, sizeof(buf), &hidx) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_dyld_hardened_index_free(&hidx);
+        return -74;
+    }
+    memcpy(buf + 300u, p1, strlen(p1) + 1u);
+
+    /* Negative: unterminated image path string at end of buffer */
+    put_le32(buf + 160u + 24u, 504u);
+    memset(buf + 504u, 'A', 8u);
+    if (kira_dyld_hardened_index_build(buf, sizeof(buf), &hidx) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_dyld_hardened_index_free(&hidx);
+        return -75;
+    }
+    return 0;
+}
+
 /*
  * requires:   none.
  * ensures:    exercises unbounded mappings, >4 MiB 2 MiB HugePage image/subcache arenas,
@@ -2931,6 +3375,10 @@ int kira_dyld_cache_selftest(void) {
     int staging_rc = kira_dyld_selftest_slide_staging();
     if (staging_rc != 0) {
         return staging_rc;
+    }
+    int hardened_rc = kira_dyld_selftest_hardened_index();
+    if (hardened_rc != 0) {
+        return hardened_rc;
     }
     uint8_t img[256];
     memset(img, 0, sizeof(img));

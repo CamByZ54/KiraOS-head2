@@ -6468,6 +6468,498 @@ static uint8_t kira_metal_vk_score_arg_ring_pressure(
     return (uint8_t)total;
 }
 
+#define KIRA_METAL_VK_POOL_MAGIC        0x4B4D5650U /* "KMVP" */
+#define KIRA_METAL_VK_POOL_MAX_BINDINGS 64U
+#define KIRA_METAL_VK_POOL_MAX_BARRIERS 32U
+#define KIRA_METAL_VK_POOL_MAX_RECORDS  128U
+#define KIRA_METAL_VK_POOL_REC_ALIGN    64U
+#define KIRA_METAL_VK_POOL_MAX_GROUPS   65535U
+
+typedef enum kira_metal_vk_pool_rec_kind {
+    KIRA_METAL_VK_REC_DRAW     = 1U,
+    KIRA_METAL_VK_REC_DISPATCH = 2U
+} kira_metal_vk_pool_rec_kind_t;
+
+typedef struct kira_metal_vk_pool_handle {
+    uint32_t slot;
+    uint32_t generation;
+} kira_metal_vk_pool_handle_t;
+
+typedef struct kira_metal_vk_pool_binding {
+    uint64_t resource_id;
+    uint64_t buffer_extent;
+    uint64_t offset;
+    uint64_t stride;
+    uint64_t element_count;
+    uint32_t vk_set;
+    uint32_t vk_binding;
+    uint32_t stage_mask;
+    bool     is_mutable;
+} kira_metal_vk_pool_binding_t;
+
+typedef struct kira_metal_vk_pool_barrier {
+    uint64_t resource_id;
+    uint64_t src_stage_mask;
+    uint64_t src_access_mask;
+    uint64_t dst_stage_mask;
+    uint64_t dst_access_mask;
+    uint64_t offset;
+    uint64_t size;
+} kira_metal_vk_pool_barrier_t;
+
+typedef struct kira_metal_vk_pool_cmd_rec {
+    uint32_t kind;
+    uint32_t generation;
+    uint32_t arg_a;
+    uint32_t arg_b;
+    uint32_t arg_c;
+    uint32_t binding_count;
+    uint64_t payload_offset;
+    uint64_t payload_bytes;
+} kira_metal_vk_pool_cmd_rec_t;
+
+typedef struct kira_metal_vk_cmd_pool_arena {
+    uint32_t                     magic;
+    uint32_t                     generation;
+    bool                         faulted;
+    kira_huge_buf_t              backing;
+    size_t                       capacity;
+    size_t                       used_bytes;
+    uint32_t                     binding_count;
+    uint32_t                     barrier_count;
+    uint32_t                     record_count;
+    kira_metal_vk_pool_binding_t bindings[KIRA_METAL_VK_POOL_MAX_BINDINGS];
+    kira_metal_vk_pool_barrier_t barriers[KIRA_METAL_VK_POOL_MAX_BARRIERS];
+} kira_metal_vk_cmd_pool_arena_t;
+
+_Static_assert(sizeof(kira_metal_vk_cmd_pool_arena_t) < 65536U,
+               "kira_metal_vk_cmd_pool_arena_t must be < 64 KiB");
+
+/*
+ * Contract: kira_metal_vk_checked_span_u64
+ *   requires:   out_span != NULL, out_end != NULL.
+ *   ensures:    computes span = stride * element_count and end = offset + span
+ *               with overflow checks and verifies end <= buffer_extent.
+ *   terminates: O(1)
+ *   effects:    writes *out_span and *out_end on success; zeroes both on error.
+ */
+static int kira_metal_vk_checked_span_u64(uint64_t offset,
+                                          uint64_t stride,
+                                          uint64_t element_count,
+                                          uint64_t buffer_extent,
+                                          uint64_t *out_span,
+                                          uint64_t *out_end) {
+    uint64_t span;
+    uint64_t end;
+
+    if (out_span == NULL || out_end == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    *out_span = 0ULL;
+    *out_end = 0ULL;
+
+    if (buffer_extent == 0ULL) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+    if (element_count > 0ULL && stride == 0ULL) {
+        return KIRA_METAL_ERR_BAD_BINDING;
+    }
+    if (stride > 0ULL && element_count > (UINT64_MAX / stride)) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    span = stride * element_count;
+    if (offset > UINT64_MAX - span) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    end = offset + span;
+    if (end > buffer_extent) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    *out_span = span;
+    *out_end = end;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_barrier_cmp_canonical
+ *   requires:   a != NULL, b != NULL.
+ *   ensures:    returns < 0 if a precedes b, 0 if equal, > 0 if a follows b in
+ *               deterministic canonical order (src_stage, dst_stage, resource_id,
+ *               offset, size, src_access, dst_access).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int kira_metal_vk_barrier_cmp_canonical(const kira_metal_vk_pool_barrier_t *a,
+                                             const kira_metal_vk_pool_barrier_t *b) {
+    if (a->src_stage_mask != b->src_stage_mask) {
+        return (a->src_stage_mask < b->src_stage_mask) ? -1 : 1;
+    }
+    if (a->dst_stage_mask != b->dst_stage_mask) {
+        return (a->dst_stage_mask < b->dst_stage_mask) ? -1 : 1;
+    }
+    if (a->resource_id != b->resource_id) {
+        return (a->resource_id < b->resource_id) ? -1 : 1;
+    }
+    if (a->offset != b->offset) {
+        return (a->offset < b->offset) ? -1 : 1;
+    }
+    if (a->size != b->size) {
+        return (a->size < b->size) ? -1 : 1;
+    }
+    if (a->src_access_mask != b->src_access_mask) {
+        return (a->src_access_mask < b->src_access_mask) ? -1 : 1;
+    }
+    if (a->dst_access_mask != b->dst_access_mask) {
+        return (a->dst_access_mask < b->dst_access_mask) ? -1 : 1;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_invalidate
+ *   requires:   pool != NULL.
+ *   ensures:    marks pool faulted, clears active descriptors/barriers/record counts,
+ *               and advances generation (skipping 0) so existing handles are stale.
+ *   terminates: O(1)
+ *   effects:    mutates *pool.
+ */
+static void kira_metal_vk_cmd_pool_invalidate(kira_metal_vk_cmd_pool_arena_t *pool) {
+    uint32_t next_gen;
+
+    if (pool == NULL) {
+        return;
+    }
+    next_gen = pool->generation + 1U;
+    if (next_gen == 0U) {
+        next_gen = 1U;
+    }
+    pool->generation = next_gen;
+    pool->faulted = true;
+    pool->used_bytes = 0U;
+    pool->binding_count = 0U;
+    pool->barrier_count = 0U;
+    pool->record_count = 0U;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_handle_valid
+ *   requires:   none
+ *   ensures:    returns true iff pool is initialized, unfaulted, backed by a valid
+ *               >= 2 MiB hugepage arena, and handle matches pool's active generation.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool kira_metal_vk_cmd_pool_handle_valid(const kira_metal_vk_cmd_pool_arena_t *pool,
+                                                kira_metal_vk_pool_handle_t handle) {
+    if (pool == NULL || pool->magic != KIRA_METAL_VK_POOL_MAGIC ||
+        pool->faulted || pool->generation == 0U ||
+        handle.slot != 0U || handle.generation != pool->generation) {
+        return false;
+    }
+    if (pool->capacity < KIRA_HUGEPAGE_SIZE ||
+        pool->used_bytes > pool->capacity ||
+        pool->binding_count > KIRA_METAL_VK_POOL_MAX_BINDINGS ||
+        pool->barrier_count > KIRA_METAL_VK_POOL_MAX_BARRIERS ||
+        pool->record_count > KIRA_METAL_VK_POOL_MAX_RECORDS) {
+        return false;
+    }
+    return kira_huge_truss_buf_valid(&pool->backing, KIRA_HUGEPAGE_SIZE);
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_init
+ *   requires:   pool != NULL, out_handle != NULL.
+ *   ensures:    allocates >= max(min_bytes, 2 MiB) via kira_huge_alloc_tier with
+ *               KIRA_HUGE_TIER_2M (no 4 MiB cap), initializes generation 1, and
+ *               writes *out_handle; zeroes *pool and *out_handle on error.
+ *   terminates: O(1)
+ *   effects:    maps/allocates backing memory, writes *pool and *out_handle.
+ */
+static int kira_metal_vk_cmd_pool_init(kira_metal_vk_cmd_pool_arena_t *pool,
+                                       size_t min_bytes,
+                                       kira_metal_vk_pool_handle_t *out_handle) {
+    size_t req;
+
+    if (pool == NULL || out_handle == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    memset(pool, 0, sizeof(*pool));
+    memset(out_handle, 0, sizeof(*out_handle));
+
+    req = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    req = kira_huge_align_up(req, KIRA_HUGEPAGE_SIZE);
+    if (req == 0U) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &pool->backing) ||
+        !kira_huge_truss_buf_valid(&pool->backing, req)) {
+        kira_huge_free(&pool->backing);
+        memset(pool, 0, sizeof(*pool));
+        return KIRA_METAL_ERR_NOMEM;
+    }
+
+    pool->magic = KIRA_METAL_VK_POOL_MAGIC;
+    pool->generation = 1U;
+    pool->faulted = false;
+    pool->capacity = (pool->backing.mapped_len > 0U) ? pool->backing.mapped_len : req;
+    pool->used_bytes = 0U;
+    pool->binding_count = 0U;
+    pool->barrier_count = 0U;
+    pool->record_count = 0U;
+    out_handle->slot = 0U;
+    out_handle->generation = pool->generation;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_destroy
+ *   requires:   none
+ *   ensures:    releases hugepage backing memory if pool != NULL and zeroes *pool.
+ *   terminates: O(1)
+ *   effects:    frees backing memory and clears *pool.
+ */
+static void kira_metal_vk_cmd_pool_destroy(kira_metal_vk_cmd_pool_arena_t *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    kira_huge_free(&pool->backing);
+    memset(pool, 0, sizeof(*pool));
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_bind
+ *   requires:   pool != NULL, binding != NULL.
+ *   ensures:    validates handle generation, checked 64-bit binding offset/stride/extent,
+ *               duplicate (set, binding), and cross-stage mutable/read-only resource
+ *               aliasing before appending binding to pool.
+ *   terminates: O(pool->binding_count)
+ *   effects:    appends to pool->bindings and increments pool->binding_count on success.
+ */
+static int kira_metal_vk_cmd_pool_bind(kira_metal_vk_cmd_pool_arena_t *pool,
+                                       kira_metal_vk_pool_handle_t handle,
+                                       const kira_metal_vk_pool_binding_t *binding) {
+    uint64_t new_span = 0ULL;
+    uint64_t new_end = 0ULL;
+    uint32_t max_idx;
+    int rc;
+
+    if (pool == NULL || binding == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (!kira_metal_vk_cmd_pool_handle_valid(pool, handle)) {
+        return KIRA_METAL_ERR_INVALID_HANDLE;
+    }
+    if (pool->binding_count >= KIRA_METAL_VK_POOL_MAX_BINDINGS) {
+        return KIRA_METAL_ERR_TOO_MANY;
+    }
+
+    max_idx = vk_set_max_index(binding->vk_set);
+    if (max_idx == 0U || binding->vk_binding >= max_idx ||
+        binding->resource_id == 0ULL ||
+        binding->stage_mask == 0U ||
+        (binding->stage_mask & ~KIRA_METAL_SHADER_STAGE_ALL_MASK) != 0U) {
+        return KIRA_METAL_ERR_BAD_BINDING;
+    }
+
+    rc = kira_metal_vk_checked_span_u64(binding->offset,
+                                        binding->stride,
+                                        binding->element_count,
+                                        binding->buffer_extent,
+                                        &new_span,
+                                        &new_end);
+    if (rc != KIRA_METAL_OK) {
+        return rc;
+    }
+
+    for (uint32_t i = 0U; i < pool->binding_count; i++) {
+        const kira_metal_vk_pool_binding_t *prev = &pool->bindings[i];
+        uint64_t prev_span = 0ULL;
+        uint64_t prev_end = 0ULL;
+
+        if (prev->vk_set == binding->vk_set && prev->vk_binding == binding->vk_binding) {
+            return KIRA_METAL_ERR_DUP_BINDING;
+        }
+        if (prev->resource_id == binding->resource_id) {
+            rc = kira_metal_vk_checked_span_u64(prev->offset,
+                                                prev->stride,
+                                                prev->element_count,
+                                                prev->buffer_extent,
+                                                &prev_span,
+                                                &prev_end);
+            if (rc != KIRA_METAL_OK) {
+                kira_metal_vk_cmd_pool_invalidate(pool);
+                return rc;
+            }
+            if (ranges_overlap_u64(prev->offset, prev_span, binding->offset, new_span)) {
+                if (prev->is_mutable || binding->is_mutable) {
+                    if (prev->is_mutable != binding->is_mutable ||
+                        prev->stage_mask != binding->stage_mask) {
+                        return KIRA_METAL_ERR_BAD_BINDING;
+                    }
+                }
+            }
+        }
+    }
+
+    pool->bindings[pool->binding_count++] = *binding;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_add_barrier
+ *   requires:   pool != NULL, barrier != NULL.
+ *   ensures:    validates handle generation and non-overflowing [offset, offset+size),
+ *               then inserts barrier into pool->barriers preserving deterministic
+ *               canonical sort order.
+ *   terminates: O(pool->barrier_count)
+ *   effects:    shifts and inserts into pool->barriers; increments pool->barrier_count.
+ */
+static int kira_metal_vk_cmd_pool_add_barrier(kira_metal_vk_cmd_pool_arena_t *pool,
+                                              kira_metal_vk_pool_handle_t handle,
+                                              const kira_metal_vk_pool_barrier_t *barrier) {
+    uint32_t insert_at;
+
+    if (pool == NULL || barrier == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (!kira_metal_vk_cmd_pool_handle_valid(pool, handle)) {
+        return KIRA_METAL_ERR_INVALID_HANDLE;
+    }
+    if (pool->barrier_count >= KIRA_METAL_VK_POOL_MAX_BARRIERS) {
+        return KIRA_METAL_ERR_TOO_MANY;
+    }
+    if (barrier->resource_id == 0ULL ||
+        barrier->src_stage_mask == KIRA_VK_STAGE2_NONE ||
+        barrier->dst_stage_mask == KIRA_VK_STAGE2_NONE ||
+        barrier->size == 0ULL ||
+        barrier->offset > UINT64_MAX - barrier->size) {
+        return KIRA_METAL_ERR_BAD_BARRIER;
+    }
+
+    insert_at = pool->barrier_count;
+    while (insert_at > 0U &&
+           kira_metal_vk_barrier_cmp_canonical(&pool->barriers[insert_at - 1U], barrier) > 0) {
+        pool->barriers[insert_at] = pool->barriers[insert_at - 1U];
+        insert_at--;
+    }
+    pool->barriers[insert_at] = *barrier;
+    pool->barrier_count++;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_append_rec
+ *   requires:   pool != NULL, rec != NULL.
+ *   ensures:    writes an aligned command record into the 2 MiB hugepage arena or
+ *               fails closed by invalidating pool and bumping generation.
+ *   terminates: O(1)
+ *   effects:    writes backing memory and updates used_bytes/record_count, or faults pool.
+ */
+static int kira_metal_vk_cmd_pool_append_rec(kira_metal_vk_cmd_pool_arena_t *pool,
+                                             const kira_metal_vk_pool_cmd_rec_t *rec) {
+    size_t write_off;
+    size_t rec_sz;
+    uint8_t *dst;
+
+    if (pool->record_count >= KIRA_METAL_VK_POOL_MAX_RECORDS) {
+        kira_metal_vk_cmd_pool_invalidate(pool);
+        return KIRA_METAL_ERR_TOO_MANY;
+    }
+    write_off = kira_huge_align_up(pool->used_bytes, KIRA_METAL_VK_POOL_REC_ALIGN);
+    rec_sz = sizeof(*rec);
+    if ((write_off == 0U && pool->used_bytes != 0U) ||
+        write_off > pool->capacity ||
+        rec_sz > pool->capacity - write_off) {
+        kira_metal_vk_cmd_pool_invalidate(pool);
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    dst = (uint8_t *)pool->backing.ptr;
+    memcpy(dst + write_off, rec, rec_sz);
+    pool->used_bytes = write_off + rec_sz;
+    pool->record_count++;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_record_dispatch
+ *   requires:   pool != NULL.
+ *   ensures:    validates handle and dispatch dimensions; on malformed dispatch
+ *               fails closed with generation-stamped handle invalidation.
+ *   terminates: O(1)
+ *   effects:    appends dispatch record to hugepage backing or invalidates *pool.
+ */
+static int kira_metal_vk_cmd_pool_record_dispatch(kira_metal_vk_cmd_pool_arena_t *pool,
+                                                  kira_metal_vk_pool_handle_t handle,
+                                                  uint32_t groups_x,
+                                                  uint32_t groups_y,
+                                                  uint32_t groups_z) {
+    kira_metal_vk_pool_cmd_rec_t rec;
+
+    if (pool == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (!kira_metal_vk_cmd_pool_handle_valid(pool, handle)) {
+        return KIRA_METAL_ERR_INVALID_HANDLE;
+    }
+    if (pool->binding_count == 0U ||
+        groups_x == 0U || groups_y == 0U || groups_z == 0U ||
+        groups_x > KIRA_METAL_VK_POOL_MAX_GROUPS ||
+        groups_y > KIRA_METAL_VK_POOL_MAX_GROUPS ||
+        groups_z > KIRA_METAL_VK_POOL_MAX_GROUPS) {
+        kira_metal_vk_cmd_pool_invalidate(pool);
+        return KIRA_METAL_ERR_BAD_RECORD;
+    }
+
+    memset(&rec, 0, sizeof(rec));
+    rec.kind = KIRA_METAL_VK_REC_DISPATCH;
+    rec.generation = pool->generation;
+    rec.arg_a = groups_x;
+    rec.arg_b = groups_y;
+    rec.arg_c = groups_z;
+    rec.binding_count = pool->binding_count;
+    return kira_metal_vk_cmd_pool_append_rec(pool, &rec);
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_pool_record_draw
+ *   requires:   pool != NULL.
+ *   ensures:    validates handle and draw parameters without overflow; on malformed
+ *               draw fails closed with generation-stamped handle invalidation.
+ *   terminates: O(1)
+ *   effects:    appends draw record to hugepage backing or invalidates *pool.
+ */
+static int kira_metal_vk_cmd_pool_record_draw(kira_metal_vk_cmd_pool_arena_t *pool,
+                                              kira_metal_vk_pool_handle_t handle,
+                                              uint32_t vertex_count,
+                                              uint32_t instance_count,
+                                              uint32_t first_vertex) {
+    kira_metal_vk_pool_cmd_rec_t rec;
+
+    if (pool == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (!kira_metal_vk_cmd_pool_handle_valid(pool, handle)) {
+        return KIRA_METAL_ERR_INVALID_HANDLE;
+    }
+    if (pool->binding_count == 0U ||
+        vertex_count == 0U || instance_count == 0U ||
+        first_vertex > UINT32_MAX - vertex_count) {
+        kira_metal_vk_cmd_pool_invalidate(pool);
+        return KIRA_METAL_ERR_BAD_RECORD;
+    }
+
+    memset(&rec, 0, sizeof(rec));
+    rec.kind = KIRA_METAL_VK_REC_DRAW;
+    rec.generation = pool->generation;
+    rec.arg_a = vertex_count;
+    rec.arg_b = instance_count;
+    rec.arg_c = first_vertex;
+    rec.binding_count = pool->binding_count;
+    return kira_metal_vk_cmd_pool_append_rec(pool, &rec);
+}
+
 /*
  * Contract: kira_metal_vk_runtime_selftest
  *   requires:   none
@@ -6774,6 +7266,150 @@ int kira_metal_vk_runtime_selftest(void) {
             goto cleanup;
         }
         kira_metal_vk_arg_ring_destroy(&arg_ring);
+    }
+
+    /* 8. Hardened 2 MiB HugePage descriptor/command-pool arena (>4 MiB):
+     *    checked 64-bit binding validation, cross-stage aliasing guard,
+     *    canonical barrier order, and fail-closed generation invalidation. */
+    {
+        kira_metal_vk_cmd_pool_arena_t *pool = calloc(1U, sizeof(*pool));
+        kira_metal_vk_pool_handle_t ph;
+        kira_metal_vk_pool_binding_t b_ro;
+        kira_metal_vk_pool_binding_t b_rw;
+        kira_metal_vk_pool_binding_t b_bad;
+        kira_metal_vk_pool_barrier_t bar_late;
+        kira_metal_vk_pool_barrier_t bar_early;
+
+        if (pool == NULL) {
+            rc = -23;
+            goto cleanup;
+        }
+        if (kira_metal_vk_cmd_pool_init(pool, 6U * 1024U * 1024U, &ph) != KIRA_METAL_OK ||
+            pool->capacity < 6U * 1024U * 1024U ||
+            !kira_metal_vk_cmd_pool_handle_valid(pool, ph)) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -24;
+            goto cleanup;
+        }
+
+        b_ro = (kira_metal_vk_pool_binding_t){
+            .resource_id   = 101ULL,
+            .buffer_extent = 4096ULL,
+            .offset        = 0ULL,
+            .stride        = 16ULL,
+            .element_count = 64ULL,
+            .vk_set        = KIRA_METAL_VK_SET_BUFFERS,
+            .vk_binding    = 0U,
+            .stage_mask    = KIRA_SHADER_STAGE_VERTEX,
+            .is_mutable    = false
+        };
+        b_rw = (kira_metal_vk_pool_binding_t){
+            .resource_id   = 102ULL,
+            .buffer_extent = 8192ULL,
+            .offset        = 256ULL,
+            .stride        = 32ULL,
+            .element_count = 128ULL,
+            .vk_set        = KIRA_METAL_VK_SET_BUFFERS,
+            .vk_binding    = 1U,
+            .stage_mask    = KIRA_SHADER_STAGE_COMPUTE,
+            .is_mutable    = true
+        };
+        if (kira_metal_vk_cmd_pool_bind(pool, ph, &b_ro) != KIRA_METAL_OK ||
+            kira_metal_vk_cmd_pool_bind(pool, ph, &b_rw) != KIRA_METAL_OK) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -25;
+            goto cleanup;
+        }
+
+        /* Overflow (stride * element_count), OOB (end > extent), and cross-stage mutable alias */
+        b_bad = b_ro;
+        b_bad.vk_binding = 2U;
+        b_bad.resource_id = 200ULL;
+        b_bad.stride = UINT64_MAX / 2ULL;
+        b_bad.element_count = 4ULL;
+        if (kira_metal_vk_cmd_pool_bind(pool, ph, &b_bad) != KIRA_METAL_ERR_OVERFLOW) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -26;
+            goto cleanup;
+        }
+        b_bad.stride = 64ULL;
+        b_bad.offset = 4064ULL;
+        b_bad.element_count = 1ULL;
+        if (kira_metal_vk_cmd_pool_bind(pool, ph, &b_bad) != KIRA_METAL_ERR_BOUNDS) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -27;
+            goto cleanup;
+        }
+        b_bad = b_ro;
+        b_bad.vk_binding = 3U;
+        b_bad.stage_mask = KIRA_SHADER_STAGE_COMPUTE;
+        b_bad.is_mutable = true;
+        if (kira_metal_vk_cmd_pool_bind(pool, ph, &b_bad) != KIRA_METAL_ERR_BAD_BINDING) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -28;
+            goto cleanup;
+        }
+
+        /* Canonical barrier ordering (insert later stage before earlier stage) */
+        bar_late = (kira_metal_vk_pool_barrier_t){
+            .resource_id     = 102ULL,
+            .src_stage_mask  = KIRA_VK_STAGE2_COMPUTE_SHADER,
+            .src_access_mask = KIRA_VK_ACCESS2_SHADER_WRITE,
+            .dst_stage_mask  = KIRA_VK_STAGE2_FRAGMENT_SHADER,
+            .dst_access_mask = KIRA_VK_ACCESS2_SHADER_READ,
+            .offset          = 0ULL,
+            .size            = 4096ULL
+        };
+        bar_early = (kira_metal_vk_pool_barrier_t){
+            .resource_id     = 101ULL,
+            .src_stage_mask  = KIRA_VK_STAGE2_VERTEX_SHADER,
+            .src_access_mask = KIRA_VK_ACCESS2_SHADER_READ,
+            .dst_stage_mask  = KIRA_VK_STAGE2_COMPUTE_SHADER,
+            .dst_access_mask = KIRA_VK_ACCESS2_SHADER_WRITE,
+            .offset          = 0ULL,
+            .size            = 1024ULL
+        };
+        if (kira_metal_vk_cmd_pool_add_barrier(pool, ph, &bar_late) != KIRA_METAL_OK ||
+            kira_metal_vk_cmd_pool_add_barrier(pool, ph, &bar_early) != KIRA_METAL_OK ||
+            pool->barrier_count != 2U ||
+            pool->barriers[0].resource_id != 101ULL ||
+            pool->barriers[1].resource_id != 102ULL ||
+            kira_metal_vk_barrier_cmp_canonical(&pool->barriers[0], &pool->barriers[1]) >= 0) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -29;
+            goto cleanup;
+        }
+
+        /* Valid dispatch + draw records */
+        if (kira_metal_vk_cmd_pool_record_dispatch(pool, ph, 8U, 4U, 1U) != KIRA_METAL_OK ||
+            kira_metal_vk_cmd_pool_record_draw(pool, ph, 36U, 2U, 0U) != KIRA_METAL_OK ||
+            pool->record_count != 2U) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -30;
+            goto cleanup;
+        }
+
+        /* Malformed dispatch fails closed and invalidates generation-stamped handle */
+        if (kira_metal_vk_cmd_pool_record_dispatch(pool, ph, 0U, 1U, 1U) != KIRA_METAL_ERR_BAD_RECORD ||
+            !pool->faulted ||
+            pool->generation == ph.generation ||
+            kira_metal_vk_cmd_pool_handle_valid(pool, ph) ||
+            kira_metal_vk_cmd_pool_bind(pool, ph, &b_ro) != KIRA_METAL_ERR_INVALID_HANDLE ||
+            kira_metal_vk_cmd_pool_record_draw(pool, ph, 3U, 1U, 0U) != KIRA_METAL_ERR_INVALID_HANDLE) {
+            kira_metal_vk_cmd_pool_destroy(pool);
+            free(pool);
+            rc = -31;
+            goto cleanup;
+        }
+        kira_metal_vk_cmd_pool_destroy(pool);
+        free(pool);
     }
 
 cleanup:

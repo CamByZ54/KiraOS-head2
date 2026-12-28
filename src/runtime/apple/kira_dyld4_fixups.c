@@ -5384,6 +5384,396 @@ static int kira_dyld4_hardened_stage_audit_chain(kira_dyld4_hardened_stage_t *st
 }
 
 /*
+ * Hardened dyld4 chained-fixup arena planner & atomic verifier.
+ * Backed by 2 MiB-aligned kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...)
+ * with no 4 MiB cap and fail-closed rollback on any verification error.
+ */
+typedef struct kira_dyld4_atomic_slot_plan {
+    uint64_t slot_offset;
+    uint64_t orig_raw;
+    uint64_t new_val;
+    uint32_t ordinal;
+    uint8_t  is_bind;
+    uint8_t  is_auth;
+    uint8_t  pac_key;
+    uint8_t  reserved;
+} kira_dyld4_atomic_slot_plan_t;
+
+typedef struct kira_dyld4_atomic_planner {
+    kira_huge_buf_t arena;
+    size_t          plan_cap;
+    size_t          plan_count;
+    uint32_t        max_hops;
+    uint32_t        imports_bound;
+    uint32_t        auth_slots;
+    uint32_t        bind_slots;
+    uint32_t        rebase_slots;
+    uint64_t        plan_digest;
+} kira_dyld4_atomic_planner_t;
+
+/*
+ * Contract: kira_dyld4_atomic_planner_init
+ *   requires:   planner != NULL, min_slots > 0.
+ *   ensures:    on KIRA_DYLD4_OK, planner->arena is a zeroed 2 MiB-aligned HugePage
+ *               buffer allocated via kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...)
+ *               with no 4 MiB cap, planner->plan_cap >= min_slots, and counters are 0.
+ *   terminates: O(1)
+ *   effects:    allocates arena via kira_huge_alloc_tier and initializes *planner.
+ */
+static int kira_dyld4_atomic_planner_init(kira_dyld4_atomic_planner_t *planner,
+                                          size_t min_slots,
+                                          uint32_t max_hops,
+                                          uint32_t imports_bound) {
+    size_t req_bytes;
+    size_t alloc_bytes;
+
+    if (planner == NULL || min_slots == 0U) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    memset(planner, 0, sizeof(*planner));
+
+    if (min_slots > SIZE_MAX / sizeof(kira_dyld4_atomic_slot_plan_t)) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    req_bytes = min_slots * sizeof(kira_dyld4_atomic_slot_plan_t);
+    alloc_bytes = kira_huge_align_up(req_bytes, KIRA_HUGEPAGE_SIZE);
+    if (alloc_bytes == 0U) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &planner->arena) ||
+        !kira_huge_truss_buf_valid(&planner->arena, alloc_bytes)) {
+        kira_huge_free(&planner->arena);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    planner->plan_cap = (planner->arena.mapped_len > 0U)
+                            ? (planner->arena.mapped_len / sizeof(kira_dyld4_atomic_slot_plan_t))
+                            : (alloc_bytes / sizeof(kira_dyld4_atomic_slot_plan_t));
+    planner->plan_count    = 0U;
+    planner->max_hops      = (max_hops == 0U || max_hops > KIRA_DYLD4_MAX_CHAIN_STEPS)
+                                 ? KIRA_DYLD4_MAX_CHAIN_STEPS
+                                 : max_hops;
+    planner->imports_bound = imports_bound;
+    planner->auth_slots    = 0U;
+    planner->bind_slots    = 0U;
+    planner->rebase_slots  = 0U;
+    planner->plan_digest   = KIRA_DYLD4_HARDENED_FNV_OFFSET;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_atomic_planner_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases planner->arena via kira_huge_free and zeroes *planner.
+ *   terminates: O(1)
+ *   effects:    unmaps or frees planner->arena and zeroes *planner.
+ */
+static void kira_dyld4_atomic_planner_free(kira_dyld4_atomic_planner_t *planner) {
+    if (planner == NULL) {
+        return;
+    }
+    kira_huge_free(&planner->arena);
+    memset(planner, 0, sizeof(*planner));
+}
+
+/*
+ * Contract: kira_dyld4_atomic_validate_chain_header
+ *   requires:   fixups_buf != NULL, out_hdr != NULL, out_seg_count != NULL,
+ *               out_total_pages != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, *out_hdr passes version/starts_offset/table bounds,
+ *               all segment starts headers pass page_size/pointer_format checks, and
+ *               *out_total_pages is the overflow-checked sum of segment page_count values.
+ *   terminates: O(seg_count), bounded by KIRA_DYLD4_MAX_SEGMENTS.
+ *   effects:    writes *out_hdr, *out_seg_count, and *out_total_pages.
+ */
+static int kira_dyld4_atomic_validate_chain_header(const uint8_t *fixups_buf,
+                                                   size_t fixups_len,
+                                                   kira_dyld4_fixups_hdr_t *out_hdr,
+                                                   uint32_t *out_seg_count,
+                                                   uint64_t *out_total_pages) {
+    kira_dyld4_fixups_hdr_t hdr;
+    uint32_t seg_count = 0U;
+    uint64_t total_pages = 0ULL;
+    uint32_t i;
+    int rc;
+
+    if (out_hdr != NULL) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+    }
+    if (out_seg_count != NULL) {
+        *out_seg_count = 0U;
+    }
+    if (out_total_pages != NULL) {
+        *out_total_pages = 0ULL;
+    }
+    if (fixups_buf == NULL || out_hdr == NULL ||
+        out_seg_count == NULL || out_total_pages == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+
+    rc = kira_dyld4_parse_fixups_header(fixups_buf, fixups_len, &hdr);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    rc = kira_dyld4_parse_starts_in_image(fixups_buf, fixups_len, &hdr, &seg_count);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+
+    for (i = 0U; i < seg_count; i++) {
+        kira_dyld4_seg_starts_t seg;
+        rc = kira_dyld4_parse_starts_in_segment_checked(
+            fixups_buf, fixups_len, &hdr, seg_count, i, &seg);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        if (seg.page_count > 0U) {
+            if ((uint64_t)seg.page_count > UINT64_MAX - total_pages) {
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
+            total_pages += (uint64_t)seg.page_count;
+        }
+    }
+
+    *out_hdr = hdr;
+    *out_seg_count = seg_count;
+    *out_total_pages = total_pages;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_atomic_plan_and_verify_chain
+ *   requires:   planner != NULL, planner->arena.ptr != NULL, seg_mem != NULL,
+ *               fixups_buf != NULL, hdr != NULL, seg_starts != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, verifies stride alignment, cycle/hop bounds,
+ *               strict import ordinal bounds, PAC diversity, and target computation
+ *               for every node starting at start_offset without modifying seg_mem,
+ *               appending staged plans into planner->arena. On any error, rolls back
+ *               planner state to its pre-call snapshot (fail-closed).
+ *   terminates: bounded by planner->max_hops and remaining planner->plan_cap.
+ *   effects:    on success updates planner->arena and planner counters/digest;
+ *               writes *out_planned when non-NULL; never mutates seg_mem.
+ */
+static int kira_dyld4_atomic_plan_and_verify_chain(
+    kira_dyld4_atomic_planner_t *planner,
+    const uint8_t *seg_mem,
+    size_t seg_len,
+    size_t start_offset,
+    uint64_t image_base_vmaddr,
+    uint64_t slide,
+    const uint8_t *fixups_buf,
+    size_t fixups_len,
+    const kira_dyld4_fixups_hdr_t *hdr,
+    const kira_dyld4_seg_starts_t *seg_starts,
+    kira_dyld4_resolve_sym_fn resolver,
+    void *resolver_ctx,
+    uint8_t allowed_keys_mask,
+    bool require_addr_div,
+    uint32_t *out_planned) {
+    kira_dyld4_atomic_slot_plan_t *plans;
+    kira_dyld4_ptr_format_t fmt;
+    size_t stride;
+    size_t cur;
+    uint32_t hops = 0U;
+    size_t save_count;
+    uint32_t save_auth;
+    uint32_t save_bind;
+    uint32_t save_rebase;
+    uint64_t save_digest;
+    int rc;
+
+    if (out_planned != NULL) {
+        *out_planned = 0U;
+    }
+    if (planner == NULL || planner->arena.ptr == NULL ||
+        seg_mem == NULL || fixups_buf == NULL ||
+        hdr == NULL || seg_starts == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+
+    fmt = (kira_dyld4_ptr_format_t)seg_starts->pointer_format;
+    if (!kira_dyld4_is_valid_ptr_format((uint16_t)fmt)) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    stride = (fmt == KIRA_DYLD4_PTR_64 || fmt == KIRA_DYLD4_PTR_64_OFFSET) ? 4U : 8U;
+
+    if ((start_offset % stride) != 0U) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    if (start_offset > seg_len || (seg_len - start_offset) < 8U) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    save_count  = planner->plan_count;
+    save_auth   = planner->auth_slots;
+    save_bind   = planner->bind_slots;
+    save_rebase = planner->rebase_slots;
+    save_digest = planner->plan_digest;
+
+    plans = (kira_dyld4_atomic_slot_plan_t *)planner->arena.ptr;
+    cur = start_offset;
+
+    while (hops < planner->max_hops) {
+        kira_dyld4_decoded_ptr_t dec;
+        kira_dyld4_atomic_slot_plan_t slot;
+        uint64_t raw;
+        uint64_t computed = 0ULL;
+        uint32_t eff_imports;
+
+        if (planner->plan_count >= planner->plan_cap) {
+            rc = KIRA_DYLD4_ERR_OVERFLOW;
+            goto rollback;
+        }
+        if ((cur % stride) != 0U) {
+            rc = KIRA_DYLD4_ERR_FORMAT;
+            goto rollback;
+        }
+        if (cur > seg_len || (seg_len - cur) < 8U) {
+            rc = KIRA_DYLD4_ERR_BOUNDS;
+            goto rollback;
+        }
+
+        raw = kira_dyld4_read_u64_le(seg_mem + cur);
+        eff_imports = hdr->imports_count;
+        if (planner->imports_bound > 0U &&
+            (eff_imports == 0U || planner->imports_bound < eff_imports)) {
+            eff_imports = planner->imports_bound;
+        }
+
+        rc = kira_dyld4_decode_ptr64(raw, fmt, cur, seg_len, eff_imports, &dec);
+        if (rc != KIRA_DYLD4_OK) {
+            goto rollback;
+        }
+
+        if (dec.is_bind) {
+            if (hdr->imports_count == 0U || dec.ordinal >= hdr->imports_count) {
+                rc = KIRA_DYLD4_ERR_ORDINAL;
+                goto rollback;
+            }
+            if (planner->imports_bound > 0U && dec.ordinal >= planner->imports_bound) {
+                rc = KIRA_DYLD4_ERR_ORDINAL;
+                goto rollback;
+            }
+        }
+
+        if (dec.is_auth) {
+            rc = kira_dyld4_validate_pac_diversity(
+                &dec, allowed_keys_mask, require_addr_div, true);
+            if (rc != KIRA_DYLD4_OK) {
+                goto rollback;
+            }
+        }
+
+        rc = kira_dyld4_compute_slot_value(
+            &dec, image_base_vmaddr, slide, seg_starts->max_valid_pointer,
+            fixups_buf, fixups_len, hdr, fmt, resolver, resolver_ctx, &computed);
+        if (rc != KIRA_DYLD4_OK) {
+            goto rollback;
+        }
+
+        memset(&slot, 0, sizeof(slot));
+        slot.slot_offset = (uint64_t)cur;
+        slot.orig_raw    = raw;
+        slot.new_val     = computed;
+        slot.ordinal     = dec.is_bind ? dec.ordinal : 0U;
+        slot.is_bind     = dec.is_bind ? 1U : 0U;
+        slot.is_auth     = dec.is_auth ? 1U : 0U;
+        slot.pac_key     = dec.is_auth ? dec.key : 0U;
+
+        plans[planner->plan_count++] = slot;
+        planner->plan_digest = kira_dyld4_proof_fnv1a(planner->plan_digest, slot.slot_offset);
+        planner->plan_digest = kira_dyld4_proof_fnv1a(planner->plan_digest, slot.new_val);
+        if (dec.is_auth) {
+            planner->auth_slots++;
+        }
+        if (dec.is_bind) {
+            planner->bind_slots++;
+        } else {
+            planner->rebase_slots++;
+        }
+        hops++;
+
+        if (!dec.has_next) {
+            if (out_planned != NULL) {
+                *out_planned = hops;
+            }
+            return KIRA_DYLD4_OK;
+        }
+        if (dec.next_offset <= cur || (dec.next_offset % stride) != 0U) {
+            rc = KIRA_DYLD4_ERR_CHAIN_CYCLE;
+            goto rollback;
+        }
+        cur = dec.next_offset;
+    }
+
+    rc = KIRA_DYLD4_ERR_CHAIN_CYCLE;
+
+rollback:
+    planner->plan_count   = save_count;
+    planner->auth_slots   = save_auth;
+    planner->bind_slots   = save_bind;
+    planner->rebase_slots = save_rebase;
+    planner->plan_digest  = save_digest;
+    return rc;
+}
+
+/*
+ * Contract: kira_dyld4_atomic_apply_or_rollback
+ *   requires:   planner != NULL, planner->arena.ptr != NULL, seg_mem != NULL.
+ *   ensures:    pre-verifies every staged slot still matches its expected offset
+ *               bounds and orig_raw value before writing any byte; on success writes
+ *               all staged new_val entries into seg_mem and sets *out_applied. On any
+ *               mismatch/error, leaves seg_mem unchanged (fail-closed rollback).
+ *   terminates: O(planner->plan_count)
+ *   effects:    updates seg_mem only if all staged pre-checks pass; writes *out_applied.
+ */
+static int kira_dyld4_atomic_apply_or_rollback(const kira_dyld4_atomic_planner_t *planner,
+                                               uint8_t *seg_mem,
+                                               size_t seg_len,
+                                               size_t *out_applied) {
+    const kira_dyld4_atomic_slot_plan_t *plans;
+    size_t i;
+
+    if (out_applied != NULL) {
+        *out_applied = 0U;
+    }
+    if (planner == NULL || planner->arena.ptr == NULL || seg_mem == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (planner->plan_count > planner->plan_cap) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+
+    plans = (const kira_dyld4_atomic_slot_plan_t *)planner->arena.ptr;
+    for (i = 0U; i < planner->plan_count; i++) {
+        size_t off;
+        if (plans[i].slot_offset > (uint64_t)seg_len) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        off = (size_t)plans[i].slot_offset;
+        if ((seg_len - off) < 8U) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if ((off % 4U) != 0U) {
+            return KIRA_DYLD4_ERR_FORMAT;
+        }
+        if (kira_dyld4_read_u64_le(seg_mem + off) != plans[i].orig_raw) {
+            return KIRA_DYLD4_ERR_CLOSURE;
+        }
+    }
+
+    for (i = 0U; i < planner->plan_count; i++) {
+        kira_dyld4_write_u64_le(seg_mem + (size_t)plans[i].slot_offset,
+                                plans[i].new_val);
+    }
+    if (out_applied != NULL) {
+        *out_applied = planner->plan_count;
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
  * Contract: kira_dyld4_layer3_selftest
  *   requires:   none
  *   ensures:    returns KIRA_DYLD4_OK (0) iff chunked page windows, malformed chain
@@ -6383,6 +6773,160 @@ int kira_dyld4_layer3_selftest(void) {
         kira_dyld4_hardened_stage_free(&hstage);
         if (hstage.arena.ptr != NULL) {
             return -983;
+        }
+    }
+
+    /* 11. Hardened chained-fixup arena planner & atomic verifier (no 4 MiB cap):
+     *     valid rebase/bind chain, cycle/loop reject, OOB import ordinal reject,
+     *     misaligned offset reject, and fail-closed rollback verification. */
+    {
+        static const kira_dyld4_selftest_sym_t k_syms[] = {
+            { "_atomic_sym", 0x80009000ULL },
+            { NULL, 0ULL }
+        };
+        kira_dyld4_atomic_planner_t planner;
+        kira_dyld4_fixups_hdr_t hdr;
+        kira_dyld4_seg_starts_t seg_starts;
+        uint8_t fixups[128];
+        uint8_t seg_mem[64];
+        uint32_t seg_count = 0U;
+        uint64_t total_pages = 0ULL;
+        uint32_t planned = 0U;
+        size_t applied = 0U;
+        size_t six_mib_slots = ((size_t)6U * 1024U * 1024U) / sizeof(kira_dyld4_atomic_slot_plan_t);
+
+        /* Minimal valid LC_DYLD_CHAINED_FIXUPS fixture with 1 segment and 1 import */
+        memset(fixups, 0, sizeof(fixups));
+        kira_dyld4_write_u32_le(fixups + 0U, KIRA_DYLD4_FIXUPS_VERSION_0);
+        kira_dyld4_write_u32_le(fixups + 4U, 28U);  /* starts_offset */
+        kira_dyld4_write_u32_le(fixups + 8U, 64U);  /* imports_offset */
+        kira_dyld4_write_u32_le(fixups + 12U, 80U); /* symbols_offset */
+        kira_dyld4_write_u32_le(fixups + 16U, 1U);  /* imports_count */
+        kira_dyld4_write_u32_le(fixups + 20U, KIRA_DYLD4_CHAINED_IMPORT);
+        kira_dyld4_write_u32_le(fixups + 24U, KIRA_DYLD4_SYMBOLS_UNCOMPRESSED);
+
+        /* starts_in_image at 28: seg_count=1, seg0 rel=8 -> 36 */
+        kira_dyld4_write_u32_le(fixups + 28U, 1U);
+        kira_dyld4_write_u32_le(fixups + 32U, 8U);
+
+        /* starts_in_segment at 36: page_size=4096, ARM64E_USERLAND24, page_count=1 */
+        kira_dyld4_write_u32_le(fixups + 36U, 24U);
+        kira_dyld4_write_u16_le(fixups + 40U, 4096U);
+        kira_dyld4_write_u16_le(fixups + 42U, (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24);
+        kira_dyld4_write_u64_le(fixups + 44U, 0x4000ULL);
+        kira_dyld4_write_u32_le(fixups + 52U, 0U);
+        kira_dyld4_write_u16_le(fixups + 56U, 1U);
+        kira_dyld4_write_u16_le(fixups + 58U, 0U);
+
+        /* import[0] (name_offset=0) -> "_atomic_sym" at 80 */
+        kira_dyld4_write_u32_le(fixups + 64U, 1U);
+        memcpy(fixups + 80U, "_atomic_sym\0", 12U);
+
+        if (kira_dyld4_atomic_validate_chain_header(fixups, sizeof(fixups),
+                                                    &hdr, &seg_count,
+                                                    &total_pages) != KIRA_DYLD4_OK ||
+            seg_count != 1U || total_pages != 1ULL ||
+            kira_dyld4_parse_starts_in_segment_checked(fixups, sizeof(fixups),
+                                                       &hdr, seg_count, 0U,
+                                                       &seg_starts) != KIRA_DYLD4_OK) {
+            return -984;
+        }
+
+        /* 6 MiB 2 MiB-aligned HugePage planner arena (no 4 MiB cap) */
+        if (kira_dyld4_atomic_planner_init(&planner, six_mib_slots, 4U, 1U) != KIRA_DYLD4_OK ||
+            planner.plan_cap < six_mib_slots ||
+            kira_dyld4_validate_rebase_arena_2m(&planner.arena,
+                                                (size_t)6U * 1024U * 1024U) != KIRA_DYLD4_OK) {
+            kira_dyld4_atomic_planner_free(&planner);
+            return -985;
+        }
+
+        /* 11a. Negative: misaligned start offset (4B on 8B ARM64E stride) */
+        memset(seg_mem, 0, sizeof(seg_mem));
+        if (kira_dyld4_atomic_plan_and_verify_chain(
+                &planner, seg_mem, sizeof(seg_mem), 4U,
+                0x100000000ULL, 0x4000ULL, fixups, sizeof(fixups), &hdr, &seg_starts,
+                kira_dyld4_selftest_resolver, (void *)(uintptr_t)k_syms,
+                0x0FU, true, &planned) != KIRA_DYLD4_ERR_FORMAT ||
+            planner.plan_count != 0U) {
+            kira_dyld4_atomic_planner_free(&planner);
+            return -986;
+        }
+
+        /* 11b. Negative: out-of-bounds import ordinal (ordinal=5 >= imports_count=1) */
+        kira_dyld4_write_u64_le(seg_mem + 0U,
+            (1ULL << 63) | (1ULL << 62) | (1ULL << 48) | (0x0042ULL << 32) | 5ULL);
+        if (kira_dyld4_atomic_plan_and_verify_chain(
+                &planner, seg_mem, sizeof(seg_mem), 0U,
+                0x100000000ULL, 0x4000ULL, fixups, sizeof(fixups), &hdr, &seg_starts,
+                kira_dyld4_selftest_resolver, (void *)(uintptr_t)k_syms,
+                0x0FU, true, &planned) != KIRA_DYLD4_ERR_ORDINAL ||
+            planner.plan_count != 0U) {
+            kira_dyld4_atomic_planner_free(&planner);
+            return -987;
+        }
+
+        /* 11c. Negative: cycle/max-hop exceeded rolls back planner cleanly */
+        kira_dyld4_write_u64_le(seg_mem + 0U,
+            (1ULL << 63) | (1ULL << 51) | (1ULL << 48) | (0x0011ULL << 32) | 0x1000ULL);
+        kira_dyld4_write_u64_le(seg_mem + 8U,
+            (1ULL << 63) | (1ULL << 62) | (1ULL << 48) | (0x0022ULL << 32) | 0ULL);
+        planner.max_hops = 1U;
+        if (kira_dyld4_atomic_plan_and_verify_chain(
+                &planner, seg_mem, sizeof(seg_mem), 0U,
+                0x100000000ULL, 0x4000ULL, fixups, sizeof(fixups), &hdr, &seg_starts,
+                kira_dyld4_selftest_resolver, (void *)(uintptr_t)k_syms,
+                0x0FU, true, &planned) != KIRA_DYLD4_ERR_CHAIN_CYCLE ||
+            planner.plan_count != 0U ||
+            planner.auth_slots != 0U ||
+            planner.bind_slots != 0U ||
+            planner.rebase_slots != 0U) {
+            kira_dyld4_atomic_planner_free(&planner);
+            return -988;
+        }
+
+        /* 11d. Positive: valid auth rebase + auth bind chain plans and applies atomically */
+        planner.max_hops = 4U;
+        if (kira_dyld4_atomic_plan_and_verify_chain(
+                &planner, seg_mem, sizeof(seg_mem), 0U,
+                0x100000000ULL, 0x4000ULL, fixups, sizeof(fixups), &hdr, &seg_starts,
+                kira_dyld4_selftest_resolver, (void *)(uintptr_t)k_syms,
+                0x0FU, true, &planned) != KIRA_DYLD4_OK ||
+            planned != 2U || planner.plan_count != 2U ||
+            planner.auth_slots != 2U || planner.bind_slots != 1U ||
+            planner.rebase_slots != 1U) {
+            kira_dyld4_atomic_planner_free(&planner);
+            return -989;
+        }
+
+        /* TOCTOU mismatch on slot 1 must abort without writing slot 0 */
+        {
+            uint64_t orig0 = kira_dyld4_read_u64_le(seg_mem + 0U);
+            uint64_t orig1 = kira_dyld4_read_u64_le(seg_mem + 8U);
+            kira_dyld4_write_u64_le(seg_mem + 8U, orig1 ^ 1ULL);
+            if (kira_dyld4_atomic_apply_or_rollback(&planner, seg_mem, sizeof(seg_mem),
+                                                    &applied) != KIRA_DYLD4_ERR_CLOSURE ||
+                applied != 0U ||
+                kira_dyld4_read_u64_le(seg_mem + 0U) != orig0) {
+                kira_dyld4_atomic_planner_free(&planner);
+                return -990;
+            }
+            kira_dyld4_write_u64_le(seg_mem + 8U, orig1);
+        }
+
+        /* Clean atomic apply writes both relocated slots */
+        if (kira_dyld4_atomic_apply_or_rollback(&planner, seg_mem, sizeof(seg_mem),
+                                                &applied) != KIRA_DYLD4_OK ||
+            applied != 2U ||
+            kira_dyld4_read_u64_le(seg_mem + 0U) != 0x100005000ULL ||
+            kira_dyld4_read_u64_le(seg_mem + 8U) != 0x80009000ULL) {
+            kira_dyld4_atomic_planner_free(&planner);
+            return -991;
+        }
+
+        kira_dyld4_atomic_planner_free(&planner);
+        if (planner.arena.ptr != NULL) {
+            return -992;
         }
     }
 

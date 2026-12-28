@@ -3881,6 +3881,288 @@ static int macho_stage_fat_or_thin_2m_verify(const uint8_t *image_buf,
 }
 
 /*
+ * Contract: macho_validate_lc_dylib_str_bounds
+ *   requires:   image_buf != NULL, image_len >= KIRA_MACHO_HEADER64_SIZE,
+ *               slice != NULL.
+ *   ensures:    walks every load command in [32, 32 + sizeofcmds) without
+ *               overflow and returns KIRA_MACHO_OK iff every LC_LOAD_*_DYLIB
+ *               and LC_ID_DYLIB command has cmdsize >= 24, name_off within
+ *               [24, cmdsize), and a non-empty NUL-terminated string inside
+ *               cmdsize.
+ *   terminates: bounded by slice->ncmds <= KIRA_MACHO_MAX_LOAD_CMDS and
+ *               individual cmdsize bytes scanned.
+ *   effects:    none (pure validation).
+ */
+static int macho_validate_lc_dylib_str_bounds(const uint8_t *image_buf,
+                                              uint64_t image_len,
+                                              const kira_macho_slice_t *slice) {
+    if (!image_buf || !slice) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (image_len < (uint64_t)KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
+    if (slice->ncmds > KIRA_MACHO_MAX_LOAD_CMDS ||
+        !range_ok((uint64_t)KIRA_MACHO_HEADER64_SIZE, (uint64_t)slice->sizeofcmds, image_len)) {
+        return KIRA_MACHO_ERR_LC_BOUNDS;
+    }
+
+    bool be = slice->is_big_endian;
+    uint64_t pos = (uint64_t)KIRA_MACHO_HEADER64_SIZE;
+    uint64_t end = pos + (uint64_t)slice->sizeofcmds;
+
+    for (uint32_t i = 0U; i < slice->ncmds; i++) {
+        if (!range_ok(pos, (uint64_t)KIRA_MACHO_LC_HEADER_SIZE, end)) {
+            return KIRA_MACHO_ERR_LC_BOUNDS;
+        }
+        const uint8_t *cmd_ptr = image_buf + (size_t)pos;
+        uint32_t cmd     = read_u32(cmd_ptr + 0U, be);
+        uint32_t cmdsize = read_u32(cmd_ptr + 4U, be);
+
+        if (cmdsize < KIRA_MACHO_LC_HEADER_SIZE ||
+            (cmdsize & 7U) != 0U ||
+            !range_ok(pos, (uint64_t)cmdsize, end)) {
+            return KIRA_MACHO_ERR_LC_BOUNDS;
+        }
+
+        if (is_load_dylib_cmd(cmd) || cmd == KIRA_MACHO_LC_ID_DYLIB) {
+            if (cmdsize < KIRA_MACHO_DYLIB_CMD_MIN_SIZE) {
+                return KIRA_MACHO_ERR_DYLIB_STR;
+            }
+            uint32_t name_off = read_u32(cmd_ptr + 8U, be);
+            if (name_off < KIRA_MACHO_DYLIB_CMD_MIN_SIZE || name_off >= cmdsize) {
+                return KIRA_MACHO_ERR_DYLIB_STR;
+            }
+            uint32_t max_scan = cmdsize - name_off;
+            const void *nul = memchr(cmd_ptr + name_off, '\0', (size_t)max_scan);
+            if (nul == NULL || nul == (const void *)(cmd_ptr + name_off)) {
+                return KIRA_MACHO_ERR_DYLIB_STR;
+            }
+        }
+        pos += (uint64_t)cmdsize;
+    }
+
+    return (pos == end) ? KIRA_MACHO_OK : KIRA_MACHO_ERR_LC_BOUNDS;
+}
+
+/*
+ * Contract: macho_validate_and_stage_segments_2m
+ *   requires:   image_buf != NULL, image_len >= KIRA_MACHO_HEADER64_SIZE,
+ *               out_slice != NULL, out_arena != NULL.
+ *   ensures:    no 4 MiB cap and < 64 KiB stack frame. Parses Mach-O64 headers
+ *               and load commands, enforces overflow-safe vmaddr/vmsize and
+ *               fileoff/filesize bounds, non-overlapping VM ranges, strict W^X
+ *               (rejects PROT_WRITE|PROT_EXECUTE on any segment), NUL-terminated
+ *               LC_LOAD_DYLIB strings inside cmdsize, and executable-segment
+ *               containment for LC_MAIN/LC_UNIXTHREAD entry points. Allocates a
+ *               2 MiB-aligned MADV_HUGEPAGE arena via
+ *               kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, true, out_arena),
+ *               stages file-backed non-__PAGEZERO segments at (vmaddr - vm_base),
+ *               and fails closed (calling kira_huge_free(out_arena)) on any error.
+ *               On KIRA_MACHO_OK caller owns *out_arena and must release it with
+ *               kira_huge_free(out_arena).
+ *   terminates: bounded by KIRA_MACHO_MAX_LOAD_CMDS, KIRA_MACHO_MAX_SEGMENTS^2,
+ *               and total staged file-backed bytes.
+ *   effects:    allocates a 2 MiB-tier arena into *out_arena (or leaves it zeroed
+ *               on error); writes *out_slice and optional output scalars.
+ */
+static int macho_validate_and_stage_segments_2m(const uint8_t *image_buf,
+                                                uint64_t image_len,
+                                                kira_macho_slice_t *out_slice,
+                                                kira_huge_buf_t *out_arena,
+                                                uint64_t *out_vm_base,
+                                                uint64_t *out_entry_off,
+                                                uint32_t *out_staged_count) {
+    if (!image_buf || !out_slice || !out_arena) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    memset(out_arena, 0, sizeof(*out_arena));
+    if (out_vm_base) {
+        *out_vm_base = 0ULL;
+    }
+    if (out_entry_off) {
+        *out_entry_off = 0ULL;
+    }
+    if (out_staged_count) {
+        *out_staged_count = 0U;
+    }
+    if (image_len < (uint64_t)KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
+    if (image_len > (uint64_t)SIZE_MAX) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    int rc = kira_macho_parse_slice(image_buf, (size_t)image_len, out_slice);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    rc = macho_validate_lc_dylib_str_bounds(image_buf, image_len, out_slice);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    uint32_t nsegs = out_slice->segment_count;
+    if (out_slice->total_segment_count > nsegs || nsegs > KIRA_MACHO_MAX_SEGMENTS) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    /* Pass 1: validate segment bounds, W^X, non-overlap, and compute VM span */
+    const uint32_t wx_mask = KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE;
+    uint64_t vm_base = UINT64_MAX;
+    uint64_t vm_end  = 0ULL;
+    bool have_mapped = false;
+
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &out_slice->segments[i];
+        if ((seg->initprot & wx_mask) == wx_mask ||
+            (seg->maxprot & wx_mask) == wx_mask ||
+            macho_segment_rwx_rejected(seg)) {
+            return KIRA_MACHO_ERR_WX_VIOLATION;
+        }
+        if (seg->vmsize > UINT64_MAX - seg->vmaddr) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        if (seg->filesize > seg->vmsize ||
+            !range_ok(seg->fileoff, seg->filesize, image_len)) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+
+        if (strcmp(seg->segname, "__PAGEZERO") == 0) {
+            if (seg->filesize != 0ULL || seg->initprot != 0U || seg->maxprot != 0U) {
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            continue;
+        }
+        if (seg->vmsize == 0ULL) {
+            continue;
+        }
+
+        for (uint32_t j = i + 1U; j < nsegs; j++) {
+            const kira_macho_segment_t *other = &out_slice->segments[j];
+            if (strcmp(other->segname, "__PAGEZERO") == 0 || other->vmsize == 0ULL) {
+                continue;
+            }
+            if (ranges_overlap(seg->vmaddr, seg->vmsize, other->vmaddr, other->vmsize)) {
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+        }
+
+        uint64_t seg_end = seg->vmaddr + seg->vmsize;
+        if (seg->vmaddr < vm_base) {
+            vm_base = seg->vmaddr;
+        }
+        if (seg_end > vm_end) {
+            vm_end = seg_end;
+        }
+        have_mapped = true;
+    }
+
+    if (!have_mapped || vm_end <= vm_base) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    rc = kira_macho_verify_truss_wx(out_slice);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    /* Pass 2: validate LC_MAIN / LC_UNIXTHREAD entry inside an executable segment */
+    uint64_t entry_vaddr = 0ULL;
+    uint64_t entry_off   = 0ULL;
+    bool has_entry = out_slice->has_main || out_slice->has_unixthread;
+    if (has_entry) {
+        bool entry_ok = false;
+        for (uint32_t i = 0U; i < nsegs; i++) {
+            const kira_macho_segment_t *seg = &out_slice->segments[i];
+            if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->filesize == 0ULL) {
+                continue;
+            }
+            if ((seg->initprot & KIRA_MACHO_VM_PROT_EXECUTE) == 0U ||
+                (seg->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+                continue;
+            }
+            if (out_slice->has_main) {
+                if (out_slice->entryoff >= seg->fileoff &&
+                    (out_slice->entryoff - seg->fileoff) < seg->filesize) {
+                    uint64_t delta = out_slice->entryoff - seg->fileoff;
+                    if (delta <= UINT64_MAX - seg->vmaddr) {
+                        entry_vaddr = seg->vmaddr + delta;
+                        entry_ok = true;
+                        break;
+                    }
+                }
+            } else if (out_slice->has_unixthread) {
+                if (out_slice->unixthread_pc >= seg->vmaddr &&
+                    (out_slice->unixthread_pc - seg->vmaddr) < seg->filesize) {
+                    entry_vaddr = out_slice->unixthread_pc;
+                    entry_ok = true;
+                    break;
+                }
+            }
+        }
+        if (!entry_ok || entry_vaddr < vm_base || entry_vaddr >= vm_end) {
+            return KIRA_MACHO_ERR_MAIN_BOUNDS;
+        }
+        entry_off = entry_vaddr - vm_base;
+    }
+
+    /* Pass 3: allocate 2 MiB MADV_HUGEPAGE arena and stage file-backed segments */
+    uint64_t span = vm_end - vm_base;
+    uint64_t aligned_span = 0ULL;
+    if (!macho_align_up_checked(span, (uint64_t)KIRA_HUGEPAGE_SIZE, &aligned_span) ||
+        aligned_span < (uint64_t)KIRA_HUGEPAGE_SIZE ||
+        aligned_span > (uint64_t)SIZE_MAX) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    kira_huge_buf_t arena;
+    memset(&arena, 0, sizeof(arena));
+    if (!kira_huge_alloc_tier((size_t)aligned_span, KIRA_HUGE_TIER_2M, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, (size_t)aligned_span)) {
+        kira_huge_free(&arena);
+        return KIRA_MACHO_ERR_IO;
+    }
+
+    uint32_t staged = 0U;
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &out_slice->segments[i];
+        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+            continue;
+        }
+        if (seg->vmaddr < vm_base) {
+            kira_huge_free(&arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        uint64_t arena_off = seg->vmaddr - vm_base;
+        if (!range_ok(arena_off, seg->vmsize, aligned_span) ||
+            !range_ok(seg->fileoff, seg->filesize, image_len)) {
+            kira_huge_free(&arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        if (seg->filesize > 0ULL) {
+            uint8_t *dst = (uint8_t *)arena.ptr + (size_t)arena_off;
+            memcpy(dst, image_buf + (size_t)seg->fileoff, (size_t)seg->filesize);
+        }
+        staged++;
+    }
+
+    *out_arena = arena;
+    if (out_vm_base) {
+        *out_vm_base = vm_base;
+    }
+    if (out_entry_off) {
+        *out_entry_off = entry_off;
+    }
+    if (out_staged_count) {
+        *out_staged_count = staged;
+    }
+    return KIRA_MACHO_OK;
+}
+
+
+/*
  * Contract: kira_macho_selftest
  *   requires:   none.
  *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass, including
@@ -4976,6 +5258,119 @@ int kira_macho_selftest(void) {
         if (macho_select_fat_slice_index(&bad_idx, sizeof(fat), 0U, &bad_chosen) != KIRA_MACHO_ERR_FAT_BOUNDS) {
             return -70;
         }
+    }
+
+    /* Hardened segment validation & 2 MiB MADV_HUGEPAGE staging selftests */
+    {
+        uint8_t img[512];
+        memset(img, 0, sizeof(img));
+        uint32_t off = KIRA_MACHO_HEADER64_SIZE;
+
+        /* cmd 0: __TEXT (RX), vm=[0x100000000, +0x4000), file=[0, 512) */
+        uint32_t text_off = off;
+        write_le32_st(img + off + 0U, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(img + off + 4U, KIRA_MACHO_SEG64_CMD_MIN_SIZE);
+        memcpy(img + off + 8U, "__TEXT", 6U);
+        write_le64_st(img + off + 24U, 0x100000000ULL);
+        write_le64_st(img + off + 32U, 0x4000ULL);
+        write_le64_st(img + off + 40U, 0ULL);
+        write_le64_st(img + off + 48U, 512ULL);
+        write_le32_st(img + off + 56U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(img + off + 60U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        off += KIRA_MACHO_SEG64_CMD_MIN_SIZE;
+
+        /* cmd 1: LC_MAIN entryoff=256 (aligned, inside __TEXT) */
+        uint32_t main_off = off;
+        write_le32_st(img + off + 0U, KIRA_MACHO_LC_MAIN);
+        write_le32_st(img + off + 4U, KIRA_MACHO_MAIN_CMD_SIZE);
+        write_le64_st(img + off + 8U, 256ULL);
+        write_le64_st(img + off + 16U, 0ULL);
+        off += KIRA_MACHO_MAIN_CMD_SIZE;
+
+        /* cmd 2: LC_LOAD_DYLIB with valid NUL-terminated path inside cmdsize=48 */
+        uint32_t dylib_off = off;
+        write_le32_st(img + off + 0U, KIRA_MACHO_LC_LOAD_DYLIB);
+        write_le32_st(img + off + 4U, 48U);
+        write_le32_st(img + off + 8U, 24U);
+        memset(img + off + 24U, 0, 24U);
+        memcpy(img + off + 24U, "/usr/lib/libfoo.dylib", 21U);
+        off += 48U;
+
+        /* Marker payload at entryoff=256 */
+        write_le32_st(img + 256U, 0xD65F03C0U);
+
+        /* mach_header_64 */
+        write_le32_st(img + 0U, KIRA_MACHO_MAGIC_64);
+        write_le32_st(img + 4U, KIRA_MACHO_CPU_TYPE_ARM64);
+        write_le32_st(img + 8U, KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL);
+        write_le32_st(img + 12U, KIRA_MACHO_MH_EXECUTE);
+        write_le32_st(img + 16U, 3U);
+        write_le32_st(img + 20U, off - KIRA_MACHO_HEADER64_SIZE);
+        write_le32_st(img + 24U, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+
+        kira_macho_slice_t s;
+        kira_huge_buf_t ha;
+        uint64_t vm_base = 0ULL;
+        uint64_t entry_off = 0ULL;
+        uint32_t staged_cnt = 0U;
+
+        /* Positive: valid Mach-O64 staged cleanly into 2 MiB MADV_HUGEPAGE arena */
+        if (macho_validate_and_stage_segments_2m(img, sizeof(img), &s, &ha,
+                                                 &vm_base, &entry_off, &staged_cnt) != KIRA_MACHO_OK ||
+            ha.ptr == NULL ||
+            (ha.mapped_len != 0U && ha.mapped_len < KIRA_HUGEPAGE_SIZE) ||
+            vm_base != 0x100000000ULL ||
+            entry_off != 256ULL ||
+            staged_cnt != 1U ||
+            read_le32((const uint8_t *)ha.ptr + (size_t)entry_off) != 0xD65F03C0U) {
+            kira_huge_free(&ha);
+            return -71;
+        }
+        kira_huge_free(&ha);
+
+        /* Negative 1: W^X reject (PROT_WRITE | PROT_EXECUTE) */
+        write_le32_st(img + text_off + 56U,
+                      KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(img + text_off + 60U,
+                      KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE);
+        if (macho_validate_and_stage_segments_2m(img, sizeof(img), &s, &ha,
+                                                 &vm_base, &entry_off, &staged_cnt) != KIRA_MACHO_ERR_WX_VIOLATION ||
+            ha.ptr != NULL) {
+            kira_huge_free(&ha);
+            return -72;
+        }
+        write_le32_st(img + text_off + 56U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(img + text_off + 60U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+
+        /* Negative 2: overflow reject (vmaddr + vmsize wraparound) */
+        write_le64_st(img + text_off + 24U, UINT64_MAX - 0x0FFFULL);
+        if (macho_validate_and_stage_segments_2m(img, sizeof(img), &s, &ha,
+                                                 &vm_base, &entry_off, &staged_cnt) != KIRA_MACHO_ERR_SEG_BOUNDS ||
+            ha.ptr != NULL) {
+            kira_huge_free(&ha);
+            return -73;
+        }
+        write_le64_st(img + text_off + 24U, 0x100000000ULL);
+
+        /* Negative 3: out-of-bounds LC_MAIN entry point reject (past executable segment filesize) */
+        write_le64_st(img + text_off + 48U, 240ULL); /* filesize < entryoff (256) */
+        if (macho_validate_and_stage_segments_2m(img, sizeof(img), &s, &ha,
+                                                 &vm_base, &entry_off, &staged_cnt) != KIRA_MACHO_ERR_MAIN_BOUNDS ||
+            ha.ptr != NULL) {
+            kira_huge_free(&ha);
+            return -74;
+        }
+        write_le64_st(img + text_off + 48U, 512ULL);
+
+        /* Negative 4: truncated / unterminated LC_LOAD_DYLIB name inside cmdsize */
+        memset(img + dylib_off + 24U, 'x', 24U);
+        if (macho_validate_and_stage_segments_2m(img, sizeof(img), &s, &ha,
+                                                 &vm_base, &entry_off, &staged_cnt) != KIRA_MACHO_ERR_DYLIB_STR ||
+            ha.ptr != NULL) {
+            kira_huge_free(&ha);
+            return -75;
+        }
+        (void)main_off;
     }
 
     return KIRA_MACHO_OK;

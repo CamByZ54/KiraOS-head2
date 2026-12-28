@@ -1045,6 +1045,8 @@ static uint8_t ios_lsm_policy_risk_score(const kira_ios_sandbox_policy_t *pol,
  * terminates: bounded finite test suite.
  * effects:    stack-local tests only; no process-global mutation.
  */
+static int ios_selftest_hardened_profile_table(void);
+
 int kira_ios_sandbox_selftest(void) {
     kira_ios_sandbox_policy_t app_req;
     kira_ios_sandbox_policy_t host_cap;
@@ -1288,6 +1290,10 @@ int kira_ios_sandbox_selftest(void) {
         if (kira_ios_sandbox_verify_policy(&unknown_bit_pol) != KIRA_IOS_SB_ERR_DENIED) {
             return -24;
         }
+    }
+
+    if (ios_selftest_hardened_profile_table() != KIRA_IOS_SB_OK) {
+        return -25;
     }
 
     return 0;
@@ -5772,6 +5778,597 @@ static int ios_selftest_rule_stage_and_risk(void) {
     ios_rule_stage_destroy(&stage);
     if (stage.backing.ptr != NULL || stage.rules != NULL || stage.count != 0U) {
         return -117;
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/* ============================================================================
+ * Hardened 2 MiB HugePage Sandbox Profile Table & Policy Evaluator
+ * ============================================================================ */
+
+#define KIRA_IOS_SB_RULE_PATH_MAX   244U
+#define KIRA_IOS_SB_SCORE_MAX_OK    126
+#define KIRA_IOS_SB_SCORE_FAIL      127
+
+typedef enum {
+    KIRA_IOS_PROF_OP_NONE       = 0U,
+    KIRA_IOS_PROF_OP_FS_READ    = (1U << 0),
+    KIRA_IOS_PROF_OP_FS_WRITE   = (1U << 1),
+    KIRA_IOS_PROF_OP_FS_EXEC    = (1U << 2),
+    KIRA_IOS_PROF_OP_NET_CLIENT = (1U << 3),
+    KIRA_IOS_PROF_OP_NET_SERVER = (1U << 4),
+    KIRA_IOS_PROF_OP_CAMERA     = (1U << 5),
+    KIRA_IOS_PROF_OP_MIC        = (1U << 6),
+    KIRA_IOS_PROF_OP_KEYCHAIN   = (1U << 7),
+    KIRA_IOS_PROF_OP_APP_GROUP  = (1U << 8)
+} kira_ios_prof_op_t;
+
+typedef struct {
+    uint32_t op_mask;
+    uint32_t required_ent;
+    uint8_t  allow;
+    uint8_t  risk_weight;
+    uint16_t path_len;
+    char     path_prefix[KIRA_IOS_SB_RULE_PATH_MAX];
+} kira_ios_sb_rule_entry_t;
+
+typedef struct {
+    kira_huge_buf_t           backing;
+    kira_ios_sb_rule_entry_t *rules;
+    size_t                    count;
+    size_t                    capacity;
+    size_t                    root_len;
+    uint32_t                  host_ent_mask;
+    uint32_t                  effective_ent_mask;
+    uint32_t                  explicit_deny_mask;
+    uint32_t                  anomaly_count;
+    bool                      default_deny;
+    char                      container_root[KIRA_IOS_CONTAIN_PATH_MAX];
+} kira_ios_sb_profile_table_t;
+
+/*
+ * Canonicalizes a raw length-delimited path and confines it strictly inside
+ * container_root. Rejects embedded NULs, '..' traversal escapes, '//' double
+ * slashes, trailing symlink markers ('/', '@', "->"), backslashes, control
+ * bytes, and percent-encoded bypass sequences.
+ * requires:   container_root != NULL, root_len > 0, raw_path != NULL;
+ *             if out_norm != NULL then out_cap > 0.
+ * ensures:    On KIRA_IOS_SB_OK, raw_path has no embedded NULs, no '..',
+ *             no '//', no trailing symlink marker, and the normalized path
+ *             starts with container_root on a strict segment boundary.
+ * terminates: O(min(root_len + raw_len, KIRA_IOS_CONTAIN_PATH_MAX))
+ * effects:    writes out_norm[0..out_cap-1] when non-NULL.
+ */
+static int ios_sb_canonicalize_confined_path(const char *container_root,
+                                             size_t root_len,
+                                             const char *raw_path,
+                                             size_t raw_len,
+                                             char *out_norm,
+                                             size_t out_cap) {
+    char   buf[KIRA_IOS_CONTAIN_PATH_MAX];
+    size_t i;
+    size_t seg_len = 0U;
+
+    if (out_norm && out_cap > 0U) {
+        out_norm[0] = '\0';
+    }
+    if (!container_root || !raw_path || root_len == 0U || raw_len == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (root_len >= KIRA_IOS_CONTAIN_PATH_MAX || raw_len >= KIRA_IOS_CONTAIN_PATH_MAX) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (container_root[0] != '/' || raw_path[0] != '/') {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (out_norm && out_cap == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    /* Reject trailing symlink markers ('/', '@', or "->") */
+    if (raw_len > 1U && raw_path[raw_len - 1U] == '/') {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (raw_path[raw_len - 1U] == '@') {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (raw_len >= 2U && raw_path[raw_len - 2U] == '-' && raw_path[raw_len - 1U] == '>') {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    /* Copy into bounded buffer while checking for embedded NUL, '//', '..', bypasses */
+    for (i = 0U; i < raw_len; i++) {
+        unsigned char c = (unsigned char)raw_path[i];
+        if (c == 0U) {
+            return KIRA_IOS_SB_ERR_DENIED; /* embedded NUL */
+        }
+        if (ios_is_forbidden_path_byte(c)) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (c == '%' && i + 2U < raw_len && ios_has_pct_bypass_at(raw_path, i)) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (c == '/') {
+            if (i > 0U && seg_len == 0U) {
+                return KIRA_IOS_SB_ERR_DENIED; /* '//' double slash */
+            }
+            if ((seg_len == 1U && raw_path[i - 1U] == '.') ||
+                (seg_len == 2U && raw_path[i - 2U] == '.' && raw_path[i - 1U] == '.')) {
+                return KIRA_IOS_SB_ERR_DENIED; /* '.' or '..' segment */
+            }
+            seg_len = 0U;
+        } else {
+            seg_len++;
+            if (seg_len > KIRA_IOS_CONTAIN_SEG_MAX) {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
+        }
+        buf[i] = raw_path[i];
+    }
+    if ((seg_len == 1U && raw_path[raw_len - 1U] == '.') ||
+        (seg_len == 2U && raw_path[raw_len - 2U] == '.' && raw_path[raw_len - 1U] == '.')) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    buf[raw_len] = '\0';
+
+    /* Normalize trailing slash on root comparison copy only */
+    while (root_len > 1U && container_root[root_len - 1U] == '/') {
+        root_len--;
+    }
+    if (!ios_path_prefix_boundary_match(container_root, root_len, buf, raw_len)) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    if (out_norm) {
+        if (raw_len + 1U > out_cap) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        memcpy(out_norm, buf, raw_len + 1U);
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Enforces strict entitlement masking against the host policy mask without
+ * allowing privilege escalation beyond host_mask or disabling APP_SANDBOX.
+ * requires:   out_effective != NULL.
+ * ensures:    On KIRA_IOS_SB_OK, *out_effective ==
+ *             ((requested_mask & host_mask) & ~explicit_deny_mask),
+ *             no bit outside host_mask or KIRA_IOS_ENT_KNOWN_MASK is granted,
+ *             and KIRA_IOS_ENT_APP_SANDBOX is set.
+ *             On error, *out_effective == 0.
+ * terminates: O(1)
+ * effects:    writes *out_effective.
+ */
+static int ios_sb_mask_entitlements(uint32_t requested_mask,
+                                    uint32_t host_mask,
+                                    uint32_t explicit_deny_mask,
+                                    uint32_t *out_effective) {
+    if (!out_effective) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    *out_effective = 0U;
+
+    /* Reject unknown or reserved entitlement bits fail-closed */
+    if (((requested_mask | host_mask | explicit_deny_mask) &
+         ~KIRA_IOS_ENT_KNOWN_MASK) != 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    /* Mandatory App Sandbox baseline cannot be absent or denied */
+    if ((requested_mask & KIRA_IOS_ENT_APP_SANDBOX) == 0U ||
+        (host_mask & KIRA_IOS_ENT_APP_SANDBOX) == 0U ||
+        (explicit_deny_mask & KIRA_IOS_ENT_APP_SANDBOX) != 0U) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    }
+    /* Reject privilege escalation beyond host policy mask */
+    if ((requested_mask & ~host_mask) != 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    *out_effective = (requested_mask & host_mask) & ~explicit_deny_mask;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Computes a pure integer (0-float) fail-closed INT8 security score in [0, 127].
+ * Lower scores represent tighter confinement; 127 signals fail-closed rejection.
+ * requires:   none (NULL or malformed table fails closed to 127).
+ * ensures:    returns int8_t in [0, 127]; returns 127 if table is NULL,
+ *             default_deny is false, APP_SANDBOX is missing, unknown bits are
+ *             present, effective mask exceeds host mask, or risk saturates.
+ * terminates: O(1)
+ * effects:    none (pure read-only).
+ */
+static int8_t ios_sb_security_score_int8(const kira_ios_sb_profile_table_t *table) {
+    uint32_t score = 0U;
+    uint32_t eff;
+
+    if (!table || !table->rules || !table->default_deny) {
+        return (int8_t)KIRA_IOS_SB_SCORE_FAIL;
+    }
+    eff = table->effective_ent_mask;
+    if ((eff & KIRA_IOS_ENT_APP_SANDBOX) == 0U ||
+        (eff & ~KIRA_IOS_ENT_KNOWN_MASK) != 0U ||
+        (eff & ~table->host_ent_mask) != 0U ||
+        (eff & table->explicit_deny_mask) != 0U) {
+        return (int8_t)KIRA_IOS_SB_SCORE_FAIL;
+    }
+    if (table->anomaly_count >= 4U) {
+        return (int8_t)KIRA_IOS_SB_SCORE_FAIL;
+    }
+
+    score += table->anomaly_count * 32U;
+    if ((eff & KIRA_IOS_ENT_NET_CLIENT) != 0U) {
+        score += 12U;
+    }
+    if ((eff & KIRA_IOS_ENT_NET_SERVER) != 0U) {
+        score += 24U;
+    }
+    if ((eff & KIRA_IOS_ENT_DEVICE_CAMERA) != 0U) {
+        score += 16U;
+    }
+    if ((eff & KIRA_IOS_ENT_DEVICE_MICROPHONE) != 0U) {
+        score += 16U;
+    }
+    if ((eff & KIRA_IOS_ENT_FILES_USER_RO) != 0U) {
+        score += 8U;
+    }
+    if ((eff & KIRA_IOS_ENT_KEYCHAIN_GROUPS) != 0U) {
+        score += 20U;
+    }
+    if ((eff & KIRA_IOS_ENT_APP_GROUPS) != 0U) {
+        score += 14U;
+    }
+
+    if (score >= (uint32_t)KIRA_IOS_SB_SCORE_FAIL) {
+        return (int8_t)KIRA_IOS_SB_SCORE_FAIL;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Initializes a hardened sandbox rule table backed by 2 MiB HugePage memory via
+ * kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...) with no 4 MiB ceiling.
+ * requires:   table != NULL, container_root != NULL, container_root[0] == '/'.
+ * ensures:    On KIRA_IOS_SB_OK, table->default_deny == true, table->rules is
+ *             HugePage-backed and valid, and effective_ent_mask is strictly
+ *             masked beneath host_ent_mask.
+ * terminates: O(min(|container_root|, KIRA_IOS_CONTAIN_PATH_MAX))
+ * effects:    allocates 2 MiB+ backing buffer via kira_huge_alloc_tier;
+ *             writes *table.
+ */
+static int ios_sb_profile_table_init(kira_ios_sb_profile_table_t *table,
+                                     const char *container_root,
+                                     size_t min_bytes,
+                                     uint32_t requested_ent_mask,
+                                     uint32_t host_ent_mask,
+                                     uint32_t explicit_deny_mask) {
+    size_t root_len;
+    size_t alloc_bytes;
+    uint32_t eff_mask = 0U;
+    int rc;
+
+    if (!table || !container_root || container_root[0] != '/') {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    memset(table, 0, sizeof(*table));
+
+    root_len = strnlen(container_root, KIRA_IOS_CONTAIN_PATH_MAX);
+    if (root_len == 0U || root_len >= KIRA_IOS_CONTAIN_PATH_MAX) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (ios_sb_canonicalize_confined_path(container_root, root_len,
+                                          container_root, root_len,
+                                          table->container_root,
+                                          sizeof(table->container_root)) != KIRA_IOS_SB_OK) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    table->root_len = strlen(table->container_root);
+
+    rc = ios_sb_mask_entitlements(requested_ent_mask, host_ent_mask,
+                                  explicit_deny_mask, &eff_mask);
+    if (rc != KIRA_IOS_SB_OK) {
+        return rc;
+    }
+
+    alloc_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &table->backing) ||
+        !kira_huge_truss_buf_valid(&table->backing, alloc_bytes)) {
+        kira_huge_free(&table->backing);
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    table->rules              = (kira_ios_sb_rule_entry_t *)table->backing.ptr;
+    table->capacity           = ((table->backing.mapped_len > 0U)
+                                     ? table->backing.mapped_len
+                                     : alloc_bytes) / sizeof(kira_ios_sb_rule_entry_t);
+    table->count              = 0U;
+    table->host_ent_mask      = host_ent_mask;
+    table->effective_ent_mask = eff_mask;
+    table->explicit_deny_mask = explicit_deny_mask;
+    table->anomaly_count      = 0U;
+    table->default_deny       = true;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Scrubs and releases the 2 MiB HugePage backing owned by a sandbox rule table.
+ * requires:   none (NULL is a no-op).
+ * ensures:    table->backing.ptr == NULL, table->rules == NULL, count == 0.
+ * terminates: O(bytes_owned)
+ * effects:    zeroes and frees backing storage; clears *table.
+ */
+static void ios_sb_profile_table_destroy(kira_ios_sb_profile_table_t *table) {
+    if (!table) {
+        return;
+    }
+    if (table->backing.ptr != NULL) {
+        size_t bytes = (table->backing.mapped_len > 0U)
+                           ? table->backing.mapped_len
+                           : (table->capacity * sizeof(kira_ios_sb_rule_entry_t));
+        if (kira_huge_truss_range_valid(table->backing.ptr, bytes)) {
+            explicit_bzero(table->backing.ptr, bytes);
+        }
+        kira_huge_free(&table->backing);
+    }
+    explicit_bzero(table, sizeof(*table));
+}
+
+/*
+ * Appends a canonicalized rule entry to the hardened profile table, growing
+ * HugePage backing dynamically without a 4 MiB cap (overflow-checked only).
+ * requires:   table != NULL, table->rules != NULL, path_prefix != NULL.
+ * ensures:    rejects path escapes outside container_root and entitlements not
+ *             permitted by effective_ent_mask; appends entry on KIRA_IOS_SB_OK.
+ * terminates: O(min(path_len, KIRA_IOS_SB_RULE_PATH_MAX)) amortized.
+ * effects:    mutates *table; may reallocate HugePage backing on growth.
+ */
+static int ios_sb_profile_table_add_rule(kira_ios_sb_profile_table_t *table,
+                                         uint32_t op_mask,
+                                         uint32_t required_ent,
+                                         bool allow,
+                                         uint8_t risk_weight,
+                                         const char *path_prefix,
+                                         size_t path_len) {
+    char norm[KIRA_IOS_CONTAIN_PATH_MAX];
+    kira_ios_sb_rule_entry_t *dst;
+    int rc;
+
+    if (!table || !table->rules || !path_prefix || op_mask == 0U ||
+        path_len == 0U || path_len >= KIRA_IOS_SB_RULE_PATH_MAX) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if ((required_ent & ~KIRA_IOS_ENT_KNOWN_MASK) != 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (allow && (required_ent & ~table->effective_ent_mask) != 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    rc = ios_sb_canonicalize_confined_path(table->container_root, table->root_len,
+                                           path_prefix, path_len,
+                                           norm, sizeof(norm));
+    if (rc != KIRA_IOS_SB_OK) {
+        if (table->anomaly_count < UINT32_MAX) {
+            table->anomaly_count++;
+        }
+        return rc;
+    }
+
+    if (table->count == table->capacity) {
+        size_t cur_bytes;
+        size_t next_bytes;
+        kira_huge_buf_t next_buf;
+        size_t next_cap;
+
+        if (table->capacity > SIZE_MAX / sizeof(kira_ios_sb_rule_entry_t)) {
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+        cur_bytes = table->capacity * sizeof(kira_ios_sb_rule_entry_t);
+        if (cur_bytes > SIZE_MAX / 2U) {
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+        next_bytes = cur_bytes * 2U;
+        if (next_bytes < KIRA_HUGEPAGE_SIZE) {
+            next_bytes = KIRA_HUGEPAGE_SIZE;
+        }
+        if (!kira_huge_alloc_tier(next_bytes, KIRA_HUGE_TIER_2M, true, &next_buf) ||
+            !kira_huge_truss_buf_valid(&next_buf, next_bytes)) {
+            kira_huge_free(&next_buf);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+        next_cap = ((next_buf.mapped_len > 0U) ? next_buf.mapped_len : next_bytes) /
+                   sizeof(kira_ios_sb_rule_entry_t);
+        if (next_cap <= table->count) {
+            kira_huge_free(&next_buf);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+        memcpy(next_buf.ptr, table->rules, table->count * sizeof(kira_ios_sb_rule_entry_t));
+        explicit_bzero(table->backing.ptr,
+                       (table->backing.mapped_len > 0U) ? table->backing.mapped_len : cur_bytes);
+        kira_huge_free(&table->backing);
+        table->backing  = next_buf;
+        table->rules    = (kira_ios_sb_rule_entry_t *)next_buf.ptr;
+        table->capacity = next_cap;
+    }
+
+    dst = &table->rules[table->count];
+    memset(dst, 0, sizeof(*dst));
+    dst->op_mask      = op_mask;
+    dst->required_ent = required_ent;
+    dst->allow        = allow ? 1U : 0U;
+    dst->risk_weight  = risk_weight;
+    dst->path_len     = (uint16_t)path_len;
+    memcpy(dst->path_prefix, norm, path_len + 1U);
+    table->count++;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Evaluates a sandbox access request under default-deny, deny-overrides-allow,
+ * strict container path confinement, and entitlement masking.
+ * requires:   table != NULL, raw_path != NULL.
+ * ensures:    returns KIRA_IOS_SB_OK iff path stays confined inside
+ *             container_root, security score is < 127, no explicit deny rule
+ *             matches, and at least one allow rule matches with all
+ *             required_ent bits satisfied by effective_ent_mask.
+ * terminates: O(table->count + raw_len)
+ * effects:    increments table->anomaly_count on confinement escape attempts.
+ */
+static int ios_sb_profile_table_eval(kira_ios_sb_profile_table_t *table,
+                                     kira_ios_prof_op_t op,
+                                     const char *raw_path,
+                                     size_t raw_len,
+                                     int8_t *out_score) {
+    char norm[KIRA_IOS_CONTAIN_PATH_MAX];
+    bool matched_allow = false;
+    size_t i;
+    int8_t score;
+    int rc;
+
+    if (!table || !table->rules || !raw_path || op == KIRA_IOS_PROF_OP_NONE) {
+        if (out_score) {
+            *out_score = (int8_t)KIRA_IOS_SB_SCORE_FAIL;
+        }
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    score = ios_sb_security_score_int8(table);
+    if (out_score) {
+        *out_score = score;
+    }
+    if (score >= (int8_t)KIRA_IOS_SB_SCORE_FAIL) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    rc = ios_sb_canonicalize_confined_path(table->container_root, table->root_len,
+                                           raw_path, raw_len,
+                                           norm, sizeof(norm));
+    if (rc != KIRA_IOS_SB_OK) {
+        if (table->anomaly_count < UINT32_MAX) {
+            table->anomaly_count++;
+        }
+        if (out_score) {
+            *out_score = ios_sb_security_score_int8(table);
+        }
+        return rc;
+    }
+
+    for (i = 0U; i < table->count; i++) {
+        const kira_ios_sb_rule_entry_t *r = &table->rules[i];
+        if ((r->op_mask & (uint32_t)op) == 0U) {
+            continue;
+        }
+        if (!ios_path_prefix_boundary_match(r->path_prefix, (size_t)r->path_len,
+                                            norm, raw_len)) {
+            continue;
+        }
+        if (r->allow == 0U) {
+            return KIRA_IOS_SB_ERR_DENIED; /* deny-overrides-allow */
+        }
+        if ((r->required_ent & ~table->effective_ent_mask) != 0U) {
+            return KIRA_IOS_SB_ERR_DENIED;
+        }
+        matched_allow = true;
+    }
+
+    if (!matched_allow) {
+        return KIRA_IOS_SB_ERR_DENIED; /* default-deny */
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Focused selftest for the 2 MiB HugePage-backed sandbox profile table:
+ * valid container access, '..' escape rejection, '//' & embedded NUL &
+ * trailing symlink marker rejection, disallowed entitlement escalation reject,
+ * default-deny ungranted op, and INT8 fail-closed security score guard.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error on failure;
+ *             no HugePage allocation leaks on any path.
+ * terminates: O(1) bounded rule entries.
+ * effects:    allocates and frees a temporary 2 MiB HugePage rule table.
+ */
+static int ios_selftest_hardened_profile_table(void) {
+    static const char k_root[]    = "/private/var/mobile/Containers/Data/Application/app-hard";
+    static const char k_docs[]    = "/private/var/mobile/Containers/Data/Application/app-hard/Documents";
+    static const char k_valid[]   = "/private/var/mobile/Containers/Data/Application/app-hard/Documents/state.db";
+    static const char k_escape[]  = "/private/var/mobile/Containers/Data/Application/app-hard/Documents/../../etc/passwd";
+    static const char k_dblsl[]   = "/private/var/mobile/Containers/Data/Application/app-hard//Documents/state.db";
+    static const char k_sym[]     = "/private/var/mobile/Containers/Data/Application/app-hard/Documents/link@";
+    static const char k_sym_arr[] = "/private/var/mobile/Containers/Data/Application/app-hard/Documents/link->";
+    static const char k_nul[]     = "/private/var/mobile/Containers/Data/Application/app-hard/Documents/a\0b";
+    kira_ios_sb_profile_table_t tbl;
+    int8_t score = 0;
+    uint32_t host_mask = KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_FILES_USER_RO;
+    uint32_t req_mask  = KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_FILES_USER_RO;
+
+    /* Disallowed entitlement escalation beyond host mask must fail closed */
+    if (ios_sb_profile_table_init(&tbl, k_root, KIRA_HUGEPAGE_SIZE,
+                                  req_mask | KIRA_IOS_ENT_DEVICE_CAMERA,
+                                  host_mask, 0U) != KIRA_IOS_SB_ERR_DENIED) {
+        return -120;
+    }
+
+    if (ios_sb_profile_table_init(&tbl, k_root, KIRA_HUGEPAGE_SIZE,
+                                  req_mask, host_mask, 0U) != KIRA_IOS_SB_OK) {
+        return -121;
+    }
+    if (!kira_huge_truss_buf_valid(&tbl.backing, KIRA_HUGEPAGE_SIZE)) {
+        ios_sb_profile_table_destroy(&tbl);
+        return -122;
+    }
+
+    /* Grant read access only to Documents/ under APP_SANDBOX + FILES_USER_RO */
+    if (ios_sb_profile_table_add_rule(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                      KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_FILES_USER_RO,
+                                      true, 8U, k_docs, sizeof(k_docs) - 1U) != KIRA_IOS_SB_OK) {
+        ios_sb_profile_table_destroy(&tbl);
+        return -123;
+    }
+
+    /* Positive: valid container access succeeds with bounded INT8 score < 127 */
+    if (ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_valid, sizeof(k_valid) - 1U, &score) != KIRA_IOS_SB_OK ||
+        score < 0 || score >= (int8_t)KIRA_IOS_SB_SCORE_FAIL) {
+        ios_sb_profile_table_destroy(&tbl);
+        return -124;
+    }
+
+    /* Negative: default-deny ungranted op (FS_WRITE not granted) */
+    if (ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_WRITE,
+                                  k_valid, sizeof(k_valid) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED) {
+        ios_sb_profile_table_destroy(&tbl);
+        return -125;
+    }
+
+    /* Negative: '..', '//', embedded NUL, and trailing symlink marker escapes rejected */
+    if (ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_escape, sizeof(k_escape) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_dblsl, sizeof(k_dblsl) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_nul, sizeof(k_nul) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_sym, sizeof(k_sym) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_sym_arr, sizeof(k_sym_arr) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED) {
+        ios_sb_profile_table_destroy(&tbl);
+        return -126;
+    }
+
+    /* INT8 guard fail-closed once anomaly threshold is reached (score == 127) */
+    if (score != (int8_t)KIRA_IOS_SB_SCORE_FAIL ||
+        ios_sb_profile_table_eval(&tbl, KIRA_IOS_PROF_OP_FS_READ,
+                                  k_valid, sizeof(k_valid) - 1U, &score) != KIRA_IOS_SB_ERR_DENIED ||
+        score != (int8_t)KIRA_IOS_SB_SCORE_FAIL) {
+        ios_sb_profile_table_destroy(&tbl);
+        return -127;
+    }
+
+    ios_sb_profile_table_destroy(&tbl);
+    if (tbl.backing.ptr != NULL || tbl.rules != NULL || tbl.count != 0U) {
+        return -128;
     }
     return KIRA_IOS_SB_OK;
 }
