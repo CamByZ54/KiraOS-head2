@@ -2193,7 +2193,10 @@ int kira_abins_cap_bind_huge(kira_abins_cap_buf_t *cap,
         return KIRA_ABINS_ERR_INVAL;
     }
 
-    uint64_t next_gen = (cap->magic == KIRA_ABINS_CAP_BUF_MAGIC) ? (cap->generation + 1ULL) : 1ULL;
+    uint64_t next_gen = 1ULL;
+    if (cap->magic == KIRA_ABINS_CAP_BUF_MAGIC && cap->generation != UINT64_MAX) {
+        next_gen = cap->generation + 1ULL;
+    }
     memset(cap, 0, sizeof(*cap));
     cap->magic = KIRA_ABINS_CAP_BUF_MAGIC;
     cap->base_addr = (uintptr_t)buf->ptr;

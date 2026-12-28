@@ -1177,8 +1177,15 @@ static void parse_scm_rights_cmsg(struct msghdr *msg,
                                   size_t out_cap,
                                   size_t *out_total_fds,
                                   int *out_bad_cmsg) {
+    if (out_total_fds == NULL || out_bad_cmsg == NULL) {
+        return;
+    }
     *out_total_fds = 0U;
     *out_bad_cmsg = 0;
+    if (out_cap > 0U && out_fds == NULL) {
+        *out_bad_cmsg = 1;
+        return;
+    }
     for (size_t i = 0U; i < out_cap; i++) {
         out_fds[i] = -1;
     }

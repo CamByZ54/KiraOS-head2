@@ -1420,7 +1420,8 @@ static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t le
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
     if (map_off != 0U &&
-        (map_off < KIRA_DEX_HEADER_SIZE || map_off >= file_size || (map_off & 3U) != 0U)) {
+        (map_off < KIRA_DEX_HEADER_SIZE || map_off > file_size ||
+         file_size - map_off < 4U || (map_off & 3U) != 0U)) {
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
     if (!art16_dex_table_bounds_ok(file_size, str_ids_sz, str_ids_off, KIRA_DEX_STR_ID_SIZE) ||
@@ -2686,9 +2687,10 @@ int kira_art16_layer3_selftest(void) {
  *   requires:   elf != NULL, len >= KIRA_ELF64_HDR_SIZE; out_exec_loads may be NULL.
  *   ensures:    verifies ELF64 LE magic, phdr table bounds, file-backed PT_LOAD
  *               bounds (p_offset + p_filesz <= len), 16 KiB p_align power-of-two
- *               and congruence, W^X on PT_LOAD and PT_GNU_STACK, user VA bounds,
- *               and at least one executable PT_LOAD segment for launch readiness.
- *   terminates: O(phnum), bounded by KIRA_ART16_MAX_PHNUM.
+ *               and congruence, cross-segment 16 KiB non-overlap, W^X on PT_LOAD
+ *               and PT_GNU_STACK, user VA bounds, and at least one executable
+ *               PT_LOAD segment for launch readiness.
+ *   terminates: O(phnum^2), bounded by KIRA_ART16_MAX_PHNUM.
  *   effects:    writes *out_exec_loads when non-NULL; 0 B .bss, 0 heap.
  */
 static kira_art16_status_t art16_check_elf64_exec_ready_16k(
@@ -2727,6 +2729,9 @@ static kira_art16_status_t art16_check_elf64_exec_ready_16k(
     uint32_t pt_load_count = 0U;
     uint32_t exec_loads = 0U;
     bool has_stack = false;
+    uint64_t load_starts[KIRA_ART16_MAX_PHNUM];
+    uint64_t load_ends[KIRA_ART16_MAX_PHNUM];
+    uint32_t load_range_count = 0U;
 
     for (uint16_t i = 0U; i < phnum; ++i) {
         const uint8_t *ph = elf + (size_t)phoff + (size_t)i * (size_t)phentsz;
@@ -2760,6 +2765,25 @@ static kira_art16_status_t art16_check_elf64_exec_ready_16k(
                 (p_offset & (uint64_t)KIRA_ART16_PAGE_MASK) !=
                     (p_vaddr & (uint64_t)KIRA_ART16_PAGE_MASK)) {
                 return KIRA_ART16_ERR_ALIGN_LOAD;
+            }
+            if (p_memsz > 0ULL) {
+                uint64_t raw_end = p_vaddr + p_memsz;
+                if (raw_end > UINT64_MAX - (uint64_t)KIRA_ART16_PAGE_MASK) {
+                    return KIRA_ART16_ERR_INVAL;
+                }
+                uint64_t va_start = p_vaddr & ~(uint64_t)KIRA_ART16_PAGE_MASK;
+                uint64_t va_end   = (raw_end + (uint64_t)KIRA_ART16_PAGE_MASK) &
+                                    ~(uint64_t)KIRA_ART16_PAGE_MASK;
+                for (uint32_t k = 0U; k < load_range_count; ++k) {
+                    if (va_start < load_ends[k] && load_starts[k] < va_end) {
+                        return KIRA_ART16_ERR_ALIGN_LOAD;
+                    }
+                }
+                if (load_range_count < KIRA_ART16_MAX_PHNUM) {
+                    load_starts[load_range_count] = va_start;
+                    load_ends[load_range_count]   = va_end;
+                    load_range_count++;
+                }
             }
             pt_load_count++;
             if ((p_flags & KIRA_PF_X) != 0U) {
@@ -2857,9 +2881,13 @@ static int8_t art16_page_gate_lsm_score_i8(const kira_art16_lsm_event_t *ev,
         score = art16_sat_add_score(score, 56);
     }
     if ((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) {
-        if (ev->addr == 0ULL ||
-            (ev->addr & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) {
+        if (ev->addr < (uint64_t)KIRA_ART16_PAGE_SIZE) {
             score = art16_sat_add_score(score, 48);
+        }
+        if (((ev->addr & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
+            ((ev->len & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
+            (ev->len == 0ULL)) {
+            score = art16_sat_add_score(score, 32);
         }
     }
     if (ev->is_untrusted_domain) {

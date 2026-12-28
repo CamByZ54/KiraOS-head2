@@ -3282,7 +3282,8 @@ static void kira_shimdb_unmap_file(kira_shimdb_mapped_file_t *mf) {
 /*
  * Contract: kira_shimdb_map_file_nofollow
  *   requires:   path != NULL && out != NULL. No 4 MiB size cap.
- *   ensures:    opens path with O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+ *   ensures:    rejects control bytes and '..' traversal segments, opens path with
+ *               O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
  *               (rejecting symlinks and non-blocking FIFO opens), verifies via
  *               fstat() that the fd is a regular file (S_ISREG) with non-zero
  *               size fitting in size_t and holding at least a minimal SDB/KSDB
@@ -3309,9 +3310,20 @@ static int kira_shimdb_map_file_nofollow(const char *path,
     if (path_len == 0u || path_len >= KIRA_SHIMDB_MAX_PATH_LEN) {
         return -1;
     }
-    for (size_t i = 0u; i < path_len; i++) {
-        if (is_ascii_ctrl(path[i])) {
+    const char *seg_start = path;
+    for (size_t i = 0u; i <= path_len; i++) {
+        char ch = (i < path_len) ? path[i] : '\0';
+        if (i < path_len && is_ascii_ctrl(ch)) {
             return -1;
+        }
+        if (i == path_len || ch == '/' || ch == '\\') {
+            size_t seg_len = (size_t)(&path[i] - seg_start);
+            if (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.') {
+                return -1;
+            }
+            if (i < path_len) {
+                seg_start = &path[i + 1u];
+            }
         }
     }
 

@@ -128,6 +128,9 @@ static void mb_sha256_init(mb_sha256_ctx_t *ctx) {
  *   effects:    updates *ctx.
  */
 static void mb_sha256_update(mb_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (len == 0u || data == NULL) {
+        return;
+    }
     ctx->total_len += (uint64_t)len;
     size_t off = 0;
     if (ctx->buf_len > 0) {
@@ -2339,6 +2342,9 @@ static int macho_inspect_slice(const uint8_t *s, uint64_t sz, uint32_t *cpu_out,
             *has_cs = true;
         }
         pos = next;
+    }
+    if (pos != cmds_end) {
+        return KIRA_BUNDLE_ERR_FORMAT;
     }
     return KIRA_BUNDLE_OK;
 }

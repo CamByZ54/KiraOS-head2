@@ -794,7 +794,7 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
     size_t dynstr_len = 1u;
     for (size_t i = 0; i < b->count; ++i) {
         const char *nm = b->names[final_order[i]];
-        if (nm[0] != '\0') {
+        if (nm && nm[0] != '\0') {
             size_t slen = strlen(nm) + 1u;
             if (slen > (size_t)UINT32_MAX - dynstr_len) {
                 kira_huge_free(&hashed_buf);
@@ -826,7 +826,7 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
         uint32_t orig = final_order[i];
         kira_elfsym_sym_t sym = b->syms[orig];
         const char *nm = b->names[orig];
-        if (nm[0] != '\0') {
+        if (nm && nm[0] != '\0') {
             size_t slen = strlen(nm) + 1u;
             sym.st_name = (uint32_t)str_cursor;
             memcpy(dynstr + str_cursor, nm, slen);
@@ -904,7 +904,7 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
 
     for (uint32_t sym_idx = 1u; sym_idx < nsyms; ++sym_idx) {
         const char *nm = b->names[final_order[sym_idx - 1u]];
-        if (nm[0] == '\0') {
+        if (!nm || nm[0] == '\0') {
             continue;
         }
         uint32_t h = kira_elfsym_sysv_hash(nm);

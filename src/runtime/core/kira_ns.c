@@ -2590,18 +2590,25 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
         return -saved_errno;
     }
 
+    struct stat orig_st;
+    if (fstat(new_root_fd, &orig_st) != 0) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        close(new_root_fd);
+        return -saved_errno;
+    }
+
     int old_rc = validate_put_old_nofollow(new_root_fd, put_old_rel);
     if (old_rc != 0) {
         close(new_root_fd);
         return old_rc;
     }
+    close(new_root_fd);
 
 #if defined(SYS_mount) && defined(SYS_pivot_root) && defined(SYS_umount2)
     errno = 0;
     if (syscall(SYS_mount, NULL, "/", NULL,
                 (unsigned long)(MS_REC | MS_PRIVATE), NULL) != 0) {
         int saved_errno = (errno != 0) ? errno : EPERM;
-        close(new_root_fd);
         return -saved_errno;
     }
 
@@ -2609,16 +2616,32 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     if (syscall(SYS_mount, canon_root, canon_root, NULL,
                 (unsigned long)(MS_BIND | MS_REC), NULL) != 0) {
         int saved_errno = (errno != 0) ? errno : EPERM;
-        close(new_root_fd);
         return -saved_errno;
     }
 
-    if (fchdir(new_root_fd) != 0) {
-        int saved_errno = (errno != 0) ? errno : EACCES;
-        close(new_root_fd);
+    errno = 0;
+    int bind_root_fd = open(canon_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (bind_root_fd < 0) {
+        int saved_errno = (errno != 0) ? errno : ENOTDIR;
         return -saved_errno;
     }
-    close(new_root_fd);
+    struct stat bind_st;
+    if (fstat(bind_root_fd, &bind_st) != 0) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        close(bind_root_fd);
+        return -saved_errno;
+    }
+    if (bind_st.st_dev != orig_st.st_dev || bind_st.st_ino != orig_st.st_ino) {
+        close(bind_root_fd);
+        return -ESTALE;
+    }
+
+    if (fchdir(bind_root_fd) != 0) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        close(bind_root_fd);
+        return -saved_errno;
+    }
+    close(bind_root_fd);
 
     errno = 0;
     if (syscall(SYS_pivot_root, ".", put_old_rel) != 0) {
@@ -2644,7 +2667,6 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     }
     return 0;
 #else
-    close(new_root_fd);
     return -ENOSYS;
 #endif
 }

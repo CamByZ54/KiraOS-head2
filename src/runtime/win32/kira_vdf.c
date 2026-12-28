@@ -463,6 +463,9 @@ static int node_add_child(vdf_arena_t *arena, kira_vdf_node_t *parent,
         if (new_cap < parent->child_cap) {
             return KIRA_VDF_ERR_NOMEM;
         }
+        if (new_cap >= 16U && new_cap > SIZE_MAX / 3U) {
+            return KIRA_VDF_ERR_NOMEM;
+        }
         size_t total_ptrs = (new_cap >= 16U) ? (new_cap * 3U) : new_cap;
         if (total_ptrs < new_cap ||
             total_ptrs > SIZE_MAX / sizeof(kira_vdf_node_t *)) {
@@ -577,11 +580,12 @@ void kira_vdf_free(kira_vdf_node_t *root) {
 /*
  * Contract: lexer_skip_ws_and_comments
  *   requires:   lex != NULL && lex->data != NULL.
- *   ensures:    advances lex->pos past ASCII whitespace and // line comments, never past lex->len.
+ *   ensures:    advances lex->pos past ASCII whitespace and // line comments, never past lex->len;
+ *               returns KIRA_VDF_ERR_SYNTAX if an embedded NUL byte appears in a comment.
  *   terminates: bounded by lex->len - lex->pos.
  *   effects:    mutates lex->pos.
  */
-static void lexer_skip_ws_and_comments(kira_vdf_lexer_t *lex) {
+static int lexer_skip_ws_and_comments(kira_vdf_lexer_t *lex) {
     while (lex->pos < lex->len) {
         unsigned char c = (unsigned char)lex->data[lex->pos];
         if (is_vdf_space(c)) {
@@ -592,12 +596,16 @@ static void lexer_skip_ws_and_comments(kira_vdf_lexer_t *lex) {
             lex->data[lex->pos + 1U] == '/') {
             lex->pos += 2U;
             while (lex->pos < lex->len && lex->data[lex->pos] != '\n') {
+                if (lex->data[lex->pos] == '\0') {
+                    return KIRA_VDF_ERR_SYNTAX;
+                }
                 lex->pos++;
             }
             continue;
         }
         break;
     }
+    return KIRA_VDF_OK;
 }
 
 /*
@@ -609,7 +617,10 @@ static void lexer_skip_ws_and_comments(kira_vdf_lexer_t *lex) {
  */
 static int lexer_next(kira_vdf_lexer_t *lex, kira_vdf_tok_type_t *out_type,
                       char *buf, size_t buf_cap, size_t *out_len) {
-    lexer_skip_ws_and_comments(lex);
+    int ws_rc = lexer_skip_ws_and_comments(lex);
+    if (ws_rc != KIRA_VDF_OK) {
+        return ws_rc;
+    }
 
     if (out_len) {
         *out_len = 0U;
@@ -677,6 +688,9 @@ static int lexer_next(kira_vdf_lexer_t *lex, kira_vdf_tok_type_t *out_type,
         }
         if (!closed) {
             return KIRA_VDF_ERR_SYNTAX;
+        }
+        if (!buf || buf_cap == 0U) {
+            return KIRA_VDF_ERR_LIMIT;
         }
         buf[w] = '\0';
         *out_type = TOK_STRING;

@@ -4086,47 +4086,37 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
 /*
  * Contract: reg_nt_path_has_traversal
  *   requires:   path may be NULL.
- *   ensures:    returns true iff path is NULL, empty, or contains a ".." path component.
+ *   ensures:    returns true iff path is NULL, empty, contains ASCII control chars,
+ *               or contains a ".." path component (delimited by '/' or '\\').
  *   terminates: O(strlen(path)).
  *   effects:    none (pure).
  */
 static bool reg_nt_path_has_traversal(const char *path) {
-    if (!path || path[0] == '\0') {
-        return true;
-    }
-    const char *p = path;
-    while (*p != '\0') {
-        while (*p == '/') {
-            p++;
-        }
-        if (*p == '\0') {
-            break;
-        }
-        const char *seg_start = p;
-        while (*p != '\0' && *p != '/') {
-            p++;
-        }
-        size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.') {
-            return true;
-        }
-    }
-    return false;
+    return !reg_is_safe_path(path);
 }
 
 /*
  * Contract: kira_nt_hive_persist_atomic
- *   requires:   buf != NULL && len > 0 && path != NULL (no ".." traversal).
- *   ensures:    writes buf[0..len) to a unique sibling temp file created with
+ *   requires:   buf != NULL && len > 0 && path != NULL (no ".." traversal or control chars).
+ *   ensures:    refuses pre-existing symlinks (including dangling) and non-regular files
+ *               via lstat(2), writes buf[0..len) to a unique sibling temp file created with
  *               O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC (mode 0600), flushes data via
  *               fdatasync (or fsync fallback), closes, atomically renames over path,
  *               and fsyncs parent directory. Unlinks temp file on failure.
  *   terminates: bounded by len write iterations + 64 unique-name attempts.
- *   effects:    filesystem write, fdatasync, rename, parent-dir fsync.
+ *   effects:    filesystem lstat, write, fdatasync, rename, parent-dir fsync.
  */
 static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const char *path) {
     if (!buf || len == 0u || reg_nt_path_has_traversal(path)) {
         return KIRA_REG_ERR_ARGS;
+    }
+    struct stat lst;
+    if (lstat(path, &lst) == 0) {
+        if (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)) {
+            return KIRA_REG_ERR_IO;
+        }
+    } else if (errno != ENOENT) {
+        return KIRA_REG_ERR_IO;
     }
     size_t path_len = strlen(path);
     if (path_len > SIZE_MAX - 64u) {

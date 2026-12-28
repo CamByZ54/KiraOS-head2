@@ -1719,7 +1719,7 @@ int kira_macho_parse(const uint8_t *buf,
 int kira_macho_parse_file(const char *path,
                           kira_macho_fat_index_t *out_idx,
                           kira_macho_slice_t *out_primary) {
-    if (!path || !out_idx) {
+    if (!path || path[0] == '\0' || !out_idx) {
         return KIRA_MACHO_ERR_ARGS;
     }
     memset(out_idx, 0, sizeof(*out_idx));
@@ -1727,7 +1727,7 @@ int kira_macho_parse_file(const char *path,
         memset(out_primary, 0, sizeof(*out_primary));
     }
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         return KIRA_MACHO_ERR_IO;
     }
@@ -3249,7 +3249,8 @@ static int kira_macho_apply_chained_fixups(const kira_macho_slice_t *slice,
 
             for (uint32_t step = 0U; step < KIRA_DYLD_CHAINED_MAX_CHAIN_STEPS; step++) {
                 if (!range_ok(cur_off, 8ULL, image_len) ||
-                    !range_ok(cur_off, 8ULL, page_end)) {
+                    !range_ok(cur_off, 8ULL, page_end) ||
+                    ranges_overlap(cur_off, 8ULL, cf_off, cf_sz)) {
                     return KIRA_MACHO_ERR_LINKEDIT;
                 }
                 uint64_t raw        = read_le64(image_buf + cur_off);

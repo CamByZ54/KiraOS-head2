@@ -626,6 +626,7 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
  *               program header, p_offset + p_filesz <= elf_sz when p_filesz > 0,
  *               PT_LOAD W^X, page-rounding overflow, and alignment invariants,
  *               at most one non-executable PT_GNU_STACK, at most one valid
+ *               non-executable non-WX PT_GNU_RELRO, at most one valid
  *               PT_PHDR not overlapping Ehdr, at most one valid PT_INTERP,
  *               and e_entry containment within a PT_LOAD segment when e_entry != 0.
  *   terminates: Always terminates in O(e_phnum + interp_len) time (e_phnum < 0xFFFF).
@@ -653,6 +654,7 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
     bool seen_interp = false;
     bool seen_gnu_stack = false;
     bool seen_phdr = false;
+    bool seen_gnu_relro = false;
     bool has_load = false;
     bool entry_covered = (ehdr.e_entry == 0ULL);
 
@@ -716,6 +718,21 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             seen_gnu_stack = true;
             if ((ph.p_flags & KIRA_ELR_PF_X) != 0U) {
                 return KIRA_ELR_ERR_EXEC_STACK;
+            }
+        } else if (ph.p_type == KIRA_ELR_PT_GNU_RELRO) {
+            if (seen_gnu_relro) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_gnu_relro = true;
+            if ((ph.p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
+                (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
+                return KIRA_ELR_ERR_WX;
+            }
+            if ((ph.p_flags & KIRA_ELR_PF_X) != 0U) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            if (ph.p_memsz == 0ULL || ph.p_filesz > ph.p_memsz) {
+                return KIRA_ELR_ERR_MALFORMED;
             }
         } else if (ph.p_type == KIRA_ELR_PT_INTERP) {
             if (seen_interp) {
@@ -824,7 +841,8 @@ int kira_elr_extract_interp(const uint8_t *elf_buf,
         if (ph.p_offset > UINT64_MAX - ph.p_filesz) {
             return KIRA_ELR_ERR_OVERFLOW;
         }
-        if (ph.p_filesz < 2ULL || ph.p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
+        if (ph.p_offset < (uint64_t)KIRA_ELR_ELF64_EHDR_SIZE ||
+            ph.p_filesz < 2ULL || ph.p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
             ph.p_filesz > ph.p_memsz) {
             return KIRA_ELR_ERR_MALFORMED;
         }
@@ -2649,6 +2667,10 @@ int kira_elr_plan_tls(const kira_elr_phdr_t *phdrs,
     if (phnum > KIRA_ELR_MAX_PHNUM) {
         return KIRA_ELR_ERR_TOO_MANY;
     }
+    if (phnum > (SIZE_MAX / sizeof(kira_elr_phdr_t)) ||
+        (uintptr_t)phdrs > UINTPTR_MAX - (uintptr_t)(phnum * sizeof(kira_elr_phdr_t))) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
 
     bool seen_tls = false;
     for (size_t i = 0U; i < phnum; ++i) {
@@ -2760,16 +2782,17 @@ int kira_elr_materialize_tls(const kira_elr_tls_plan_t *tls_plan,
         if (elf_buf == NULL) {
             return KIRA_ELR_ERR_ARGS;
         }
-        if (tls_plan->file_offset > UINT64_MAX - tls_plan->filesz) {
+        if ((uintptr_t)elf_buf > UINTPTR_MAX - (uintptr_t)elf_sz ||
+            tls_plan->file_offset > UINT64_MAX - tls_plan->filesz) {
             return KIRA_ELR_ERR_OVERFLOW;
         }
         if (tls_plan->file_offset > (uint64_t)elf_sz ||
             tls_plan->filesz > (uint64_t)elf_sz - tls_plan->file_offset) {
             return KIRA_ELR_ERR_BOUNDS;
         }
-        memcpy(slab_buf + (size_t)tls_plan->slab_offset,
-               elf_buf + (size_t)tls_plan->file_offset,
-               (size_t)tls_plan->filesz);
+        memmove(slab_buf + (size_t)tls_plan->slab_offset,
+                elf_buf + (size_t)tls_plan->file_offset,
+                (size_t)tls_plan->filesz);
     }
 
     uint64_t bss_len = tls_plan->memsz - tls_plan->filesz;
@@ -2812,6 +2835,10 @@ int kira_elr_plan_relro_seal(const kira_elr_phdr_t *phdrs,
     }
     if (phnum > KIRA_ELR_MAX_PHNUM) {
         return KIRA_ELR_ERR_TOO_MANY;
+    }
+    if (phnum > (SIZE_MAX / sizeof(kira_elr_phdr_t)) ||
+        (uintptr_t)phdrs > UINTPTR_MAX - (uintptr_t)(phnum * sizeof(kira_elr_phdr_t))) {
+        return KIRA_ELR_ERR_OVERFLOW;
     }
     if (plan->count == 0U || plan->count > KIRA_ELR_MAX_SEGMENTS) {
         return KIRA_ELR_ERR_ARGS;

@@ -234,16 +234,41 @@ static int8_t kira_dex_rss_pressure_int8(const kira_dex_info_t *info,
 
     /*
      * Compute floor(footprint * 126 / budget_bytes) without 64-bit overflow:
-     * split quotient and remainder when footprint could overflow * 126.
+     * use direct multiply-divide when safe, or MSB-to-LSB Horner reduction otherwise.
      */
     const uint64_t scale = (uint64_t)KIRA_DEX_PRESSURE_MAX_OK;
+    if (footprint == budget_bytes) {
+        return (int8_t)scale;
+    }
+
     uint64_t score = 0U;
     if (footprint <= UINT64_MAX / scale) {
         score = (footprint * scale) / budget_bytes;
     } else {
-        uint64_t q = footprint / budget_bytes;
-        uint64_t r = footprint % budget_bytes;
-        score = q * scale + (r * scale) / budget_bytes;
+        /*
+         * Exact overflow-free floor(footprint * 126 / budget_bytes) for
+         * footprint < budget_bytes via 7-step MSB-to-LSB Horner reduction.
+         */
+        uint64_t q = 0U;
+        uint64_t rem = 0U;
+        for (int bit = 6; bit >= 0; --bit) {
+            q <<= 1U;
+            if (rem >= budget_bytes - rem) {
+                rem -= (budget_bytes - rem);
+                q += 1U;
+            } else {
+                rem <<= 1U;
+            }
+            if (((scale >> (unsigned)bit) & 1U) != 0U) {
+                if (rem >= budget_bytes - footprint) {
+                    rem -= (budget_bytes - footprint);
+                    q += 1U;
+                } else {
+                    rem += footprint;
+                }
+            }
+        }
+        score = q;
     }
 
     if (score > scale) {

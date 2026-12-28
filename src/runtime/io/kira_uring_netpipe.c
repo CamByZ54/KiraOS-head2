@@ -2842,6 +2842,15 @@ static inline uint32_t kira_l3_mdl_next_gen(uint32_t prev) {
     return (next == 0u) ? 1u : next;
 }
 
+/*
+ * Contract: kira_l3_mdl_table_is_valid
+ *   requires:   true (tbl may be NULL or malformed).
+ *   ensures:    returns true iff tbl carries KIRA_L3_MDL_TABLE_MAGIC,
+ *               slot_count == KIRA_L3_MDL_SLOT_COUNT, non-zero 16-bit table_gen,
+ *               and a valid 2 MiB backing buffer in tbl->slots_buf.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
 static inline bool kira_l3_mdl_table_is_valid(const kira_l3_mdl_table_t *tbl) {
     if (tbl == NULL || tbl->magic != KIRA_L3_MDL_TABLE_MAGIC ||
         tbl->slot_count != KIRA_L3_MDL_SLOT_COUNT) {
@@ -2989,8 +2998,16 @@ static int kira_l3_mdl_probe_and_pin(kira_l3_mdl_table_t *tbl,
                 kira_l3_mdl_pack_sg(next_gen, access_flags, KIRA_L3_MDL_ST_PINNED),
                 memory_order_release);
             kira_l3_atomic_inc_sat_u32(&tbl->pinned_count);
-            atomic_fetch_add_explicit(&tbl->pinned_bytes, (uint64_t)len,
-                                      memory_order_relaxed);
+            uint64_t add_len = (uint64_t)len;
+            uint64_t pb = atomic_load_explicit(&tbl->pinned_bytes, memory_order_relaxed);
+            for (;;) {
+                uint64_t next = (pb > UINT64_MAX - add_len) ? UINT64_MAX : (pb + add_len);
+                if (atomic_compare_exchange_weak_explicit(
+                        &tbl->pinned_bytes, &pb, next,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    break;
+                }
+            }
             atomic_fetch_add_explicit(&tbl->pin_total, 1ULL, memory_order_relaxed);
             *out_token = kira_l3_mdl_pack_token(next_gen, idx, tgen);
             return KIRA_UNP_OK;

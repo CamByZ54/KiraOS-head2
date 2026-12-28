@@ -1346,10 +1346,13 @@ int kira_dyld_resolve_subcache_vm_arena(const kira_dyld_header_t *hdr,
                                        vm_addr, out_subcache_idx, out_rel_vm_offset);
 }
 
+static bool kira_dyld_path_has_traversal(const uint8_t *path, size_t len);
+
 /*
  * requires:   path != NULL, out_len != NULL.
  * ensures:    returns true iff path is non-empty, <= KIRA_DYLD_MAX_PATH_LEN,
- *             and contains no ASCII control characters (< 0x20 or 0x7F).
+ *             contains no ASCII control characters (< 0x20 or 0x7F),
+ *             and contains no ".." path traversal segment.
  * terminates: O(min(strlen(path), KIRA_DYLD_MAX_PATH_LEN + 1)).
  * effects:    writes *out_len.
  */
@@ -1370,6 +1373,9 @@ static bool validate_target_path(const char *path, size_t *out_len) {
         if (c < 0x20u || c == 0x7Fu) {
             return false;
         }
+    }
+    if (kira_dyld_path_has_traversal((const uint8_t *)path, plen)) {
+        return false;
     }
     *out_len = plen;
     return true;
@@ -1458,6 +1464,9 @@ int kira_dyld_find_image(const uint8_t *buf, size_t len,
             if (c < 0x20u || c == 0x7Fu) {
                 return KIRA_DYLD_ERR_BOUNDS;
             }
+        }
+        if (kira_dyld_path_has_traversal(path_ptr, path_len)) {
+            return KIRA_DYLD_ERR_BOUNDS;
         }
         if (path_len == target_len && memcmp(path_ptr, target_path, target_len) == 0) {
             *out_vm_addr = vm_addr;
@@ -1882,6 +1891,10 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
                         kira_dyld_free_index(out_index);
                         return KIRA_DYLD_ERR_BOUNDS;
                     }
+                }
+                if (kira_dyld_path_has_traversal(path_ptr, path_len)) {
+                    kira_dyld_free_index(out_index);
+                    return KIRA_DYLD_ERR_BOUNDS;
                 }
                 h = fnv1a_64(path_ptr, path_len);
                 last_path_off = path_off;
@@ -2453,6 +2466,10 @@ static int kira_dyld_validate_image_paths_strict(const uint8_t *buf, size_t len,
                 kira_huge_free(&arena);
                 return KIRA_DYLD_ERR_BOUNDS;
             }
+        }
+        if (kira_dyld_path_has_traversal(path_ptr, path_len)) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_BOUNDS;
         }
         entries[i].vm_addr     = vm_addr;
         entries[i].mod_time    = 0u;

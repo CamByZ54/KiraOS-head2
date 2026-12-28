@@ -1519,6 +1519,13 @@ static kira_aks_status_t aks_view_register_key_ns(aks_store_view_t *view,
         return KIRA_AKS_ERR_EXISTS;
     }
 
+    if (*view->next_handle == 0U) {
+        *view->next_handle = 1U;
+    }
+    if (*view->next_handle == UINT64_MAX) {
+        return KIRA_AKS_ERR_FULL;
+    }
+
     ssize_t free_slot = -1;
     for (size_t i = 0U; i < view->key_capacity; ++i) {
         if (!view->keys[i].in_use && view->keys[i].slot_state == KIRA_AKS_SLOT_EMPTY) {
@@ -1541,12 +1548,6 @@ static kira_aks_status_t aks_view_register_key_ns(aks_store_view_t *view,
     size_t alias_len = strnlen(alias, KIRA_AKS_MAX_ALIAS_LEN - 1U);
     memcpy(entry->alias, alias, alias_len);
     entry->alias[alias_len] = '\0';
-    if (*view->next_handle == 0U) {
-        *view->next_handle = 1U;
-    }
-    if (*view->next_handle == UINT64_MAX) {
-        return KIRA_AKS_ERR_FULL;
-    }
     entry->key_handle = (*view->next_handle)++;
     entry->created_at_sec = now_sec;
     uint32_t epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : 1U;
@@ -2078,7 +2079,9 @@ static kira_aks_status_t aks_view_export_key_blob(const aks_store_view_t *view,
     if (!aks_verify_key_blob_digest(view->root_attest_key, entry)) {
         return KIRA_AKS_ERR_DENIED;
     }
-    if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
+    if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_ACTIVE ||
+        entry->sealed_key_len == 0U ||
+        entry->sealed_key_len > KIRA_AKS_MAX_SEALED_KEY_LEN) {
         return KIRA_AKS_ERR_DENIED;
     }
 

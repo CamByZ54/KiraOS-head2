@@ -1370,6 +1370,12 @@ int kira_seccomp_arena_parse_and_compile(kira_seccomp_arena_t *arena,
     if (arena == NULL || arena->policy == NULL || policy_text == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
+    if (arena->buf.mapped_len > 0U &&
+        (arena->buf.ptr == NULL ||
+         arena->buf.mapped_len < sizeof(kira_seccomp_policy_t) ||
+         arena->policy != (const kira_seccomp_policy_t *)arena->buf.ptr)) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
     int rc = kira_seccomp_policy_parse(arena->policy, policy_text, err_line_out);
     if (rc != KIRA_SECCOMP_OK) {
         return rc;

@@ -2592,7 +2592,8 @@ static int kira_bbox_reply_arena_alloc(size_t min_bytes,
         return KIRA_BBOX_ERR_ARG;
     }
     size_t aligned = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
-    if (aligned == 0U || aligned > KIRA_BBOX_MAX_PARCEL_BYTES) {
+    if (aligned == 0U || aligned > KIRA_BBOX_MAX_PARCEL_BYTES ||
+        (size_t)seg_align > aligned) {
         return KIRA_BBOX_ERR_PARCEL_LIMIT;
     }
     if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, &out->buf) ||

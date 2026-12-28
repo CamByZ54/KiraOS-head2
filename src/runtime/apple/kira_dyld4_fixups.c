@@ -1927,10 +1927,14 @@ static int kira_dyld4_join_dir_rel(const char *dir, const char *rel,
     }
 
     need_slash = (dir[dir_len - 1U] != '/');
-    if (rel_len > KIRA_DYLD4_MAX_PATH - dir_len - (need_slash ? 1U : 0U)) {
-        return KIRA_DYLD4_ERR_BOUNDS;
+    {
+        size_t sep = need_slash ? 1U : 0U;
+        if (sep > KIRA_DYLD4_MAX_PATH - dir_len ||
+            rel_len > KIRA_DYLD4_MAX_PATH - dir_len - sep) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        total = dir_len + sep + rel_len;
     }
-    total = dir_len + (need_slash ? 1U : 0U) + rel_len;
     if (total + 1U > out_buf_sz) {
         return KIRA_DYLD4_ERR_BOUNDS;
     }
