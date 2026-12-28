@@ -768,6 +768,7 @@ int kira_gm_format_cpulist(uint64_t mask, char *buf, size_t buf_size) {
         }
 
         if (written < 0 || (size_t)written >= (buf_size - pos)) {
+            buf[0] = '\0';
             return KIRA_GM_ERR_TRUNCATED;
         }
         pos += (size_t)written;
@@ -813,6 +814,7 @@ int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) 
         (unsigned int)plan->cgroup_weight);
 
     if (written < 0 || (size_t)written >= buf_size) {
+        buf[0] = '\0';
         return KIRA_GM_ERR_TRUNCATED;
     }
     return KIRA_GM_OK;
@@ -940,11 +942,15 @@ static bool kira_gm_is_unpriv_errno(int err) {
 /*
  * Contract: kira_gm_read_sysfs_file
  *   requires:   path != NULL, path[0] != '\0', buf != NULL, buf_sz >= 2.
- *   ensures:    reads up to buf_sz - 1 bytes from regular file without following symlinks; NUL-terminates buf.
+ *   ensures:    reads up to buf_sz - 1 bytes from regular file without following symlinks;
+ *               rejects embedded NUL bytes and clears buf[0] on failure; NUL-terminates buf.
  *   terminates: bounded by buf_sz - 1 bytes (retries only on EINTR).
  *   effects:    read-only sysfs/procfs probe; mutates buf[0..buf_sz-1] only.
  */
 static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) {
+    if (buf != NULL && buf_sz > 0u) {
+        buf[0] = '\0';
+    }
     if (path == NULL || path[0] == '\0' || buf == NULL || buf_sz < 2u) {
         return false;
     }
@@ -968,6 +974,7 @@ static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) 
                 continue;
             }
             close(fd);
+            buf[0] = '\0';
             return false;
         }
         if (n == 0) {
@@ -976,8 +983,12 @@ static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) 
         total += (size_t)n;
     }
     close(fd);
+    if (total == 0u || memchr(buf, '\0', total) != NULL) {
+        buf[0] = '\0';
+        return false;
+    }
     buf[total] = '\0';
-    return total > 0u;
+    return true;
 }
 
 /*
@@ -1382,7 +1393,8 @@ static int kira_gm_pidfd_open(pid_t pid) {
  * Contract: kira_gm_read_sysfs_file_at
  *   requires:   dir_fd >= 0, name != NULL, name[0] != '\0', buf != NULL, buf_sz >= 2.
  *   ensures:    reads up to buf_sz - 1 bytes from regular file dir_fd/name without following symlinks;
- *               rejects '/', '.', and '..' path components and NUL-terminates buf.
+ *               rejects '/', '.', and '..' path components, rejects embedded NUL bytes,
+ *               clears buf[0] on failure, and NUL-terminates buf.
  *   terminates: bounded by buf_sz - 1 bytes (retries only on EINTR).
  *   effects:    read-only sysfs/cgroup probe; mutates buf[0..buf_sz-1] only.
  */
@@ -1390,6 +1402,9 @@ static bool kira_gm_read_sysfs_file_at(int dir_fd,
                                        const char *name,
                                        char *buf,
                                        size_t buf_sz) {
+    if (buf != NULL && buf_sz > 0u) {
+        buf[0] = '\0';
+    }
     if (dir_fd < 0 || name == NULL || name[0] == '\0' || buf == NULL || buf_sz < 2u ||
         strcmp(name, ".") == 0 || strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
         return false;
@@ -1414,6 +1429,7 @@ static bool kira_gm_read_sysfs_file_at(int dir_fd,
                 continue;
             }
             (void)close(fd);
+            buf[0] = '\0';
             return false;
         }
         if (n == 0) {
@@ -1422,8 +1438,12 @@ static bool kira_gm_read_sysfs_file_at(int dir_fd,
         total += (size_t)n;
     }
     (void)close(fd);
+    if (total == 0u || memchr(buf, '\0', total) != NULL) {
+        buf[0] = '\0';
+        return false;
+    }
     buf[total] = '\0';
-    return total > 0u;
+    return true;
 }
 
 /*

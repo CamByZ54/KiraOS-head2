@@ -3427,7 +3427,8 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         if (qst != KIRA_VKSYNC_OK) {
                             { ws_ret_st = qst; goto compile_out; }
                         }
-                        if (sig->value <= cur_val) {
+                        if (sig->value <= cur_val ||
+                            sig->value <= sem_pool->slots[sig->sem_id].materialized_value) {
                             { ws_ret_st = KIRA_VKSYNC_ERR_NON_MONOTONIC; goto compile_out; }
                         }
                     }
@@ -4356,6 +4357,9 @@ static kira_vksync_status_t vksync_barrier_arena_append(
     if (arena == NULL || b == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
+    if (arena->total_recs == UINT64_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
     const int8_t cost = vksync_barrier_cost_i8(b, src_q, dst_q);
     if (cost == 127) {
         return KIRA_VKSYNC_ERR_INVALID_STAGE;
@@ -4501,6 +4505,9 @@ static kira_vksync_status_t vksync_digest_ring_push(vksync_digest_ring_t *ring,
     if (ring == NULL || queue_id >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
         cost_i8 < 0 || cost_i8 >= 127) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (ring->next_seq == UINT64_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
     }
     const uint32_t slot = ring->write_idx & KIRA_VKSYNC_DIGEST_RING_MASK;
     vksync_digest_entry_t *e = &ring->entries[slot];
@@ -5794,7 +5801,8 @@ static kira_vksync_status_t kira_vksync_disp_create(
     slot->sem_id = linked_sem_id;
     slot->signal_state = (kind == KIRA_VKSYNC_DISP_MUTANT) ? 1ULL : initial_state;
     slot->poison_status = (int32_t)KIRA_VKSYNC_OK;
-    slot->base_prio_i8 = (base_prio_i8 < 0) ? (int8_t)0 : base_prio_i8;
+    slot->base_prio_i8 = (base_prio_i8 < 0) ? (int8_t)0
+                         : ((base_prio_i8 > 126) ? (int8_t)126 : base_prio_i8);
     slot->eff_prio_i8 = slot->base_prio_i8;
     slot->active = 1u;
     slot->guard_i8 = vksync_disp_compute_guard_i8(
@@ -6822,8 +6830,12 @@ static kira_vksync_status_t kira_vksync_tlbatch_arena_push(
         arena->buf.ptr == NULL || arena->capacity == 0u) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
-    if (arena->pressure_i8 == KIRA_VKSYNC_TLBATCH_GUARD_FAIL) {
+    if (arena->pressure_i8 < 0 || arena->pressure_i8 >= KIRA_VKSYNC_TLBATCH_GUARD_FAIL) {
         return KIRA_VKSYNC_ERR_POISONED;
+    }
+    if (arena->count > arena->capacity) {
+        arena->pressure_i8 = KIRA_VKSYNC_TLBATCH_GUARD_FAIL;
+        return KIRA_VKSYNC_ERR_CAPACITY;
     }
     if (entry->signal_value < entry->wait_value) {
         arena->pressure_i8 = KIRA_VKSYNC_TLBATCH_GUARD_FAIL;

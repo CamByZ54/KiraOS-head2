@@ -1948,6 +1948,12 @@ kira_vkpipe_status_t kira_vkpipe_slab_get(
         *out_stage_mask = entry->stage_mask;
     }
     if (entry->blob_size > 0u && entry->blob == NULL) {
+        if (out_size != NULL) {
+            *out_size = 0u;
+        }
+        if (out_stage_mask != NULL) {
+            *out_stage_mask = 0u;
+        }
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
     if (entry->blob_size > 0u && (out_buf == NULL || out_cap < entry->blob_size)) {
@@ -2310,6 +2316,7 @@ static kira_vkpipe_status_t kira_vkpipe_slab_deserialize_impl(
     size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
     if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
         !kira_vkpipe_slab_list_healthy(staging.slab_head) ||
+        kira_vkpipe_slab_health_i8(staging.slab_head) >= 127 ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -2720,6 +2727,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize_v3(
     size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
     if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
         !kira_vkpipe_slab_list_healthy(staging.slab_head) ||
+        kira_vkpipe_slab_health_i8(staging.slab_head) >= 127 ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -3114,6 +3122,12 @@ kira_vkpipe_status_t kira_vkpipe_get(
     }
 
     if (entry->blob_size > 0u && entry->blob == NULL) {
+        if (out_size != NULL) {
+            *out_size = 0u;
+        }
+        if (out_stage_mask != NULL) {
+            *out_stage_mask = 0u;
+        }
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
 
@@ -3559,6 +3573,7 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
     size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_entry_t *);
     if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
         !kira_vkpipe_slab_list_healthy(staging.slab_head) ||
+        kira_vkpipe_slab_health_i8(staging.slab_head) >= 127 ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -4525,6 +4540,12 @@ kira_vkpipe_status_t kira_vkpipe_shard_get(
     size_t out_cap,
     size_t *out_size,
     uint32_t *out_stage_mask) {
+    if (out_size != NULL) {
+        *out_size = 0u;
+    }
+    if (out_stage_mask != NULL) {
+        *out_stage_mask = 0u;
+    }
     if (table == NULL || table->initialized == 0u ||
         table->shards == NULL || key_sha256 == NULL) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;

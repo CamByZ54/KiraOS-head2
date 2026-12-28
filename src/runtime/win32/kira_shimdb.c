@@ -2043,10 +2043,11 @@ static uint32_t sdb_map_shim_name(const char *shim_name) {
  *               out_bits_len != NULL; out_index_flags optional.
  *   ensures:    scans TAG_INDEXES for a TAG_INDEX targeting (TAG_EXE, TAG_NAME)
  *               and outputs its TAG_INDEX_BITS payload span (and optional
- *               TAG_INDEX_FLAGS); returns 1 iff found with non-empty 12-byte
- *               record alignment, 0 if absent, or -1 (fail-closed) on NULL,
- *               wrapping/invalid range, malformed tags, duplicate or wrongly
- *               sized index metadata tags, node-count overflow, or
+ *               TAG_INDEX_FLAGS); returns 1 iff found once with non-empty
+ *               12-byte record alignment, 0 if absent, or -1 (fail-closed) on
+ *               NULL, wrapping/invalid range, malformed tags, duplicate or
+ *               wrongly sized index metadata tags, duplicate/conflicting
+ *               (TAG_EXE, TAG_NAME) indexes, node-count overflow, or
  *               misaligned/empty TAG_INDEX_BITS for (TAG_EXE, TAG_NAME).
  *   terminates: bounded by min((indexes_end - indexes_off) / 2, KIRA_SDB_MAX_TAG_NODES) steps.
  *   effects:    mutates *out_bits_off, *out_bits_len (and optional *out_index_flags) on return 1 only; zeros *out_index_flags if non-NULL on entry.
@@ -2062,6 +2063,10 @@ static int sdb_find_exe_index_info(const uint8_t *raw, size_t indexes_off,
     if (out_index_flags) {
         *out_index_flags = 0u;
     }
+    bool found_exe_idx = false;
+    size_t found_bits_off = 0u;
+    size_t found_bits_len = 0u;
+    uint32_t found_idx_flags = 0u;
     size_t pos = indexes_off;
     size_t node_count = 0u;
     while (pos < indexes_end) {
@@ -2125,19 +2130,25 @@ static int sdb_find_exe_index_info(const uint8_t *raw, size_t indexes_off,
             }
             if (has_tag && has_key &&
                 idx_tag == KIRA_SDB_TAG_EXE && idx_key == KIRA_SDB_TAG_NAME) {
-                if (!has_bits || bits_len == 0u ||
+                if (found_exe_idx || !has_bits || bits_len == 0u ||
                     (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u) {
                     return -1;
                 }
-                *out_bits_off = bits_off;
-                *out_bits_len = bits_len;
-                if (out_index_flags) {
-                    *out_index_flags = idx_flags;
-                }
-                return 1;
+                found_exe_idx = true;
+                found_bits_off = bits_off;
+                found_bits_len = bits_len;
+                found_idx_flags = idx_flags;
             }
         }
         pos = next_off;
+    }
+    if (found_exe_idx) {
+        *out_bits_off = found_bits_off;
+        *out_bits_len = found_bits_len;
+        if (out_index_flags) {
+            *out_index_flags = found_idx_flags;
+        }
+        return 1;
     }
     return 0;
 }
@@ -2758,7 +2769,9 @@ static int sdb_lookup_via_index_bits_key_ex(const uint8_t *raw, size_t bits_off,
     if (!raw || !base || !out || bits_len == 0u ||
         (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
         bits_off > SIZE_MAX - bits_len ||
-        db_off > db_end || strtab_off > strtab_end || key64 == 0ULL) {
+        db_off > db_end || strtab_off > strtab_end || key64 == 0ULL ||
+        (db_end > 0u && !kira_huge_truss_range_valid(raw, db_end)) ||
+        (strtab_end > 0u && !kira_huge_truss_range_valid(raw, strtab_end))) {
         return -1;
     }
     if (blob_anom < 0 || blob_anom >= 64) {
@@ -2797,17 +2810,27 @@ static int sdb_lookup_via_index_bits_key_ex(const uint8_t *raw, size_t bits_off,
 
     size_t idx = lo;
     uint32_t scanned = 0u;
+    uint32_t seen_offs[KIRA_SHIMDB_MAX_COLLISION_SCAN];
     for (; idx < entry_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
          idx++, scanned++) {
         const uint8_t *rec = raw + bits_off + idx * KIRA_SDB_INDEX_REC_BYTES;
         uint64_t rk = sdb_read_u64_le(rec);
-        if (rk != key64) {
+        if (rk < key64) {
+            return -1;
+        }
+        if (rk > key64) {
             break;
         }
         if (unique_key && scanned > 0u) {
             return -1;
         }
         uint32_t exe_off32 = sdb_read_u32_le(rec + 8u);
+        for (uint32_t s = 0u; s < scanned; s++) {
+            if (seen_offs[s] == exe_off32) {
+                return -1;
+            }
+        }
+        seen_offs[scanned] = exe_off32;
         size_t exe_off = (size_t)exe_off32;
         uint32_t exe_proof = 0u;
         if ((uint64_t)exe_off32 != (uint64_t)exe_off ||
@@ -3628,13 +3651,18 @@ int kira_shimdb_step_ver_lie(kira_shim_ver_lie_t *lie,
 
 /*
  * Contract: shimdb_risk_dot_scalar
- *   requires:   feat != NULL && weight != NULL, each 32 bytes.
- *   ensures:    returns exact 0-float INT32 sum of (uint8_t)feat[i] * (int8_t)weight[i].
+ *   requires:   feat and weight each point to 32 readable bytes when non-NULL.
+ *   ensures:    returns 0 (fail-closed) if feat == NULL or weight == NULL;
+ *               otherwise returns exact 0-float INT32 sum of
+ *               (uint8_t)feat[i] * (int8_t)weight[i].
  *   terminates: fixed 32 iterations.
  *   effects:    none (pure, zero float, zero BSS).
  */
 static int32_t shimdb_risk_dot_scalar(const uint8_t feat[32],
                                       const int8_t weight[32]) {
+    if (!feat || !weight) {
+        return 0;
+    }
     int32_t sum = 0;
     for (size_t i = 0u; i < 32u; i++) {
         sum += (int32_t)feat[i] * (int32_t)weight[i];
@@ -3645,11 +3673,13 @@ static int32_t shimdb_risk_dot_scalar(const uint8_t feat[32],
 #if defined(KIRA_SHIMDB_STATIC_AVX2) || defined(KIRA_SHIMDB_RUNTIME_AVX2)
 /*
  * Contract: shimdb_risk_dot_avx2
- *   requires:   feat != NULL && weight != NULL (32 bytes); CPU supports AVX2.
- *   ensures:    returns exact 0-float INT32 dot product via widening
+ *   requires:   feat and weight each point to 32 readable bytes when non-NULL;
+ *               CPU supports AVX2.
+ *   ensures:    returns 0 (fail-closed) if feat == NULL or weight == NULL;
+ *               otherwise returns exact 0-float INT32 dot product via widening
  *               _mm256_cvtepu8_epi16 / _mm256_cvtepi8_epi16 and
- *               _mm256_madd_epi16 (zero int16 saturation), matching
- *               shimdb_risk_dot_scalar over all uint8_t[32] x int8_t[32].
+ *               _mm256_madd_epi16 (zero int16 saturation, zero int32 overflow),
+ *               matching shimdb_risk_dot_scalar over all uint8_t[32] x int8_t[32].
  *   terminates: O(1) fixed 256-bit lane reduction.
  *   effects:    none (pure, zero float, zero BSS).
  */
@@ -3658,6 +3688,9 @@ __attribute__((target("avx2")))
 #endif
 static int32_t shimdb_risk_dot_avx2(const uint8_t feat[32],
                                     const int8_t weight[32]) {
+    if (!feat || !weight) {
+        return 0;
+    }
     __m128i f_lo = _mm_loadu_si128((const __m128i *)(const void *)feat);
     __m128i f_hi = _mm_loadu_si128((const __m128i *)(const void *)(feat + 16u));
     __m128i w_lo = _mm_loadu_si128((const __m128i *)(const void *)weight);
@@ -3717,15 +3750,19 @@ static bool shimdb_cpu_has_avx2_safe(void) {
 
 /*
  * Contract: shimdb_risk_dot_i8
- *   requires:   feat != NULL && weight != NULL, each 32 bytes.
- *   ensures:    dispatches AVX2 exact widening dot product when statically
- *               enabled or CPUID+XGETBV-verified at runtime; otherwise safe
- *               scalar fallback. Exact parity across all uint8_t[32] x int8_t[32].
+ *   requires:   feat and weight each point to 32 readable bytes when non-NULL.
+ *   ensures:    returns 0 (fail-closed) if feat == NULL or weight == NULL;
+ *               otherwise dispatches AVX2 exact widening dot product when
+ *               statically enabled or CPUID+XGETBV(0)-verified at runtime, or
+ *               safe scalar fallback. Exact parity across uint8_t[32] x int8_t[32].
  *   terminates: O(1) bounded 32-lane dot product.
  *   effects:    none (pure, zero float, zero BSS).
  */
 static int32_t shimdb_risk_dot_i8(const uint8_t feat[32],
                                   const int8_t weight[32]) {
+    if (!feat || !weight) {
+        return 0;
+    }
 #if defined(KIRA_SHIMDB_STATIC_AVX2)
     return shimdb_risk_dot_avx2(feat, weight);
 #else
@@ -3929,8 +3966,9 @@ static int8_t sdb_match_set_risk_score_i8(const kira_sdb_match_set_t *ms,
  *   requires:   ms != NULL, plan != NULL, ev != NULL, layers != NULL.
  *   ensures:    merges one matched TAG_EXE into *ms enforcing MATCH_NORMAL,
  *               MATCH_EXCLUSIVE (clears prior non-exclusive entries), and
- *               MATCH_ADDITIVE semantics.
- *   terminates: bounded by KIRA_SDB_MAX_LAYERS.
+ *               MATCH_ADDITIVE semantics; skips duplicate non-exclusive
+ *               exe_off entries so flags_hash cannot XOR-cancel.
+ *   terminates: bounded by KIRA_SDB_MAX_EXES + KIRA_SDB_MAX_LAYERS.
  *   effects:    mutates *ms only.
  */
 static void sdb_match_set_apply_exe(kira_sdb_match_set_t *ms,
@@ -3954,9 +3992,16 @@ static void sdb_match_set_apply_exe(kira_sdb_match_set_t *ms,
         ms->combined_flags_hash = 0ULL;
         ms->truncated = 0u;
         ms->match_mode = KIRA_SDB_MATCH_EXCLUSIVE;
-    } else if (exe_mode == KIRA_SDB_MATCH_ADDITIVE &&
-               ms->match_mode != KIRA_SDB_MATCH_EXCLUSIVE) {
-        ms->match_mode = KIRA_SDB_MATCH_ADDITIVE;
+    } else {
+        for (uint8_t i = 0u; i < ms->exe_count; i++) {
+            if (ms->exe_offsets[i] == exe_off) {
+                return;
+            }
+        }
+        if (exe_mode == KIRA_SDB_MATCH_ADDITIVE &&
+            ms->match_mode != KIRA_SDB_MATCH_EXCLUSIVE) {
+            ms->match_mode = KIRA_SDB_MATCH_ADDITIVE;
+        }
     }
 
     if (ms->exe_count < KIRA_SDB_MAX_EXES) {
@@ -3985,9 +4030,11 @@ static void sdb_match_set_apply_exe(kira_sdb_match_set_t *ms,
 /*
  * Contract: sdb_match_set_eval_index_key
  *   requires:   raw != NULL, ms != NULL, base != NULL, key64 != 0.
- *   ensures:    binary-searches TAG_INDEX_BITS for key64, enforces
- *               KIRA_SDB_INDEX_FLAG_UNIQUE_KEY (rejects duplicate keys when
- *               set), evaluates matching TAG_EXE candidates through unified
+ *   ensures:    validates index/database/strtab ranges, binary-searches
+ *               TAG_INDEX_BITS for key64, enforces
+ *               KIRA_SDB_INDEX_FLAG_UNIQUE_KEY and rejects unsorted keys or
+ *               duplicate exe_off records for the same key64, evaluates
+ *               matching TAG_EXE candidates through unified
  *               sdb_eval_exe_record_ex(), and returns 1 if an EXCLUSIVE match
  *               terminated collection, 0 on success, or -1 (fail-closed).
  *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
@@ -4006,7 +4053,9 @@ static int sdb_match_set_eval_index_key(const uint8_t *raw, size_t bits_off,
         (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
         bits_off > SIZE_MAX - bits_len ||
         db_off > db_end || strtab_off > strtab_end || key64 == 0ULL ||
-        blob_anom < 0 || blob_anom >= 64) {
+        blob_anom < 0 || blob_anom >= 64 ||
+        (db_end > 0u && !kira_huge_truss_range_valid(raw, db_end)) ||
+        (strtab_end > 0u && !kira_huge_truss_range_valid(raw, strtab_end))) {
         return -1;
     }
     uint32_t table_proof = 0u;
@@ -4036,18 +4085,28 @@ static int sdb_match_set_eval_index_key(const uint8_t *raw, size_t bits_off,
     }
 
     uint32_t scanned = 0u;
+    uint32_t seen_offs[KIRA_SHIMDB_MAX_COLLISION_SCAN];
     size_t idx = lo;
     for (; idx < entry_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
          idx++, scanned++) {
         const uint8_t *rec = raw + bits_off + idx * KIRA_SDB_INDEX_REC_BYTES;
         uint64_t rk = sdb_read_u64_le(rec);
-        if (rk != key64) {
+        if (rk < key64) {
+            return -1;
+        }
+        if (rk > key64) {
             break;
         }
         if (unique_key && scanned > 0u) {
             return -1;
         }
         uint32_t exe_off32 = sdb_read_u32_le(rec + 8u);
+        for (uint32_t s = 0u; s < scanned; s++) {
+            if (seen_offs[s] == exe_off32) {
+                return -1;
+            }
+        }
+        seen_offs[scanned] = exe_off32;
         size_t exe_off = (size_t)exe_off32;
         uint32_t exe_proof = 0u;
         if ((uint64_t)exe_off32 != (uint64_t)exe_off ||

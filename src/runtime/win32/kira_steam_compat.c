@@ -2720,9 +2720,12 @@ cleanup:
 
 /*
  * Contract: kira_steam_score_launch_guard_i8
- *   requires:   verdict != NULL.
- *   ensures:    computes 0-float INT8 Q7 launch risk score in [0, 127]
- *               (0 = hardened & ready, >= 64 = degraded/throttled, 127 = fail-closed block).
+ *   requires:   verdict != NULL (fail-closed otherwise).
+ *   ensures:    computes 0-float INT8 Q7 launch risk score in [0, 126] on allow
+ *               (0 = hardened & ready, >= 64 = degraded/throttled), or strictly
+ *               127 on fail-closed reject (NULL verdict, launchable != 1,
+ *               invalid needs_ntsync outside {0, 1}, unhardened prefix, or
+ *               out-of-range/cutoff temperature).
  *   terminates: O(1).
  *   effects:    none (pure).
  */
@@ -2730,7 +2733,9 @@ int8_t kira_steam_score_launch_guard_i8(const kira_compat_verdict_t *verdict,
                                         int32_t temp_mc,
                                         bool prefix_hardened,
                                         bool has_futex_waitv) {
-    if (verdict == NULL || verdict->launchable == 0 || !prefix_hardened ||
+    if (verdict == NULL || verdict->launchable != 1 ||
+        (verdict->needs_ntsync != 0 && verdict->needs_ntsync != 1) ||
+        !prefix_hardened ||
         temp_mc < KIRA_STEAM_TEMP_MIN_MC || temp_mc > KIRA_STEAM_TEMP_MAX_MC ||
         temp_mc >= KIRA_STEAM_TEMP_CUTOFF_MC) {
         return (int8_t)127;
@@ -2747,8 +2752,8 @@ int8_t kira_steam_score_launch_guard_i8(const kira_compat_verdict_t *verdict,
     if (score < 0) {
         return (int8_t)0;
     }
-    if (score > 127) {
-        return (int8_t)127;
+    if (score > 126) {
+        return (int8_t)126;
     }
     return (int8_t)score;
 }
@@ -4369,6 +4374,10 @@ static int kira_nt_port_and_token_gate_l3(const kira_nt_token_l3_t *token,
         }
         if (ace->ace_type == KIRA_NT_ACE_ALLOW) {
             pass1_granted |= overlap;
+        } else {
+            out_audit->status = KIRA_NT_GATE_ERR_ARGS;
+            out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)ace->ace_type);
+            return KIRA_NT_GATE_ERR_ARGS;
         }
     }
 
@@ -4409,6 +4418,10 @@ static int kira_nt_port_and_token_gate_l3(const kira_nt_token_l3_t *token,
             }
             if (ace->ace_type == KIRA_NT_ACE_ALLOW) {
                 pass2_granted |= overlap;
+            } else {
+                out_audit->status = KIRA_NT_GATE_ERR_ARGS;
+                out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)ace->ace_type);
+                return KIRA_NT_GATE_ERR_ARGS;
             }
         }
     }
@@ -4822,8 +4835,8 @@ static uint8_t kira_prefix_devmap_audit_dir(int parent_fd,
                 status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
                 break;
             }
-        } else if (S_ISDIR(est.st_mode)) {
-            /* Subdirectory inside dosdevices/ is disallowed (no shadow dirs). */
+        } else if (!S_ISREG(est.st_mode)) {
+            /* Directories, FIFOs, sockets, and device nodes inside dosdevices/ are disallowed. */
             audit->rejected_entries++;
             status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
             break;
@@ -5372,11 +5385,16 @@ int kira_steam_l3_guard_selftest(void) {
         char link_c[KIRA_STEAM_MAX_PATH];
         char link_d[KIRA_STEAM_MAX_PATH];
         char link_z[KIRA_STEAM_MAX_PATH];
-        if (snprintf(dos_dir, sizeof(dos_dir), "%s/dosdevices", pfx_dir) <= 0 ||
-            snprintf(drive_c, sizeof(drive_c), "%s/drive_c", pfx_dir) <= 0 ||
-            snprintf(link_c, sizeof(link_c), "%s/dosdevices/c:", pfx_dir) <= 0 ||
-            snprintf(link_d, sizeof(link_d), "%s/dosdevices/d:", pfx_dir) <= 0 ||
-            snprintf(link_z, sizeof(link_z), "%s/dosdevices/z:", pfx_dir) <= 0) {
+        int n_dos = snprintf(dos_dir, sizeof(dos_dir), "%s/dosdevices", pfx_dir);
+        int n_dc  = snprintf(drive_c, sizeof(drive_c), "%s/drive_c", pfx_dir);
+        int n_lc  = snprintf(link_c, sizeof(link_c), "%s/dosdevices/c:", pfx_dir);
+        int n_ld  = snprintf(link_d, sizeof(link_d), "%s/dosdevices/d:", pfx_dir);
+        int n_lz  = snprintf(link_z, sizeof(link_z), "%s/dosdevices/z:", pfx_dir);
+        if (n_dos <= 0 || (size_t)n_dos >= sizeof(dos_dir) ||
+            n_dc <= 0 || (size_t)n_dc >= sizeof(drive_c) ||
+            n_lc <= 0 || (size_t)n_lc >= sizeof(link_c) ||
+            n_ld <= 0 || (size_t)n_ld >= sizeof(link_d) ||
+            n_lz <= 0 || (size_t)n_lz >= sizeof(link_z)) {
             rmdir(pfx_dir);
             return -50;
         }

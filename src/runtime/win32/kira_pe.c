@@ -6023,12 +6023,19 @@ static int kira_pe_resolve_forwarder_chain(const kira_pe_fwd_module_t *modules,
  *               (and modules != NULL when module_count > 0).
  *   ensures:    walks KIRA_PE_DIR_DELAY_IMPORT descriptors, validates
  *               dwTimeStamp freshness against matching bound target modules,
- *               verifies non-zero bound target RVAs via kira_pe_verify_cfg_target
- *               prior to W^X/mseal sealing, and emits a chained FNV-1a64
- *               proof_digest. Returns KIRA_PE_OK when no CFG violation occurs;
- *               sets KIRA_PE_DL_BOUND_STALE on timestamp mismatch and returns
- *               KIRA_PE_ERR_OPT_HEADER on invalid CFG target or malformed dir.
- *   terminates: bounded by dir_size / 32 (capped by KIRA_PE_RT_MAX_DELAY_SLOTS).
+ *               and when GUARD_CF is set verifies every non-zero bound target
+ *               slot in each descriptor's delay-IAT via kira_pe_verify_cfg_target
+ *               prior to W^X/mseal sealing, emitting a chained FNV-1a64
+ *               proof_digest. Returns KIRA_PE_OK when no CFG or freshness
+ *               violation occurs (including when no delay-import directory is
+ *               present). Fails closed with KIRA_PE_DL_BOUND_CFG_FAIL on
+ *               missing image backing when CFG is required, invalid/out-of-range
+ *               slot values (<= image_base or delta > UINT32_MAX), invalid CFG
+ *               targets, unterminated delay-IAT tables, or when a delay-import
+ *               directory is present with cfg_required and cfg_verified_count == 0.
+ *   terminates: bounded by max_descs * max_slots where
+ *               max_descs <= KIRA_PE_RT_MAX_DELAY_SLOTS and
+ *               max_slots <= (len - iat_off) / thunk_sz.
  *   effects:    writes *out only; zero heap allocation, zero floating-point.
  */
 static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
@@ -6127,7 +6134,12 @@ static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
             }
         }
 
-        if (piat_val != 0U && cfg_required && image_base_ptr != NULL && image_bytes > 0U) {
+        if (piat_val != 0U && cfg_required) {
+            if (image_base_ptr == NULL || image_bytes == 0U) {
+                out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                out->proof_digest = h;
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
             uint32_t iat_rva = 0U;
             if (!delay_addr_to_rva(piat_val, attrs, info->image_base, &iat_rva)) {
                 out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
@@ -6142,10 +6154,30 @@ static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
                 out->proof_digest = h;
                 return KIRA_PE_ERR_OPT_HEADER;
             }
-            uint64_t slot_val = (thunk_sz == 8U)
-                                    ? rd_u64_le(buf, iat_off)
-                                    : (uint64_t)rd_u32_le(buf, iat_off);
-            if (slot_val != 0ULL && slot_val > info->image_base) {
+            size_t max_slots = (len - iat_off) / thunk_sz;
+            bool iat_terminated = false;
+            for (size_t s = 0U; s < max_slots; s++) {
+                size_t slot_step = s * thunk_sz;
+                uint64_t slot_end_rva = (uint64_t)iat_rva + (uint64_t)slot_step + (uint64_t)thunk_sz;
+                if (slot_end_rva > 0xFFFFFFFFULL ||
+                    (info->size_of_image > 0U && slot_end_rva > (uint64_t)info->size_of_image)) {
+                    out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                    out->proof_digest = h;
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                size_t slot_off = iat_off + slot_step;
+                uint64_t slot_val = (thunk_sz == 8U)
+                                        ? rd_u64_le(buf, slot_off)
+                                        : (uint64_t)rd_u32_le(buf, slot_off);
+                if (slot_val == 0ULL) {
+                    iat_terminated = true;
+                    break;
+                }
+                if (slot_val <= info->image_base) {
+                    out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                    out->proof_digest = h;
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
                 uint64_t target_delta = slot_val - info->image_base;
                 h = kira_pe_rt_fnv1a64_u64(h, target_delta);
                 if (target_delta > 0xFFFFFFFFULL ||
@@ -6157,9 +6189,19 @@ static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
                 }
                 out->cfg_verified_count++;
             }
+            if (!iat_terminated) {
+                out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                out->proof_digest = h;
+                return KIRA_PE_ERR_TRUNCATED;
+            }
         }
     }
 
+    if (cfg_required && out->cfg_verified_count == 0U) {
+        out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+        out->proof_digest = h;
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
     if (any_stale) {
         out->status_flags |= KIRA_PE_DL_BOUND_STALE;
         if (require_fresh_timestamp) {
@@ -6169,9 +6211,7 @@ static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
     } else {
         out->status_flags |= KIRA_PE_DL_BOUND_OK;
     }
-    if (out->cfg_verified_count > 0U || !cfg_required) {
-        out->status_flags |= KIRA_PE_DL_BOUND_CFG_OK;
-    }
+    out->status_flags |= KIRA_PE_DL_BOUND_CFG_OK;
     out->proof_digest = h;
     return KIRA_PE_OK;
 }
@@ -7689,6 +7729,106 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
             (dres.status_flags & KIRA_PE_DL_BOUND_OK) == 0U ||
             dres.proof_digest == 0ULL) {
             return -82;
+        }
+
+        /* Delay-bound CFG fail-closed verification (PE32+ with GUARD_CF) */
+        {
+            uint8_t dl_pe[0x800U];
+            memset(dl_pe, 0, sizeof(dl_pe));
+            dl_pe[0] = 'M';
+            dl_pe[1] = 'Z';
+            wr_u32_le(dl_pe, 0x3CU, 0x80U);
+            memcpy(dl_pe + 0x80U, "PE\0\0", 4U);
+            wr_u16_le(dl_pe, 0x84U, KIRA_PE_MACHINE_AMD64);
+            wr_u16_le(dl_pe, 0x86U, 2U);     /* NumberOfSections */
+            wr_u16_le(dl_pe, 0x94U, 240U);   /* SizeOfOptionalHeader */
+            wr_u16_le(dl_pe, 0x96U, 0x0022U);
+            wr_u16_le(dl_pe, 0x98U, KIRA_PE_MAGIC_PE32_PLUS);
+            wr_u32_le(dl_pe, 0x98U + 16U, 0x1000U);
+            wr_u64_le(dl_pe, 0x98U + 24U, 0x140000000ULL);
+            wr_u32_le(dl_pe, 0x98U + 32U, 0x1000U);
+            wr_u32_le(dl_pe, 0x98U + 36U, 0x0200U);
+            wr_u32_le(dl_pe, 0x98U + 56U, 0x3000U); /* SizeOfImage */
+            wr_u32_le(dl_pe, 0x98U + 60U, 0x0400U); /* SizeOfHeaders */
+            wr_u16_le(dl_pe, 0x98U + 68U, KIRA_PE_SUBSYS_WINDOWS_GUI);
+            wr_u16_le(dl_pe, 0x98U + 70U, KIRA_PE_DLLCHAR_GUARD_CF);
+            wr_u32_le(dl_pe, 0x98U + 108U, KIRA_PE_MAX_DATA_DIRS);
+            wr_u32_le(dl_pe, 0x108U + KIRA_PE_DIR_DELAY_IMPORT * 8U + 0U, 0x2000U);
+            wr_u32_le(dl_pe, 0x108U + KIRA_PE_DIR_DELAY_IMPORT * 8U + 4U, 64U);
+
+            size_t ds0 = 0x98U + 240U;
+            memcpy(dl_pe + ds0, ".text\0\0\0", 8U);
+            wr_u32_le(dl_pe, ds0 + 8U, 0x0200U);
+            wr_u32_le(dl_pe, ds0 + 12U, 0x1000U);
+            wr_u32_le(dl_pe, ds0 + 16U, 0x0200U);
+            wr_u32_le(dl_pe, ds0 + 20U, 0x0400U);
+            wr_u32_le(dl_pe, ds0 + 36U,
+                      KIRA_PE_SCN_CNT_CODE | KIRA_PE_SCN_MEM_EXECUTE | KIRA_PE_SCN_MEM_READ);
+
+            size_t ds1 = ds0 + 40U;
+            memcpy(dl_pe + ds1, ".rdata\0\0", 8U);
+            wr_u32_le(dl_pe, ds1 + 8U, 0x0200U);
+            wr_u32_le(dl_pe, ds1 + 12U, 0x2000U);
+            wr_u32_le(dl_pe, ds1 + 16U, 0x0200U);
+            wr_u32_le(dl_pe, ds1 + 20U, 0x0600U);
+            wr_u32_le(dl_pe, ds1 + 36U,
+                      KIRA_PE_SCN_CNT_INIT_DATA | KIRA_PE_SCN_MEM_READ);
+
+            /* Delay descriptor at file 0x600 (RVA 0x2000): RVA-mode (attrs=1) */
+            wr_u32_le(dl_pe, 0x600U + 0U, 1U);      /* attrs: RVA mode */
+            wr_u32_le(dl_pe, 0x600U + 4U, 0x2060U); /* name RVA */
+            wr_u32_le(dl_pe, 0x600U + 12U, 0x2080U);/* pIAT RVA */
+            wr_u32_le(dl_pe, 0x600U + 28U, 0x1234U);/* dwTimeStamp */
+            memcpy(dl_pe + 0x660U, "dl.dll", 7U);
+
+            /* Delay-IAT at file 0x680 (RVA 0x2080): 2 valid .text slots + null terminator */
+            wr_u64_le(dl_pe, 0x680U, 0x140001100ULL);
+            wr_u64_le(dl_pe, 0x688U, 0x140001140ULL);
+            wr_u64_le(dl_pe, 0x690U, 0ULL);
+
+            if (kira_pe_parse(dl_pe, sizeof(dl_pe), &exp_info) != KIRA_PE_OK) {
+                return -83;
+            }
+            /* Both slots valid -> OK with cfg_verified_count == 2 */
+            if (kira_pe_verify_delay_bound_chain(dl_pe, sizeof(dl_pe), &exp_info,
+                                                 NULL, 0U, dl_pe, sizeof(dl_pe),
+                                                 true, &dres) != KIRA_PE_OK ||
+                dres.cfg_verified_count != 2U ||
+                (dres.status_flags & KIRA_PE_DL_BOUND_CFG_OK) == 0U) {
+                return -84;
+            }
+            /* Missing image backing when GUARD_CF required -> fail closed */
+            if (kira_pe_verify_delay_bound_chain(dl_pe, sizeof(dl_pe), &exp_info,
+                                                 NULL, 0U, NULL, 0U,
+                                                 true, &dres) != KIRA_PE_ERR_OPT_HEADER ||
+                (dres.status_flags & KIRA_PE_DL_BOUND_CFG_FAIL) == 0U) {
+                return -85;
+            }
+            /* Corrupt 2nd slot to <= image_base -> must fail closed */
+            wr_u64_le(dl_pe, 0x688U, 0x140000000ULL);
+            if (kira_pe_verify_delay_bound_chain(dl_pe, sizeof(dl_pe), &exp_info,
+                                                 NULL, 0U, dl_pe, sizeof(dl_pe),
+                                                 true, &dres) != KIRA_PE_ERR_OPT_HEADER ||
+                (dres.status_flags & KIRA_PE_DL_BOUND_CFG_FAIL) == 0U) {
+                return -86;
+            }
+            /* Corrupt 2nd slot to out-of-image RVA -> must fail closed */
+            wr_u64_le(dl_pe, 0x688U, 0x140009000ULL);
+            if (kira_pe_verify_delay_bound_chain(dl_pe, sizeof(dl_pe), &exp_info,
+                                                 NULL, 0U, dl_pe, sizeof(dl_pe),
+                                                 true, &dres) != KIRA_PE_ERR_OPT_HEADER ||
+                (dres.status_flags & KIRA_PE_DL_BOUND_CFG_FAIL) == 0U) {
+                return -87;
+            }
+            /* Empty delay-IAT (first slot == 0) with GUARD_CF -> must fail closed */
+            wr_u64_le(dl_pe, 0x680U, 0ULL);
+            if (kira_pe_verify_delay_bound_chain(dl_pe, sizeof(dl_pe), &exp_info,
+                                                 NULL, 0U, dl_pe, sizeof(dl_pe),
+                                                 true, &dres) != KIRA_PE_ERR_OPT_HEADER ||
+                (dres.status_flags & KIRA_PE_DL_BOUND_CFG_FAIL) == 0U ||
+                dres.cfg_verified_count != 0U) {
+                return -88;
+            }
         }
     }
 

@@ -410,7 +410,7 @@ static void kira_vkmem_checked_free(void *ptr) {
         return;
     }
     kira_huge_buf_t buf = hdr->buf;
-    hdr->magic = 0u;
+    memset(hdr, 0, sizeof(*hdr));
     kira_huge_free(&buf);
 }
 
@@ -537,14 +537,15 @@ static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
 /*
  * Contract: kira_vkmem_block_free
  *   requires:   none (node may be NULL).
- *   ensures:    guards against double-free via magic tag, scrubs node metadata,
+ *   ensures:    guards against NULL, double-free, and corrupted magic by
+ *               requiring KIRA_VKMEM_BLOCK_MAGIC_LIVE, scrubs node metadata,
  *               pushes arena-backed nodes onto pool->node_free_list, and frees
  *               heap-backed nodes via kira_vkmem_checked_free().
  *   terminates: O(1) immediate return.
  *   effects:    updates pool->node_free_list or releases backing buffer.
  */
 static void kira_vkmem_block_free(kira_vkmem_pool_t *pool, kira_vkmem_block_t *node) {
-    if (node == NULL || node->magic == KIRA_VKMEM_BLOCK_MAGIC_FREED) {
+    if (node == NULL || node->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE) {
         return;
     }
     bool is_arena = node->from_arena;
@@ -627,11 +628,43 @@ static void kira_vkmem_bucket_insert(
 }
 
 /*
+ * Contract: kira_vkmem_bucket_links_valid
+ *   requires:   pool != NULL, blk != NULL.
+ *   ensures:    returns true iff blk is marked in_bucket with a valid bucket
+ *               index and symmetric free_prev/free_next linkage anchored at
+ *               pool->free_buckets[blk->bucket_idx].
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
+static bool kira_vkmem_bucket_links_valid(
+    const kira_vkmem_pool_t *pool,
+    const kira_vkmem_block_t *blk) {
+    if (pool == NULL || blk == NULL || !blk->in_bucket) {
+        return false;
+    }
+    uint32_t b = (uint32_t)blk->bucket_idx;
+    if (b >= KIRA_VKMEM_NUM_BUCKETS) {
+        return false;
+    }
+    if (blk->free_prev != NULL) {
+        if (blk->free_prev->free_next != blk) {
+            return false;
+        }
+    } else if (pool->free_buckets[b] != blk) {
+        return false;
+    }
+    if (blk->free_next != NULL && blk->free_next->free_prev != blk) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_vkmem_bucket_remove
  *   requires:   pool != NULL, blk != NULL.
- *   ensures:    if blk->in_bucket, unlinks blk from its free bucket, clears
- *               bitmap bit if bucket becomes empty, invalidates buddy_cache,
- *               and sets blk->in_bucket = false.
+ *   ensures:    if blk->in_bucket and bucket links are valid, unlinks blk from
+ *               its free bucket, clears bitmap bit if bucket becomes empty,
+ *               invalidates buddy_cache, and sets blk->in_bucket = false.
  *   terminates: O(1) immediate return.
  *   effects:    mutates pool->free_buckets, pool->free_bitmap, pool->buddy_cache,
  *               and blk->in_bucket/free_prev/free_next.
@@ -642,15 +675,11 @@ static void kira_vkmem_bucket_remove(
     if (!blk->in_bucket) {
         return;
     }
+    if (!kira_vkmem_bucket_links_valid(pool, blk)) {
+        return;
+    }
     kira_vkmem_buddy_cache_invalidate(pool, blk);
     uint32_t b = (uint32_t)blk->bucket_idx;
-    if (b >= KIRA_VKMEM_NUM_BUCKETS) {
-        return;
-    }
-    if ((blk->free_prev != NULL && blk->free_prev->free_next != blk) ||
-        (blk->free_next != NULL && blk->free_next->free_prev != blk)) {
-        return;
-    }
     if (blk->free_prev != NULL) {
         blk->free_prev->free_next = blk->free_next;
     } else {
@@ -1284,7 +1313,7 @@ kira_vkmem_status_t kira_vkmem_alloc(
         }
     }
 
-    if (best_block->in_use || !best_block->in_bucket ||
+    if (best_block->in_use || !kira_vkmem_bucket_links_valid(pool, best_block) ||
         (lead_node != NULL && trail_node != NULL &&
          pool->free_block_count >= UINT64_MAX - 1u) ||
         ((lead_node != NULL || trail_node != NULL) &&
@@ -1432,7 +1461,7 @@ kira_vkmem_status_t kira_vkmem_free(
             return KIRA_VKMEM_ERR_CORRUPTED;
         }
         if (!target->prev->in_use) {
-            if (!target->prev->in_bucket ||
+            if (!kira_vkmem_bucket_links_valid(pool, target->prev) ||
                 target->prev->size == 0u ||
                 target->prev->size > UINT64_MAX - target->prev->offset ||
                 target->prev->offset + target->prev->size != target->offset ||
@@ -1448,7 +1477,7 @@ kira_vkmem_status_t kira_vkmem_free(
             return KIRA_VKMEM_ERR_CORRUPTED;
         }
         if (!target->next->in_use) {
-            if (!target->next->in_bucket ||
+            if (!kira_vkmem_bucket_links_valid(pool, target->next) ||
                 target->next->size == 0u ||
                 target->offset + target->size != target->next->offset ||
                 target->next->size > UINT64_MAX - merged_size) {
@@ -1572,6 +1601,12 @@ kira_vkmem_status_t kira_vkmem_get_stats(
     if (pool == NULL || !pool->initialized || out_stats == NULL) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
+    if (pool->total_size == 0u ||
+        pool->used_bytes > pool->total_size ||
+        pool->free_bytes > pool->total_size ||
+        pool->used_bytes != pool->total_size - pool->free_bytes) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
 
     memset(out_stats, 0, sizeof(*out_stats));
 
@@ -1582,10 +1617,17 @@ kira_vkmem_status_t kira_vkmem_get_stats(
         uint32_t lo_bucket = kira_vkmem_ctz32(pool->free_bitmap);
         uint32_t hi_bucket = kira_vkmem_msb64((uint64_t)pool->free_bitmap);
 
+        if (pool->free_buckets[lo_bucket] == NULL ||
+            pool->free_buckets[hi_bucket] == NULL) {
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
         smallest_free = UINT64_MAX;
         for (const kira_vkmem_block_t *curr = pool->free_buckets[lo_bucket];
              curr != NULL;
              curr = curr->free_next) {
+            if (curr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE || curr->in_use) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
             if (curr->size < smallest_free) {
                 smallest_free = curr->size;
             }
@@ -1593,6 +1635,9 @@ kira_vkmem_status_t kira_vkmem_get_stats(
         for (const kira_vkmem_block_t *curr = pool->free_buckets[hi_bucket];
              curr != NULL;
              curr = curr->free_next) {
+            if (curr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE || curr->in_use) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
             if (curr->size > largest_free) {
                 largest_free = curr->size;
             }
@@ -2864,7 +2909,8 @@ static kira_vkmem_ext_node_t *kira_vkmem_ext_node_alloc(kira_vkmem_extpool_t *ep
 /*
  * Contract: kira_vkmem_ext_node_free
  *   requires:   ep != NULL.
- *   ensures:    guards against NULL/double-free, scrubs node metadata, tags
+ *   ensures:    guards against NULL, double-free, and corrupted magic by
+ *               requiring KIRA_VKMEM_EXT_MAGIC_LIVE, scrubs node metadata, tags
  *               KIRA_VKMEM_EXT_MAGIC_FREED, and recycles or frees backing buffer.
  *   terminates: O(1).
  *   effects:    updates ep->node_free_list or releases heap node.
@@ -2872,7 +2918,7 @@ static kira_vkmem_ext_node_t *kira_vkmem_ext_node_alloc(kira_vkmem_extpool_t *ep
 static void kira_vkmem_ext_node_free(
     kira_vkmem_extpool_t *ep,
     kira_vkmem_ext_node_t *n) {
-    if (n == NULL || n->magic == KIRA_VKMEM_EXT_MAGIC_FREED) {
+    if (n == NULL || n->magic != KIRA_VKMEM_EXT_MAGIC_LIVE) {
         return;
     }
     bool is_arena = n->from_arena;
@@ -2911,10 +2957,42 @@ static void kira_vkmem_ext_bucket_insert(
 }
 
 /*
+ * Contract: kira_vkmem_ext_bucket_links_valid
+ *   requires:   ep != NULL, n != NULL.
+ *   ensures:    returns true iff n is marked in_bucket with a valid bucket
+ *               index and symmetric free_prev/free_next linkage anchored at
+ *               ep->free_buckets[n->bucket_idx].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool kira_vkmem_ext_bucket_links_valid(
+    const kira_vkmem_extpool_t *ep,
+    const kira_vkmem_ext_node_t *n) {
+    if (ep == NULL || n == NULL || !n->in_bucket) {
+        return false;
+    }
+    uint32_t b = (uint32_t)n->bucket_idx;
+    if (b >= KIRA_VKMEM_EXT_BUCKETS) {
+        return false;
+    }
+    if (n->free_prev != NULL) {
+        if (n->free_prev->free_next != n) {
+            return false;
+        }
+    } else if (ep->free_buckets[b] != n) {
+        return false;
+    }
+    if (n->free_next != NULL && n->free_next->free_prev != n) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_vkmem_ext_bucket_remove
  *   requires:   ep != NULL, n != NULL.
- *   ensures:    unlinks n from its free bucket if present and clears bitmap bit
- *               when the bucket becomes empty.
+ *   ensures:    unlinks n from its free bucket if present and links are valid,
+ *               and clears bitmap bit when the bucket becomes empty.
  *   terminates: O(1).
  *   effects:    mutates ep->free_buckets, ep->free_bitmap, and n linkage.
  */
@@ -2924,14 +3002,10 @@ static void kira_vkmem_ext_bucket_remove(
     if (!n->in_bucket) {
         return;
     }
+    if (!kira_vkmem_ext_bucket_links_valid(ep, n)) {
+        return;
+    }
     uint32_t b = (uint32_t)n->bucket_idx;
-    if (b >= KIRA_VKMEM_EXT_BUCKETS) {
-        return;
-    }
-    if ((n->free_prev != NULL && n->free_prev->free_next != n) ||
-        (n->free_next != NULL && n->free_next->free_prev != n)) {
-        return;
-    }
     if (n->free_prev != NULL) {
         n->free_prev->free_next = n->free_next;
     } else {
@@ -3445,7 +3519,7 @@ static kira_vkmem_status_t kira_vkmem_extpool_alloc(
     uint64_t orig_start = best->start_vaddr;
     uint64_t orig_size = best->size;
     if (best->magic != KIRA_VKMEM_EXT_MAGIC_LIVE || best->in_use ||
-        !best->in_bucket || orig_size < aligned_sz ||
+        !kira_vkmem_ext_bucket_links_valid(ep, best) || orig_size < aligned_sz ||
         orig_size > UINT64_MAX - orig_start ||
         best_alloc_start < orig_start ||
         (best_alloc_start & tier_mask) != 0u) {
@@ -3685,6 +3759,7 @@ static kira_vkmem_status_t kira_vkmem_extpool_free(
     uint64_t end_vpn = node->end_vpn;
 
     if (freed_sz == 0u || (freed_sz & align_mask) != 0u ||
+        node->start_vpn > node->end_vpn ||
         freed_sz > UINT64_MAX - node->start_vaddr ||
         ep->active_extents == 0u || ep->active_bytes < freed_sz ||
         ep->free_bytes > UINT64_MAX - freed_sz ||
@@ -3706,7 +3781,7 @@ static kira_vkmem_status_t kira_vkmem_extpool_free(
         kira_vkmem_ext_node_t *left = kira_vkmem_vpn_tree_find_overlap(
             ep->vpn_root, node->start_vpn - 1u, node->start_vpn - 1u, NULL);
         if (left != NULL && left->magic == KIRA_VKMEM_EXT_MAGIC_LIVE &&
-            !left->in_use && left->in_bucket &&
+            !left->in_use && kira_vkmem_ext_bucket_links_valid(ep, left) &&
             kira_vkmem_ext_prot_compatible_for_coalesce(node->prot_mask, left->prot_mask) &&
             left->size > 0u && (left->size & align_mask) == 0u &&
             left->size <= UINT64_MAX - left->start_vaddr &&
@@ -3728,7 +3803,7 @@ static kira_vkmem_status_t kira_vkmem_extpool_free(
         kira_vkmem_ext_node_t *right = kira_vkmem_vpn_tree_find_overlap(
             ep->vpn_root, node->end_vpn + 1u, node->end_vpn + 1u, NULL);
         if (right != NULL && right->magic == KIRA_VKMEM_EXT_MAGIC_LIVE &&
-            !right->in_use && right->in_bucket &&
+            !right->in_use && kira_vkmem_ext_bucket_links_valid(ep, right) &&
             kira_vkmem_ext_prot_compatible_for_coalesce(node->prot_mask, right->prot_mask) &&
             right->size > 0u && (right->size & align_mask) == 0u &&
             node->size <= UINT64_MAX - node->start_vaddr &&

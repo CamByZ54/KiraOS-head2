@@ -6424,12 +6424,17 @@ static void dxvk_sha256_init(dxvk_sha256_ctx_t *ctx) {
 /*
  * Contract: dxvk_sha256_update
  *   requires:   ctx != NULL when updating; data != NULL when len > 0; ctx->block_len < 64.
- *   ensures:    absorbs data[0..len) into the running SHA-256 state and maintains block_len < 64.
+ *   ensures:    absorbs data[0..len) into the running SHA-256 state, maintains block_len < 64,
+ *               and fails closed (no mutation) if total_bytes + len would exceed UINT64_MAX / 8.
  *   terminates: bounded by len / 64 iterations.
  *   effects:    mutates *ctx.
  */
 static void dxvk_sha256_update(dxvk_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
     if (ctx == NULL || len == 0U || data == NULL || ctx->block_len >= 64U) {
+        return;
+    }
+    if (ctx->total_bytes > (UINT64_MAX / 8ULL) ||
+        (uint64_t)len > (UINT64_MAX / 8ULL) - ctx->total_bytes) {
         return;
     }
     ctx->total_bytes += (uint64_t)len;
@@ -7156,10 +7161,12 @@ static int8_t kira_dxvk_kprp_score_drift_i8(int64_t drift_ns, int64_t budget_ns)
                              : (uint64_t)drift_ns;
     uint64_t u_budget = (uint64_t)budget_ns;
 
-    /* Scale absolute drift against frame budget into [0..127] using integer math only. */
+    /* Scale absolute drift against frame budget into [0..127] using overflow-safe integer math. */
     uint64_t scaled = (abs_drift >= u_budget)
                           ? 127ULL
-                          : (abs_drift * 127ULL) / u_budget;
+                          : ((abs_drift <= (UINT64_MAX / 127ULL))
+                                 ? ((abs_drift * 127ULL) / u_budget)
+                                 : (abs_drift / (u_budget / 127ULL + 1ULL)));
     uint8_t mag = (scaled > 127ULL) ? 127U : (uint8_t)scaled;
 
     int8_t weight_vec[32];
@@ -7344,9 +7351,14 @@ static kira_dxvk_status_t kira_dxvk_present_pacer_retire(kira_dxvk_present_pacer
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
 
-    int64_t drift_ns = (actual_scanout_ns >= slot->target_vblank_ns)
-                           ? (int64_t)(actual_scanout_ns - slot->target_vblank_ns)
-                           : -(int64_t)(slot->target_vblank_ns - actual_scanout_ns);
+    int64_t drift_ns = 0;
+    if (actual_scanout_ns >= slot->target_vblank_ns) {
+        uint64_t delta = actual_scanout_ns - slot->target_vblank_ns;
+        drift_ns = (delta > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)delta;
+    } else {
+        uint64_t delta = slot->target_vblank_ns - actual_scanout_ns;
+        drift_ns = (delta > (uint64_t)INT64_MAX) ? -INT64_MAX : -(int64_t)delta;
+    }
     int8_t score = kira_dxvk_kprp_score_drift_i8(drift_ns, frame_budget_ns);
     if (score == 127) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
@@ -7397,10 +7409,10 @@ static kira_dxvk_status_t kira_dxvk_present_pacer_reclaim(kira_dxvk_present_pace
     }
 
     uint64_t page = (uint64_t)((pacer->page_bytes > 0U) ? pacer->page_bytes : 4096U);
-    uint64_t retired_bytes = pacer->retired_present_id * (uint64_t)KIRA_DXVK_KPRP_SLOT_SIZE;
-    if (retired_bytes > pacer->ring_bytes) {
-        retired_bytes = pacer->ring_bytes;
-    }
+    uint64_t max_slots = pacer->ring_bytes / (uint64_t)KIRA_DXVK_KPRP_SLOT_SIZE;
+    uint64_t retired_bytes = (pacer->retired_present_id >= max_slots)
+                                 ? pacer->ring_bytes
+                                 : (pacer->retired_present_id * (uint64_t)KIRA_DXVK_KPRP_SLOT_SIZE);
     uint64_t aligned_retired = (retired_bytes / page) * page;
     if (aligned_retired <= pacer->last_reclaimed_off) {
         return KIRA_DXVK_OK;
@@ -7419,7 +7431,11 @@ static kira_dxvk_status_t kira_dxvk_present_pacer_reclaim(kira_dxvk_present_pace
     }
 
     pacer->last_reclaimed_off = aligned_retired;
-    pacer->reclaimed_bytes += reclaim_span;
+    if (pacer->reclaimed_bytes <= UINT64_MAX - reclaim_span) {
+        pacer->reclaimed_bytes += reclaim_span;
+    } else {
+        pacer->reclaimed_bytes = UINT64_MAX;
+    }
     if (out_reclaimed_bytes != NULL) {
         *out_reclaimed_bytes = reclaim_span;
     }

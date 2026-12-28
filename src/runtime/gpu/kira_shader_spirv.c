@@ -911,11 +911,11 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (wc != 2u) {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
-            uint32_t cap = kira_spv_fetch_word(r, pos + 1u);
-            out->capability_mask |= kira_spv_cap_to_bit(cap);
             if (out->capability_count >= KIRA_SPV_MAX_CAPABILITIES) {
                 return KIRA_SPV_ERR_OVERFLOW;
             }
+            uint32_t cap = kira_spv_fetch_word(r, pos + 1u);
+            out->capability_mask |= kira_spv_cap_to_bit(cap);
             out->capabilities[out->capability_count++] = cap;
             visit.arg0 = cap;
             break;
@@ -1058,7 +1058,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (!kira_spv_id_valid(res_id, bound)) {
                 return KIRA_SPV_ERR_BAD_ID;
             }
-            if (sign > 1u) {
+            if (width == 0u || sign > 1u) {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
             kira_spv_status_t ist = kira_spv_cfg_record_int_type(cfg, res_id, width);
@@ -3237,8 +3237,9 @@ static void kira_spv_dyn_vec_free(kira_spv_dyn_id_vec_t *v) {
  *               stride alignment and case-target label validity, computes canonical
  *               SHA-256 over header + all instruction words, and scores risk with
  *               pure 0-float INT8 Q7 arithmetic in [0, 127]. Fails closed with
- *               risk_score_i8 == 127 and upload_allowed == false on any error
- *               or when risk_score_i8 > max_risk_i8.
+ *               risk_score_i8 == 127 and upload_allowed == false on any error,
+ *               when max_risk_i8 < 0, when risk_score_i8 == 127, or when
+ *               risk_score_i8 > max_risk_i8 (allowed domain: [0, 126]).
  *   terminates: O(word_count) expected linear time; guaranteed cleanup on all paths.
  *   effects:    allocates and frees temporary heap sets/vectors; writes *out_report.
  */
@@ -3466,8 +3467,13 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 phase = KIRA_SPV_PHASE_BODY;
                 uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
                 uint32_t width_bits = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t sign_flag = kira_spv_fetch_word(&r, pos + 3u);
                 if (!kira_spv_id_valid(res_id, bound)) {
                     st = KIRA_SPV_ERR_BAD_ID;
+                    break;
+                }
+                if (width_bits == 0u || sign_flag > 1u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
                     break;
                 }
                 if (width_bits == 64u) {
@@ -3738,7 +3744,10 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
             risk += (extra > 20u) ? 20u : extra;
         }
         out_report->risk_score_i8 = (risk > 127u) ? (int8_t)127 : (int8_t)risk;
-        out_report->upload_allowed = (out_report->risk_score_i8 <= max_risk_i8);
+        out_report->upload_allowed = (max_risk_i8 >= 0 &&
+                                      out_report->risk_score_i8 >= 0 &&
+                                      out_report->risk_score_i8 < 127 &&
+                                      out_report->risk_score_i8 <= max_risk_i8);
     }
 
     kira_spv_dyn_set_free(&func_ids);
@@ -4068,7 +4077,9 @@ static kira_spv_status_t kira_spv_dyn_u64_set_insert_unique(
  *               propagation, HugePage u64 hash-set duplicate-literal rejection in
  *               OpSwitch, and a 12 B failure witness (word_offset, opcode, rule_id)
  *               mixed into the canonical SHA-256 verdict trailer. Fails closed
- *               with risk_score_i8 == 127 and upload_allowed == false on any error.
+ *               with risk_score_i8 == 127 and upload_allowed == false on any error,
+ *               when max_risk_i8 < 0, when risk_score_i8 == 127, or when
+ *               risk_score_i8 > max_risk_i8 (allowed domain: [0, 126]).
  *   terminates: O(word_count) expected linear time; guaranteed cleanup on all paths.
  *   effects:    allocates and frees temporary HugePage/heap arenas; writes *out_report.
  */
@@ -4400,9 +4411,15 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                 phase = KIRA_SPV_PHASE_BODY;
                 uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
                 uint32_t width_bits = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t sign_flag = kira_spv_fetch_word(&r, pos + 3u);
                 if (!kira_spv_id_valid(res_id, bound)) {
                     st = KIRA_SPV_ERR_BAD_ID;
                     kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                if (width_bits == 0u || sign_flag > 1u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
                     break;
                 }
                 if (width_bits == 64u) {
@@ -4829,7 +4846,10 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
             risk += (extra > 20u) ? 20u : extra;
         }
         out_report->risk_score_i8 = (risk > 127u) ? (int8_t)127 : (int8_t)risk;
-        out_report->upload_allowed = (out_report->risk_score_i8 <= max_risk_i8);
+        out_report->upload_allowed = (max_risk_i8 >= 0 &&
+                                      out_report->risk_score_i8 >= 0 &&
+                                      out_report->risk_score_i8 < 127 &&
+                                      out_report->risk_score_i8 <= max_risk_i8);
     }
 
     kira_spv_dyn_set_free(&func_ids);

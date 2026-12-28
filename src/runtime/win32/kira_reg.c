@@ -1828,8 +1828,9 @@ static int8_t reg_lsm_score_untrusted_hive_i8(const uint8_t *data, size_t len) {
  *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
  *   ensures:    opens regular file without following symlinks (openat2 RESOLVE_NO_SYMLINKS
  *               when available, else O_NOFOLLOW | O_NONBLOCK),
- *               maps non-empty streams via mmap + kira_huge_advise_region (with
- *               kira_huge_alloc + read fallback), runs reg_lsm_score_untrusted_hive_i8
+ *               maps non-empty streams via mmap + MADV_DONTFORK (fail-closed) +
+ *               kira_huge_advise_region (with kira_huge_alloc + read fallback),
+ *               runs reg_lsm_score_untrusted_hive_i8
  *               to fail closed on malformed/overflowing binary .LOG/.hbin/.regf streams,
  *               and parses into *reg without truncation.
  *   terminates: bounded by regular file size (< SIZE_MAX).
@@ -1878,6 +1879,13 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
     void *mapped = mmap(NULL, expected, PROT_READ, MAP_PRIVATE, fd, 0);
     if (mapped != MAP_FAILED) {
         close(fd);
+#if defined(MADV_DONTFORK)
+        if (madvise(mapped, expected, MADV_DONTFORK) != 0) {
+            (void)munmap(mapped, expected);
+            reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "failed to enforce MADV_DONTFORK on hive mapping");
+            return KIRA_REG_ERR_IO;
+        }
+#endif
         (void)kira_huge_advise_region(mapped, expected);
         if (reg_lsm_score_untrusted_hive_i8((const uint8_t *)mapped, expected) >= 64) {
             (void)munmap(mapped, expected);
@@ -3322,14 +3330,18 @@ static bool reg_cpu_has_avx2(void) {
 
 /*
  * Contract: reg_nt_hive_dot32_avx2
- *   requires:   feat != NULL && weights != NULL; CPUID/XGETBV verified AVX2.
- *   ensures:    returns 0-float INT8xINT8 saturated dot product matching
- *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics.
+ *   requires:   CPUID/XGETBV verified AVX2; feat and weights may be NULL (fail-closed).
+ *   ensures:    returns INT32_MAX if feat == NULL || weights == NULL; otherwise returns
+ *               0-float INT8xINT8 saturated dot product matching
+ *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics (sum bounded in [-524288, 524272]).
  *   terminates: constant time.
  *   effects:    none (pure).
  */
 __attribute__((target("avx2")))
 static int32_t reg_nt_hive_dot32_avx2(const uint8_t feat[32], const int8_t weights[32]) {
+    if (!feat || !weights) {
+        return INT32_MAX;
+    }
     __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)feat);
     __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)weights);
     __m256i prod16 = _mm256_maddubs_epi16(vf, vw);
@@ -3347,13 +3359,17 @@ static int32_t reg_nt_hive_dot32_avx2(const uint8_t feat[32], const int8_t weigh
 
 /*
  * Contract: reg_nt_hive_dot32_scalar
- *   requires:   feat != NULL && weights != NULL.
- *   ensures:    portable ISO C11 0-float INT8xINT8 dot product matching
- *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics.
+ *   requires:   feat and weights may be NULL (fail-closed).
+ *   ensures:    returns INT32_MAX if feat == NULL || weights == NULL; otherwise returns
+ *               portable ISO C11 0-float INT8xINT8 dot product matching
+ *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics (sum bounded in [-524288, 524272]).
  *   terminates: constant time (16 iterations).
  *   effects:    none (pure).
  */
 static int32_t reg_nt_hive_dot32_scalar(const uint8_t feat[32], const int8_t weights[32]) {
+    if (!feat || !weights) {
+        return INT32_MAX;
+    }
     int32_t total = 0;
     for (size_t i = 0u; i < 32u; i += 2u) {
         int32_t p0 = (int32_t)feat[i] * (int32_t)weights[i];
@@ -3371,15 +3387,19 @@ static int32_t reg_nt_hive_dot32_scalar(const uint8_t feat[32], const int8_t wei
 
 /*
  * Contract: reg_nt_hive_score_i8
- *   requires:   feat != NULL pointing to 32 readable uint8_t feature entries.
- *   ensures:    returns deterministic 0-float INT8 anomaly score clamped to [0, 127]
- *               via CPUID-guarded AVX2 dot product or ISO C11 scalar fallback.
+ *   requires:   feat may be NULL (fail-closed); otherwise 32 readable uint8_t entries.
+ *   ensures:    returns 127 if feat == NULL; otherwise returns deterministic 0-float
+ *               INT8 anomaly score clamped to [0, 127] via CPUID-guarded AVX2 dot product
+ *               or ISO C11 scalar fallback.
  *               Feature lanes: [0]=seq0, [1]=bad_major_ver, [2]=bad_root_or_bins,
  *               [3]=xor_mismatch, [4]=unaligned_cells (clamped to 16).
  *   terminates: constant time.
  *   effects:    none (pure).
  */
 static int8_t reg_nt_hive_score_i8(const uint8_t feat[32]) {
+    if (!feat) {
+        return 127;
+    }
     static const int8_t k_weights[32] = {
         8,  /* [0] seq1 == 0 */
         16, /* [1] major_ver != 1 */
