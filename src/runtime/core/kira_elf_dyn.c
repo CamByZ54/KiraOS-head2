@@ -452,7 +452,7 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
         if (e_phentsize < ELF64_PHDR_SIZE) {
             return KIRA_ELFDYN_ERR_HEADER;
         }
-        if (e_phoff == 0) {
+        if (e_phoff < (uint64_t)e_ehsize) {
             return KIRA_ELFDYN_ERR_PHDR_BOUNDS;
         }
         uint64_t ph_table_size = (uint64_t)e_phentsize * (uint64_t)e_phnum;
@@ -508,7 +508,8 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
                 break;
 
             case KIRA_ELFDYN_PT_DYNAMIC:
-                if ((p_filesz > 0u && p_offset < (uint64_t)e_ehsize) ||
+                if ((p_filesz > 0u && (p_offset < (uint64_t)e_ehsize ||
+                                       p_filesz < ELF64_DYN_SIZE)) ||
                     !range_in_bounds(p_offset, p_filesz, len)) {
                     return KIRA_ELFDYN_ERR_DYN_BOUNDS;
                 }

@@ -2838,12 +2838,26 @@ typedef struct kira_l3_mdl_table {
 _Static_assert(sizeof(kira_l3_mdl_table_t) < 65536u,
                "kira_l3_mdl_table_t must stay below 64 KiB stack frame limit");
 
+/*
+ * Contract: kira_l3_mdl_pack_sg
+ *   requires:   true (flags and state are masked to KIRA_L3_MDL_LOW_MASK).
+ *   ensures:    packs [63:32]=gen | [31:16]=flags | [15:0]=state into a 64-bit word.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 static inline uint64_t kira_l3_mdl_pack_sg(uint32_t gen, uint32_t flags, uint32_t state) {
     return ((uint64_t)gen << KIRA_L3_MDL_GEN_SHIFT) |
            (((uint64_t)flags & KIRA_L3_MDL_LOW_MASK) << KIRA_L3_MDL_FLAGS_SHIFT) |
            ((uint64_t)state & KIRA_L3_MDL_LOW_MASK);
 }
 
+/*
+ * Contract: kira_l3_mdl_pack_token
+ *   requires:   true (slot_idx and table_gen are masked to KIRA_L3_MDL_LOW_MASK).
+ *   ensures:    packs [63:32]=slot_gen | [31:16]=slot_idx | [15:0]=table_gen into a token.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 static inline kira_l3_mdl_token_t kira_l3_mdl_pack_token(uint32_t slot_gen,
                                                          uint32_t slot_idx,
                                                          uint32_t table_gen) {
@@ -2852,6 +2866,13 @@ static inline kira_l3_mdl_token_t kira_l3_mdl_pack_token(uint32_t slot_gen,
            ((uint64_t)table_gen & KIRA_L3_MDL_LOW_MASK);
 }
 
+/*
+ * Contract: kira_l3_mdl_next_gen
+ *   requires:   true (any uint32_t prev).
+ *   ensures:    returns next non-zero 32-bit generation (wraps 0 -> 1).
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 static inline uint32_t kira_l3_mdl_next_gen(uint32_t prev) {
     uint32_t next = prev + 1u;
     return (next == 0u) ? 1u : next;

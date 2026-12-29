@@ -1017,6 +1017,9 @@ int kira_elfsym_get_sym_name(const kira_elfsym_view_t *view,
     if (!view || !view->dynsym || !view->dynstr) {
         return KIRA_ELFSYM_ERR_ARGS;
     }
+    if ((view->dynsym_len % KIRA_ELFSYM_SYM_SIZE) != 0u) {
+        return KIRA_ELFSYM_ERR_CORRUPT;
+    }
     size_t nsyms = view->dynsym_len / KIRA_ELFSYM_SYM_SIZE;
     if ((size_t)sym_idx >= nsyms) {
         return KIRA_ELFSYM_ERR_BOUNDS;
@@ -1090,6 +1093,10 @@ int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
     const uint8_t *chain_ptr  = bucket_ptr + bucket_bytes;
     size_t chain_avail_entries =
         (view->gnu_hash_len - KIRA_ELFSYM_GNU_HEADER_SIZE - bloom_bytes - bucket_bytes) / 4u;
+    if ((view->dynsym_len % KIRA_ELFSYM_SYM_SIZE) != 0u) {
+        if (out_stats) *out_stats = stats;
+        return KIRA_ELFSYM_ERR_CORRUPT;
+    }
     size_t nsyms = view->dynsym_len / KIRA_ELFSYM_SYM_SIZE;
 
     size_t name_len = 0u;
@@ -1221,6 +1228,10 @@ int kira_elfsym_lookup_sysv(const kira_elfsym_view_t *view,
 
     const uint8_t *bucket_ptr = view->sysv_hash + KIRA_ELFSYM_SYSV_HEADER_SIZE;
     const uint8_t *chain_ptr  = bucket_ptr + bucket_bytes;
+    if ((view->dynsym_len % KIRA_ELFSYM_SYM_SIZE) != 0u) {
+        if (out_stats) *out_stats = stats;
+        return KIRA_ELFSYM_ERR_CORRUPT;
+    }
     size_t nsyms = view->dynsym_len / KIRA_ELFSYM_SYM_SIZE;
 
     size_t name_len = 0u;

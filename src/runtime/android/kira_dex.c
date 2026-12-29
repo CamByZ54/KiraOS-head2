@@ -332,7 +332,7 @@ uint32_t kira_dex_adler32(const uint8_t *buf, size_t len) {
             chunk = KIRA_DEX_ADLER_NMAX;
         }
         size_t end = i + chunk;
-        while (i + 8U <= end) {
+        while ((end - i) >= 8U) {
             a += (uint32_t)buf[i];      b += a;
             a += (uint32_t)buf[i + 1U]; b += a;
             a += (uint32_t)buf[i + 2U]; b += a;

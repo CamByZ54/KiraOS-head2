@@ -599,6 +599,14 @@ kira_binder_status_t kira_binder_parcel_read_bytes(kira_binder_parcel_t *p,
 /* --------------------------------------------------------------------------
  * Android Interface Token (strict-mode policy int32 + string16 descriptor)
  * -------------------------------------------------------------------------- */
+/*
+ * Contract: kira_binder_parcel_write_interface_token
+ *   requires:   p != NULL, descriptor != NULL.
+ *   ensures:    atomically writes strict-mode policy int32 + UTF-16LE descriptor;
+ *               rolls back p->pos and p->size on error.
+ *   terminates: O(strlen(descriptor)).
+ *   effects:    writes p->data and updates p->pos/p->size on KIRA_BINDER_OK.
+ */
 kira_binder_status_t kira_binder_parcel_write_interface_token(kira_binder_parcel_t *p,
                                                               const char *descriptor) {
     if (!p || !descriptor) {
@@ -619,6 +627,13 @@ kira_binder_status_t kira_binder_parcel_write_interface_token(kira_binder_parcel
     return KIRA_BINDER_OK;
 }
 
+/*
+ * Contract: kira_binder_parcel_read_interface_token
+ *   requires:   p != NULL, out_descriptor != NULL, out_cap > 0.
+ *   ensures:    reads strict-mode policy int32 + string16 descriptor; rolls back p->pos on error.
+ *   terminates: O(u16_units).
+ *   effects:    writes out_descriptor, *out_len (if non-NULL), and advances p->pos on OK.
+ */
 kira_binder_status_t kira_binder_parcel_read_interface_token(kira_binder_parcel_t *p,
                                                              char *out_descriptor,
                                                              size_t out_cap,
@@ -644,6 +659,13 @@ kira_binder_status_t kira_binder_parcel_read_interface_token(kira_binder_parcel_
 /* --------------------------------------------------------------------------
  * Binder Transaction Framing
  * -------------------------------------------------------------------------- */
+/*
+ * Contract: kira_binder_txn_init
+ *   requires:   txn != NULL (no-op if NULL); payload_buf != NULL when payload_cap > 0.
+ *   ensures:    populates transaction metadata and initializes writable txn->payload parcel.
+ *   terminates: O(1).
+ *   effects:    writes *txn.
+ */
 void kira_binder_txn_init(kira_binder_txn_t *txn, uint32_t target_handle,
                           uint32_t code, uint32_t flags,
                           uint32_t sender_uid, int32_t sender_pid,
@@ -755,7 +777,8 @@ void kira_binder_sm_init(kira_binder_sm_t *sm) {
 
 static int sm_find_by_name(const kira_binder_sm_t *sm, const char *name) {
     for (size_t i = 0U; i < KIRA_BINDER_SM_MAX_SERVICES; ++i) {
-        if (sm->entries[i].in_use && strcmp(sm->entries[i].name, name) == 0) {
+        if (sm->entries[i].in_use &&
+            strncmp(sm->entries[i].name, name, KIRA_BINDER_SERVICE_NAME_MAX) == 0) {
             return (int)i;
         }
     }
@@ -811,6 +834,9 @@ kira_binder_status_t kira_binder_sm_get(const kira_binder_sm_t *sm,
     if (!sm || !name || !out_handle) {
         return KIRA_BINDER_ERR_INVAL;
     }
+    if (strnlen(name, KIRA_BINDER_SERVICE_NAME_MAX) >= KIRA_BINDER_SERVICE_NAME_MAX) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
     int idx = sm_find_by_name(sm, name);
     if (idx < 0) {
         return KIRA_BINDER_ERR_NOT_FOUND;
@@ -840,6 +866,9 @@ kira_binder_status_t kira_binder_sm_remove(kira_binder_sm_t *sm, const char *nam
     if (!sm || !name) {
         return KIRA_BINDER_ERR_INVAL;
     }
+    if (strnlen(name, KIRA_BINDER_SERVICE_NAME_MAX) >= KIRA_BINDER_SERVICE_NAME_MAX) {
+        return KIRA_BINDER_ERR_INVAL;
+    }
     int idx = sm_find_by_name(sm, name);
     if (idx < 0) {
         return KIRA_BINDER_ERR_NOT_FOUND;
@@ -867,6 +896,14 @@ kira_binder_status_t kira_binder_sm_bind_handler(kira_binder_sm_t *sm,
     return KIRA_BINDER_OK;
 }
 
+/*
+ * Contract: sm_handle_builtin_txn
+ *   requires:   sm != NULL, txn != NULL.
+ *   ensures:    dispatches PING, INTERFACE, and authenticated IServiceManager transactions
+ *               (ADD/GET/CHECK/LIST) with bounded read-only parcel decoding.
+ *   terminates: O(KIRA_BINDER_SM_MAX_SERVICES).
+ *   effects:    may mutate *sm (ADD_SERVICE) and *reply.
+ */
 static kira_binder_status_t sm_handle_builtin_txn(kira_binder_sm_t *sm,
                                                   const kira_binder_txn_t *txn,
                                                   kira_binder_parcel_t *reply) {
@@ -954,6 +991,14 @@ static kira_binder_status_t sm_handle_builtin_txn(kira_binder_sm_t *sm,
     }
 }
 
+/*
+ * Contract: kira_binder_sm_route
+ *   requires:   sm != NULL, txn != NULL.
+ *   ensures:    routes handle 0 to built-in Service Manager and other handles to their
+ *               bound handler (suppressing reply on KIRA_BINDER_TF_ONE_WAY).
+ *   terminates: O(KIRA_BINDER_SM_MAX_SERVICES) + bound handler execution.
+ *   effects:    may mutate *sm (ADD_SERVICE) and *reply.
+ */
 kira_binder_status_t kira_binder_sm_route(kira_binder_sm_t *sm,
                                           const kira_binder_txn_t *txn,
                                           kira_binder_parcel_t *reply) {
@@ -1004,6 +1049,7 @@ const char *kira_binder_status_str(kira_binder_status_t status) {
 #define KIRA_BINDER_VIEW_STATE_FREE        0U
 #define KIRA_BINDER_VIEW_STATE_PUBLISHED   1U
 #define KIRA_BINDER_VIEW_STATE_ACQUIRED_RO 2U
+#define KIRA_BINDER_VIEW_STATE_CLAIMED     3U
 
 #define KIRA_BINDER_VIEW_FLAG_RO_SEALED 0x00000001U
 
@@ -1078,14 +1124,24 @@ static int8_t kira_binder_view_guard_i8(const kira_binder_view_channel_t *ch,
 static bool kira_binder_view_has_overlap(const kira_binder_view_channel_t *ch,
                                          uint64_t offset,
                                          uint32_t len) {
+    if (offset > UINT64_MAX - (uint64_t)len) {
+        return true;
+    }
     uint64_t end = offset + (uint64_t)len;
     for (size_t i = 0U; i < KIRA_BINDER_VIEW_MAX_SLOTS; ++i) {
         uint32_t st = atomic_load_explicit(&ch->slots[i].state, memory_order_acquire);
         if (st == KIRA_BINDER_VIEW_STATE_FREE) {
             continue;
         }
+        if (st == KIRA_BINDER_VIEW_STATE_CLAIMED) {
+            return true; /* fail-closed while another writer populates slot */
+        }
         uint64_t s_off = ch->slots[i].offset;
-        uint64_t s_end = s_off + (uint64_t)ch->slots[i].len;
+        uint64_t s_len = (uint64_t)ch->slots[i].len;
+        if (s_off > UINT64_MAX - s_len) {
+            return true;
+        }
+        uint64_t s_end = s_off + s_len;
         if (offset < s_end && s_off < end) {
             return true;
         }
@@ -1160,7 +1216,7 @@ kira_binder_status_t kira_binder_view_publish(kira_binder_view_channel_t *ch,
         uint32_t expected = KIRA_BINDER_VIEW_STATE_FREE;
         if (!atomic_compare_exchange_strong_explicit(
                 &ch->slots[i].state, &expected,
-                KIRA_BINDER_VIEW_STATE_PUBLISHED,
+                KIRA_BINDER_VIEW_STATE_CLAIMED,
                 memory_order_acq_rel, memory_order_acquire)) {
             continue;
         }
@@ -1180,7 +1236,8 @@ kira_binder_status_t kira_binder_view_publish(kira_binder_view_channel_t *ch,
         ch->slots[i].flags = KIRA_BINDER_VIEW_FLAG_RO_SEALED;
         ch->slots[i].guard_score = guard_score;
         memset(ch->slots[i].reserved, 0, sizeof(ch->slots[i].reserved));
-        atomic_store_explicit(&ch->slots[i].epoch, ep, memory_order_release);
+        atomic_store_explicit(&ch->slots[i].epoch, ep, memory_order_relaxed);
+        atomic_store_explicit(&ch->slots[i].state, KIRA_BINDER_VIEW_STATE_PUBLISHED, memory_order_release);
 
         *out_slot = (uint32_t)i;
         *out_generation = gen;
