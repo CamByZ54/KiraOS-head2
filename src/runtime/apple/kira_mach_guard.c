@@ -3271,6 +3271,8 @@ static kira_mg_verdict_t mg_gp_guard_context_bind(mg_gp_arena_t *arena,
             viol = KIRA_MG_VIOL_DOMAIN;
         } else if ((slot->flags & KIRA_MG_PFLAG_DEAD_NAME) != 0U) {
             viol = KIRA_MG_VIOL_DEAD_NAME;
+        } else if ((slot->guard_flavor & ~KIRA_MG_PFLAVOR_ALL) != 0U) {
+            viol = KIRA_MG_VIOL_FLAVOR_INVALID;
         } else if (slot->guard_flavor != KIRA_MG_PFLAVOR_NONE &&
                    !mg_gen_u64_matches(slot->guard_context, new_context)) {
             viol = KIRA_MG_VIOL_CONTEXT_MISMATCH;
@@ -3410,7 +3412,8 @@ static kira_mg_verdict_t mg_gp_guard_context_unbind(mg_gp_arena_t *arena,
             viol = KIRA_MG_VIOL_DEAD_NAME;
         } else if (slot->guard_flavor == KIRA_MG_PFLAVOR_NONE) {
             viol = KIRA_MG_VIOL_DOUBLE_UNGUARD;
-        } else if ((slot->guard_flavor & (uint8_t)flavor) != (uint8_t)flavor) {
+        } else if ((slot->guard_flavor & ~KIRA_MG_PFLAVOR_ALL) != 0U ||
+                   (slot->guard_flavor & (uint8_t)flavor) != (uint8_t)flavor) {
             viol = KIRA_MG_VIOL_FLAVOR_INVALID;
         } else if (!mg_gen_u64_matches(slot->guard_context, presented_context)) {
             viol = KIRA_MG_VIOL_CONTEXT_MISMATCH;
@@ -3709,16 +3712,29 @@ static const mg_exc_port_ring_hdr_t *mg_exc_port_ring_hdr_ro(
 /*
  * Contract: mg_exc_port_ring_destroy
  *   requires:   ring may be NULL
- *   ensures:    releases the backing hugepage/heap allocation and zeroes *ring.
- *   terminates: O(1)
- *   effects:    frees ring->buf and clears *ring
+ *   ensures:    volatile-zeroes header (or full heap fallback), advises
+ *               MADV_DONTNEED for mapped rings, releases the backing
+ *               hugepage/heap allocation, and zeroes *ring.
+ *   terminates: O(1) for mapped rings, O(usable_bytes) for heap fallback
+ *   effects:    zeroes and frees ring->buf and clears *ring
  */
 static void mg_exc_port_ring_destroy(mg_exc_port_ring_t *ring) {
     if (ring == NULL) {
         return;
     }
+    if (ring->buf.ptr != NULL) {
+        if (ring->buf.mapped_len > 0U) {
+            if (ring->buf.mapped_len >= sizeof(mg_exc_port_ring_hdr_t)) {
+                volatile_zero_bytes(ring->buf.ptr, sizeof(mg_exc_port_ring_hdr_t));
+            }
+            (void)kira_huge_dontneed(ring->buf.ptr, ring->buf.mapped_len);
+        } else if (ring->usable_bytes > 0U &&
+                   ring->usable_bytes <= (uint64_t)SIZE_MAX) {
+            volatile_zero_bytes(ring->buf.ptr, (size_t)ring->usable_bytes);
+        }
+    }
     kira_huge_free(&ring->buf);
-    ring->usable_bytes = 0ULL;
+    memset(ring, 0, sizeof(*ring));
 }
 
 /*
@@ -3727,7 +3743,7 @@ static void mg_exc_port_ring_destroy(mg_exc_port_ring_t *ring) {
  *   ensures:    allocates at least max(min_bytes, 2 MiB) aligned to
  *               KIRA_HUGE_TIER_2M via kira_huge_alloc_tier (no 4 MiB cap),
  *               initializes the ring header and genesis FNV-1a64 digest, and
- *               returns 0 on success or -1 on failure.
+ *               returns 0 on success or -1 on failure with *ring zeroed.
  *   terminates: O(1) allocation
  *   effects:    allocates ring->buf and writes header into backing memory
  */
@@ -3751,12 +3767,14 @@ static int mg_exc_port_ring_init(mg_exc_port_ring_t *ring,
     }
     if (!kira_huge_truss_buf_valid(&ring->buf, aligned_bytes)) {
         kira_huge_free(&ring->buf);
+        memset(ring, 0, sizeof(*ring));
         return -1;
     }
 
     size_t usable = (ring->buf.mapped_len > 0U) ? ring->buf.mapped_len : aligned_bytes;
     if (usable < sizeof(mg_exc_port_ring_hdr_t) + sizeof(mg_exc_port_audit_entry_t)) {
         kira_huge_free(&ring->buf);
+        memset(ring, 0, sizeof(*ring));
         return -1;
     }
 
@@ -3764,6 +3782,7 @@ static int mg_exc_port_ring_init(mg_exc_port_ring_t *ring,
     uint64_t slots = payload_bytes / (uint64_t)sizeof(mg_exc_port_audit_entry_t);
     if (slots == 0ULL) {
         kira_huge_free(&ring->buf);
+        memset(ring, 0, sizeof(*ring));
         return -1;
     }
     uint32_t cap = (slots > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)slots;
@@ -3814,7 +3833,10 @@ static void mg_exc_port_append_audit(mg_exc_port_ring_t *ring,
 
     mg_exc_port_audit_entry_t ev;
     memset(&ev, 0, sizeof(ev));
-    ev.seq_id = hdr->next_seq_id++;
+    ev.seq_id = hdr->next_seq_id;
+    if (hdr->next_seq_id < UINT64_MAX) {
+        hdr->next_seq_id++;
+    }
     ev.ts_ns = (req != NULL) ? req->ts_ns : 0ULL;
     ev.prev_digest = hdr->tail_digest;
     ev.port_name = (req != NULL) ? req->port_name : 0U;
@@ -3832,10 +3854,15 @@ static void mg_exc_port_append_audit(mg_exc_port_ring_t *ring,
         hdr->count++;
     }
     if (verdict == KIRA_MG_ALLOW) {
-        hdr->allow_count++;
+        if (hdr->allow_count < UINT32_MAX) {
+            hdr->allow_count++;
+        }
     } else {
-        hdr->deny_count++;
-        if (reason == KIRA_MG_EXCP_RSN_RATE_LIMITED) {
+        if (hdr->deny_count < UINT32_MAX) {
+            hdr->deny_count++;
+        }
+        if (reason == KIRA_MG_EXCP_RSN_RATE_LIMITED &&
+            hdr->rate_limit_count < UINT32_MAX) {
             hdr->rate_limit_count++;
         }
     }
@@ -4122,16 +4149,29 @@ static const mg_reg_arena_hdr_t *mg_reg_arena_hdr_ro(
 /*
  * Contract: mg_reg_arena_destroy
  *   requires:   arena may be NULL
- *   ensures:    releases the backing HugePage allocation and clears *arena.
- *   terminates: O(1)
- *   effects:    frees arena->buf and zeroes arena->usable_bytes
+ *   ensures:    volatile-zeroes header (or full heap fallback), advises
+ *               MADV_DONTNEED for mapped arenas, releases the backing
+ *               HugePage allocation, and zeroes *arena.
+ *   terminates: O(1) for mapped arenas, O(usable_bytes) for heap fallback
+ *   effects:    zeroes and frees arena->buf and clears *arena
  */
 static void mg_reg_arena_destroy(mg_reg_arena_t *arena) {
     if (arena == NULL) {
         return;
     }
+    if (arena->buf.ptr != NULL) {
+        if (arena->buf.mapped_len > 0U) {
+            if (arena->buf.mapped_len >= sizeof(mg_reg_arena_hdr_t)) {
+                volatile_zero_bytes(arena->buf.ptr, sizeof(mg_reg_arena_hdr_t));
+            }
+            (void)kira_huge_dontneed(arena->buf.ptr, arena->buf.mapped_len);
+        } else if (arena->usable_bytes > 0U &&
+                   arena->usable_bytes <= (uint64_t)SIZE_MAX) {
+            volatile_zero_bytes(arena->buf.ptr, (size_t)arena->usable_bytes);
+        }
+    }
     kira_huge_free(&arena->buf);
-    arena->usable_bytes = 0ULL;
+    memset(arena, 0, sizeof(*arena));
 }
 
 /*
@@ -4140,7 +4180,7 @@ static void mg_reg_arena_destroy(mg_reg_arena_t *arena) {
  *   ensures:    allocates at least max(min_bytes, 2 MiB) aligned to
  *               KIRA_HUGE_TIER_2M via kira_huge_alloc_tier (no 4 MiB cap),
  *               initializes the registry header, and returns 0 on success or
- *               -1 on failure.
+ *               -1 on failure with *arena zeroed.
  *   terminates: O(1) allocation
  *   effects:    allocates arena->buf and writes header into backing memory
  */
@@ -4161,12 +4201,14 @@ static int mg_reg_arena_init(mg_reg_arena_t *arena, size_t min_bytes) {
     }
     if (!kira_huge_truss_buf_valid(&arena->buf, aligned_bytes)) {
         kira_huge_free(&arena->buf);
+        memset(arena, 0, sizeof(*arena));
         return -1;
     }
 
     size_t usable = (arena->buf.mapped_len > 0U) ? arena->buf.mapped_len : aligned_bytes;
     if (usable < sizeof(mg_reg_arena_hdr_t) + sizeof(mg_reg_entry_t)) {
         kira_huge_free(&arena->buf);
+        memset(arena, 0, sizeof(*arena));
         return -1;
     }
 
@@ -4174,6 +4216,7 @@ static int mg_reg_arena_init(mg_reg_arena_t *arena, size_t min_bytes) {
     uint64_t slots = payload / (uint64_t)sizeof(mg_reg_entry_t);
     if (slots == 0ULL) {
         kira_huge_free(&arena->buf);
+        memset(arena, 0, sizeof(*arena));
         return -1;
     }
 
@@ -4243,8 +4286,12 @@ static int mg_reg_bind(mg_reg_arena_t *arena,
         return -1;
     }
 
+    uint64_t next_gen = 0ULL;
+    if (!mg_check_gen_u64_advance(hdr->next_generation, &next_gen)) {
+        return -1;
+    }
     uint64_t gen = hdr->next_generation;
-    hdr->next_generation = (gen == UINT64_MAX) ? 1ULL : (gen + 1ULL);
+    hdr->next_generation = next_gen;
 
     mg_reg_entry_t *slot = &entries[free_idx];
     slot->guard_token = guard_token;
@@ -4295,7 +4342,9 @@ static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
 
     if (port_name == 0U || caller_domain == 0U ||
         (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_EXC_GUARD;
     }
@@ -4309,21 +4358,27 @@ static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
         }
     }
     if (slot == NULL) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_EXC_GUARD;
     }
 
     /* Fail closed on in-memory tampering of the guard entry */
     if (!mg_reg_ct_eq_u64(slot->seal_digest, mg_reg_entry_seal(slot))) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_ANOMALY;
     }
 
     /* Block operations against already-destroyed or unguarded ports */
     if (slot->state != KIRA_MG_REG_STATE_GUARDED) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_EXC_GUARD;
     }
@@ -4333,7 +4388,9 @@ static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
         !mg_reg_ct_eq_u64(slot->guard_token, presented_token) ||
         presented_gen == 0ULL ||
         !mg_reg_ct_eq_u64(slot->generation, presented_gen)) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_EXC_GUARD;
     }
@@ -4342,12 +4399,16 @@ static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
     bool trusted_domain =
         (caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U;
     if (caller_pid != slot->owner_pid && !trusted_domain) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_SIP_BOUNDARY;
     }
     if ((caller_domain & slot->caller_domain) == 0U && !trusted_domain) {
-        hdr->violation_count++;
+        if (hdr->violation_count < UINT32_MAX) {
+            hdr->violation_count++;
+        }
         hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
         return KIRA_MG_DENY_SIP_BOUNDARY;
     }
@@ -4366,13 +4427,17 @@ static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
 
         case KIRA_MG_REG_OP_VM_PROT: {
             if ((next_vm_prot & ~KIRA_MG_VM_PROT_ALL) != 0U) {
-                hdr->violation_count++;
+                if (hdr->violation_count < UINT32_MAX) {
+                    hdr->violation_count++;
+                }
                 hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
                 return KIRA_MG_DENY_WX_VIOLATION;
             }
             uint32_t wx_bits = KIRA_MG_VM_PROT_WRITE | KIRA_MG_VM_PROT_EXECUTE;
             if (slot->cs_strict != 0U && (next_vm_prot & wx_bits) == wx_bits) {
-                hdr->violation_count++;
+                if (hdr->violation_count < UINT32_MAX) {
+                    hdr->violation_count++;
+                }
                 hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
                 return KIRA_MG_DENY_WX_VIOLATION;
             }
@@ -4383,14 +4448,18 @@ static kira_mg_verdict_t mg_reg_check_op(mg_reg_arena_t *arena,
             if (kira_mach_guard_check_port_rights(
                     slot->rights,
                     KIRA_MPORT_RIGHT_SEND | KIRA_MPORT_RIGHT_RECEIVE) != KIRA_MG_ALLOW) {
-                hdr->violation_count++;
+                if (hdr->violation_count < UINT32_MAX) {
+                    hdr->violation_count++;
+                }
                 hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
                 return KIRA_MG_DENY_RIGHTS;
             }
             break;
 
         default:
-            hdr->violation_count++;
+            if (hdr->violation_count < UINT32_MAX) {
+                hdr->violation_count++;
+            }
             hdr->last_anomaly_score = KIRA_MG_REG_SCORE_FAIL;
             return KIRA_MG_DENY_EXC_GUARD;
     }

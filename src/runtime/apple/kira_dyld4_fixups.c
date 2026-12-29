@@ -956,7 +956,7 @@ int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
 
     sym_len = (size_t)((const uint8_t *)nul - sym_ptr);
     if (out_name != NULL) {
-        if (sym_len + 1U > out_name_sz) {
+        if (sym_len >= out_name_sz) {
             return KIRA_DYLD4_ERR_BOUNDS;
         }
         memcpy(out_name, sym_ptr, sym_len + 1U);
@@ -1001,14 +1001,16 @@ void kira_dyld4_arena_free(kira_huge_buf_t *arena) {
  * Contract: kira_dyld4_stage_alloc_2m
  *   requires:   min_bytes > 0, out_stage != NULL.
  *   ensures:    on KIRA_DYLD4_OK, *out_stage holds a zeroed buffer allocated
- *               via kira_huge_alloc_tier(KIRA_HUGE_TIER_2M) sized to at least
- *               max(min_bytes, KIRA_HUGEPAGE_SIZE) rounded up to 2 MiB with no
- *               4 MiB cap; caller releases via kira_huge_free(out_stage).
+ *               via kira_huge_alloc_tier_policy(KIRA_HUGE_TIER_2M, KIRA_HUGE_FORK_STRICT)
+ *               sized to at least max(min_bytes, KIRA_HUGEPAGE_SIZE) rounded up to
+ *               2 MiB with no 4 MiB cap; mapped buffers verify dontfork_ok and
+ *               trim_verified; caller releases via kira_huge_free(out_stage).
  *   terminates: O(1)
  *   effects:    allocates memory/mmap into *out_stage.
  */
 static int kira_dyld4_stage_alloc_2m(size_t min_bytes, kira_huge_buf_t *out_stage) {
     size_t alloc_bytes;
+    kira_huge_alloc_meta_t meta;
 
     if (out_stage == NULL || min_bytes == 0U) {
         return KIRA_DYLD4_ERR_ARG;
@@ -1017,8 +1019,10 @@ static int kira_dyld4_stage_alloc_2m(size_t min_bytes, kira_huge_buf_t *out_stag
     if (alloc_bytes == 0U) {
         return KIRA_DYLD4_ERR_OVERFLOW;
     }
-    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, out_stage) ||
-        !kira_huge_truss_buf_valid(out_stage, alloc_bytes)) {
+    if (!kira_huge_alloc_tier_policy(alloc_bytes, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_STRICT, out_stage, &meta) ||
+        !kira_huge_truss_buf_valid(out_stage, alloc_bytes) ||
+        (out_stage->mapped_len > 0U && (!meta.dontfork_ok || !meta.trim_verified))) {
         kira_huge_free(out_stage);
         return KIRA_DYLD4_ERR_NOMEM;
     }
@@ -4392,8 +4396,14 @@ static int kira_dyld4_l3_sandbox_init(kira_dyld4_l3_sandbox_t *sb,
     }
 
     alloc_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
-    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &sb->arena)) {
-        return KIRA_DYLD4_ERR_NOMEM;
+    {
+        kira_huge_alloc_meta_t meta;
+        if (!kira_huge_alloc_tier_policy(alloc_bytes, KIRA_HUGE_TIER_2M, true,
+                                         KIRA_HUGE_FORK_STRICT, &sb->arena, &meta) ||
+            (sb->arena.mapped_len > 0U && (!meta.dontfork_ok || !meta.trim_verified))) {
+            kira_dyld4_l3_sandbox_free(sb);
+            return KIRA_DYLD4_ERR_NOMEM;
+        }
     }
     if (kira_dyld4_validate_rebase_arena_2m(&sb->arena, alloc_bytes) != KIRA_DYLD4_OK) {
         kira_dyld4_l3_sandbox_free(sb);
@@ -5240,10 +5250,15 @@ static int kira_dyld4_hardened_stage_init(kira_dyld4_hardened_stage_t *stage,
         return KIRA_DYLD4_ERR_OVERFLOW;
     }
 
-    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &stage->arena) ||
-        !kira_huge_truss_buf_valid(&stage->arena, alloc_bytes)) {
-        kira_huge_free(&stage->arena);
-        return KIRA_DYLD4_ERR_NOMEM;
+    {
+        kira_huge_alloc_meta_t meta;
+        if (!kira_huge_alloc_tier_policy(alloc_bytes, KIRA_HUGE_TIER_2M, true,
+                                         KIRA_HUGE_FORK_STRICT, &stage->arena, &meta) ||
+            !kira_huge_truss_buf_valid(&stage->arena, alloc_bytes) ||
+            (stage->arena.mapped_len > 0U && (!meta.dontfork_ok || !meta.trim_verified))) {
+            kira_huge_free(&stage->arena);
+            return KIRA_DYLD4_ERR_NOMEM;
+        }
     }
 
     stage->entry_cap   = stage->arena.mapped_len > 0U
@@ -5445,10 +5460,15 @@ static int kira_dyld4_atomic_planner_init(kira_dyld4_atomic_planner_t *planner,
         return KIRA_DYLD4_ERR_OVERFLOW;
     }
 
-    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &planner->arena) ||
-        !kira_huge_truss_buf_valid(&planner->arena, alloc_bytes)) {
-        kira_huge_free(&planner->arena);
-        return KIRA_DYLD4_ERR_NOMEM;
+    {
+        kira_huge_alloc_meta_t meta;
+        if (!kira_huge_alloc_tier_policy(alloc_bytes, KIRA_HUGE_TIER_2M, true,
+                                         KIRA_HUGE_FORK_STRICT, &planner->arena, &meta) ||
+            !kira_huge_truss_buf_valid(&planner->arena, alloc_bytes) ||
+            (planner->arena.mapped_len > 0U && (!meta.dontfork_ok || !meta.trim_verified))) {
+            kira_huge_free(&planner->arena);
+            return KIRA_DYLD4_ERR_NOMEM;
+        }
     }
 
     planner->plan_cap = (planner->arena.mapped_len > 0U)

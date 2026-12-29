@@ -634,7 +634,8 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
     }
 
     /* Reconcile effective entitlement flags with post-deny capability masks */
-    res.entitlement_flags = (a->entitlement_flags & b->entitlement_flags) | KIRA_IOS_ENT_APP_SANDBOX;
+    res.entitlement_flags = ((a->entitlement_flags & b->entitlement_flags) & KIRA_IOS_ENT_KNOWN_MASK) |
+                            KIRA_IOS_ENT_APP_SANDBOX;
     if ((res.portal_cap_allow & KIRA_IOS_PORTAL_NET_CLIENT) == 0U ||
         (res.landlock_net_allow & KIRA_IOS_LL_NET_CONNECT_TCP) == 0ULL) {
         res.entitlement_flags &= ~KIRA_IOS_ENT_NET_CLIENT;

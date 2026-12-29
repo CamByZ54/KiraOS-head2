@@ -2163,6 +2163,7 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
         return -EINVAL;
     }
     if (tracker->active_count > KIRA_UITOUCH_BATCH_MAX ||
+        table->nodes == NULL || table->capacity == 0U ||
         table->count > table->capacity) {
         return -EINVAL;
     }
@@ -2199,7 +2200,10 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
 
     if (ev->phase == KIRA_UITOUCH_PHASE_BEGAN) {
         uint64_t hit_id = 0ULL;
-        (void)kira_uikit_layer_table_hit_test(table, px, py, &hit_id);
+        int hit_rc = kira_uikit_layer_table_hit_test(table, px, py, &hit_id);
+        if (hit_rc != 0 && hit_rc != -ENOENT) {
+            return hit_rc;
+        }
 
         if (!slot->active) {
             if (tracker->active_count >= KIRA_UITOUCH_BATCH_MAX) {
@@ -4294,6 +4298,10 @@ static int uikit_scene_cmd_arena_create_layer(uikit_scene_layer_cmd_arena_t *are
         return -ESTALE;
     }
     uint32_t gen = (slot->generation == 0U) ? 1U : slot->generation;
+    uint64_t handle = uikit_gen_handle_pack(idx, gen);
+    if (handle == 0ULL) {
+        return -EINVAL;
+    }
     slot->generation  = gen;
     slot->z_order     = z_order;
     slot->opacity_q16 = opacity_q16;
@@ -4302,8 +4310,8 @@ static int uikit_scene_cmd_arena_create_layer(uikit_scene_layer_cmd_arena_t *are
     slot->alive       = true;
     arena->layer_live++;
 
-    *out_handle = uikit_gen_handle_pack(idx, gen);
-    return (*out_handle != 0ULL) ? 0 : -EINVAL;
+    *out_handle = handle;
+    return 0;
 }
 
 /*

@@ -156,8 +156,9 @@ static bool is_valid_page_size(uint32_t v) {
 /*
  * requires:   bytes > 0, out != NULL.
  * ensures:    on KIRA_DYLD_OK, *out holds a valid buffer allocated via
- *             kira_huge_alloc_tier(bytes, kira_huge_select_tier(bytes), ...)
- *             satisfying kira_huge_truss_buf_valid(out, bytes); on error, *out is freed/zeroed.
+ *             kira_huge_alloc_tier_policy(bytes, kira_huge_select_tier(bytes), ...)
+ *             satisfying kira_huge_truss_buf_valid(out, bytes) and trim verification
+ *             when mmap-backed; on error, *out is freed/zeroed.
  * terminates: O(1).
  * effects:    allocates size-matched mTHP/heap backing storage into *out
  *             (caller frees with kira_huge_free).
@@ -167,8 +168,11 @@ static int kira_dyld_alloc_tier_arena(size_t bytes, bool zero_init, kira_huge_bu
         return KIRA_DYLD_ERR_ARG;
     }
     kira_huge_tier_t tier = kira_huge_select_tier(bytes);
-    if (!kira_huge_alloc_tier(bytes, tier, zero_init, out) ||
-        !kira_huge_truss_buf_valid(out, bytes)) {
+    kira_huge_alloc_meta_t meta;
+    if (!kira_huge_alloc_tier_policy(bytes, tier, zero_init,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, out, &meta) ||
+        !kira_huge_truss_buf_valid(out, bytes) ||
+        (out->mapped_len > 0u && !meta.trim_verified)) {
         kira_huge_free(out);
         return KIRA_DYLD_ERR_LIMIT;
     }
@@ -1910,17 +1914,26 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
             out_index->images[i].path_len    = (uint32_t)path_len;
 
             uint32_t pos = (uint32_t)(h & hhdr.mask);
-            while (ht_slots[pos] != KIRA_DYLD_IMG_HT_EMPTY) {
-                const kira_dyld_image_entry_t *prev = &out_index->images[ht_slots[pos]];
+            bool slot_settled = false;
+            for (uint32_t probes = 0u; probes < ht_cap; probes++) {
+                uint32_t cur = ht_slots[pos];
+                if (cur == KIRA_DYLD_IMG_HT_EMPTY) {
+                    ht_slots[pos] = i;
+                    slot_settled = true;
+                    break;
+                }
+                const kira_dyld_image_entry_t *prev = &out_index->images[cur];
                 if (prev->path_offset == path_off ||
                     ((size_t)prev->path_len == path_len &&
                      memcmp(buf + (size_t)prev->path_offset, path_ptr, path_len) == 0)) {
+                    slot_settled = true;
                     break;
                 }
                 pos = (pos + 1u) & hhdr.mask;
             }
-            if (ht_slots[pos] == KIRA_DYLD_IMG_HT_EMPTY) {
-                ht_slots[pos] = i;
+            if (!slot_settled) {
+                kira_dyld_free_index(out_index);
+                return KIRA_DYLD_ERR_LIMIT;
             }
         }
     }
@@ -2422,9 +2435,15 @@ static int kira_dyld_validate_image_paths_strict(const uint8_t *buf, size_t len,
 
     uint32_t mask = ht_cap - 1u;
     uint64_t img_off = (uint64_t)hdr->images_offset;
-    uint64_t img_bytes = (uint64_t)img_cnt * (uint64_t)DYLD_IMAGE_ENTRY_SIZE;
+    uint64_t img_bytes = 0u;
     uint64_t map_off = (uint64_t)hdr->mapping_offset;
-    uint64_t map_bytes = (uint64_t)hdr->mapping_count * (uint64_t)DYLD_MAPPING_ENTRY_SIZE;
+    uint64_t map_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)img_cnt, (uint64_t)DYLD_IMAGE_ENTRY_SIZE, &img_bytes) ||
+        (hdr->mapping_count > 0u &&
+         mul_overflow_u64((uint64_t)hdr->mapping_count, (uint64_t)DYLD_MAPPING_ENTRY_SIZE, &map_bytes))) {
+        kira_huge_free(&arena);
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
     uint64_t buf_len = (uint64_t)len;
 
     for (uint32_t i = 0u; i < img_cnt; i++) {
@@ -2792,9 +2811,7 @@ static int kira_dyld_stage_slide_info_hugepage(const uint8_t *buf,
         return KIRA_DYLD_ERR_ARG;
     }
     memset(out_info, 0, sizeof(*out_info));
-    out_stage->ptr = NULL;
-    out_stage->mapped_len = 0u;
-    out_stage->hugepage_hint = false;
+    kira_huge_buf_zero(out_stage);
 
     if (smap->slide_info_size == 0u ||
         smap->slide_info_size > (uint64_t)SIZE_MAX ||
@@ -2830,8 +2847,11 @@ static int kira_dyld_stage_slide_info_hugepage(const uint8_t *buf,
                              ? KIRA_HUGEPAGE_SIZE
                              : payload_bytes;
 
-    if (!kira_huge_alloc_tier(stage_bytes, KIRA_HUGE_TIER_2M, true, out_stage) ||
-        !kira_huge_truss_buf_valid(out_stage, stage_bytes)) {
+    kira_huge_alloc_meta_t meta;
+    if (!kira_huge_alloc_tier_policy(stage_bytes, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, out_stage, &meta) ||
+        !kira_huge_truss_buf_valid(out_stage, stage_bytes) ||
+        (out_stage->mapped_len > 0u && !meta.trim_verified)) {
         kira_huge_free(out_stage);
         return KIRA_DYLD_ERR_LIMIT;
     }
@@ -3149,8 +3169,11 @@ static int kira_dyld_hardened_index_build(const uint8_t *buf, size_t len,
         memset(out_idx, 0, sizeof(*out_idx));
         return KIRA_DYLD_ERR_LIMIT;
     }
-    if (!kira_huge_alloc_tier((size_t)map_arena_bytes, KIRA_HUGE_TIER_2M, true, &out_idx->mapping_arena) ||
-        !kira_huge_truss_buf_valid(&out_idx->mapping_arena, (size_t)map_arena_bytes)) {
+    kira_huge_alloc_meta_t map_meta;
+    if (!kira_huge_alloc_tier_policy((size_t)map_arena_bytes, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, &out_idx->mapping_arena, &map_meta) ||
+        !kira_huge_truss_buf_valid(&out_idx->mapping_arena, (size_t)map_arena_bytes) ||
+        (out_idx->mapping_arena.mapped_len > 0u && !map_meta.trim_verified)) {
         kira_dyld_hardened_index_free(out_idx);
         return KIRA_DYLD_ERR_LIMIT;
     }
@@ -3173,8 +3196,11 @@ static int kira_dyld_hardened_index_build(const uint8_t *buf, size_t len,
             kira_dyld_hardened_index_free(out_idx);
             return KIRA_DYLD_ERR_LIMIT;
         }
-        if (!kira_huge_alloc_tier((size_t)img_arena_bytes, KIRA_HUGE_TIER_2M, true, &out_idx->image_arena) ||
-            !kira_huge_truss_buf_valid(&out_idx->image_arena, (size_t)img_arena_bytes)) {
+        kira_huge_alloc_meta_t img_meta;
+        if (!kira_huge_alloc_tier_policy((size_t)img_arena_bytes, KIRA_HUGE_TIER_2M, true,
+                                         KIRA_HUGE_FORK_BEST_EFFORT, &out_idx->image_arena, &img_meta) ||
+            !kira_huge_truss_buf_valid(&out_idx->image_arena, (size_t)img_arena_bytes) ||
+            (out_idx->image_arena.mapped_len > 0u && !img_meta.trim_verified)) {
             kira_dyld_hardened_index_free(out_idx);
             return KIRA_DYLD_ERR_LIMIT;
         }
@@ -3182,9 +3208,17 @@ static int kira_dyld_hardened_index_build(const uint8_t *buf, size_t len,
         out_idx->image_count = img_cnt;
 
         uint64_t map_off = (uint64_t)out_idx->hdr.mapping_offset;
-        uint64_t map_bytes = (uint64_t)out_idx->mapping_count * (uint64_t)DYLD_MAPPING_ENTRY_SIZE;
+        uint64_t map_bytes = 0u;
         uint64_t img_off = (uint64_t)out_idx->hdr.images_offset;
-        uint64_t img_bytes = (uint64_t)img_cnt * (uint64_t)DYLD_IMAGE_ENTRY_SIZE;
+        uint64_t img_bytes = 0u;
+        if ((out_idx->mapping_count > 0u &&
+             mul_overflow_u64((uint64_t)out_idx->mapping_count,
+                              (uint64_t)DYLD_MAPPING_ENTRY_SIZE, &map_bytes)) ||
+            mul_overflow_u64((uint64_t)img_cnt,
+                             (uint64_t)DYLD_IMAGE_ENTRY_SIZE, &img_bytes)) {
+            kira_dyld_hardened_index_free(out_idx);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
 
         for (uint32_t i = 0u; i < img_cnt; i++) {
             const uint8_t *e = buf + (size_t)(img_off + (uint64_t)i * (uint64_t)DYLD_IMAGE_ENTRY_SIZE);

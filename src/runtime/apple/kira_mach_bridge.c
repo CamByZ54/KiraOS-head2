@@ -2289,6 +2289,13 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             return KIRA_MACH_ERR_INVALID;
         }
         uint32_t dest_slot_idx = dest_idx_raw - 1u;
+        uint32_t *phead_chk = ctx_port_msg_head(aux);
+        uint32_t *ptail_chk = ctx_port_msg_tail(aux);
+        if (phead_chk[dest_slot_idx] != KIRA_MACH_IDX_NONE &&
+            ptail_chk[dest_slot_idx] >= ctx->msg_capacity) {
+            ctx->arena.rejected_msgs++;
+            return KIRA_MACH_ERR_GUARD;
+        }
 
         uint32_t reg_ool_slots[KIRA_MACH_MSG_MAX_DESCS];
         uint32_t reg_ool_count = 0u;
@@ -2420,7 +2427,8 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         if (rc != KIRA_MACH_OK) {
             return rc;
         }
-        if ((rcv_entry->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u) {
+        if ((rcv_entry->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u ||
+            rcv_entry->receive_refs == 0u) {
             return KIRA_MACH_ERR_NO_RIGHT;
         }
 
@@ -2434,11 +2442,13 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         uint32_t *ptail = ctx_port_msg_tail(aux);
         uint32_t head_idx = phead[rcv_slot_idx];
         uint32_t drain_steps = 0u;
+        bool found = false;
         while (head_idx != KIRA_MACH_IDX_NONE && head_idx < ctx->msg_capacity &&
                drain_steps < ctx->msg_capacity) {
             drain_steps++;
             kira_mach_msg_slot_t *cand = &ctx->msg_slots[head_idx];
             if (cand->in_use && cand->dest_port == rcv_name) {
+                found = true;
                 break;
             }
             uint32_t next_idx = mnext[head_idx];
@@ -2464,14 +2474,19 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             head_idx = next_idx;
         }
 
-        if (head_idx == KIRA_MACH_IDX_NONE || head_idx >= ctx->msg_capacity) {
-            return ((option & KIRA_MACH_RCV_TIMEOUT) != 0u)
-                       ? KIRA_MACH_ERR_TIMED_OUT
-                       : KIRA_MACH_ERR_EMPTY;
+        if (!found) {
+            if (head_idx == KIRA_MACH_IDX_NONE) {
+                return ((option & KIRA_MACH_RCV_TIMEOUT) != 0u)
+                           ? KIRA_MACH_ERR_TIMED_OUT
+                           : KIRA_MACH_ERR_EMPTY;
+            }
+            return KIRA_MACH_ERR_GUARD;
         }
 
         kira_mach_msg_slot_t *slot = &ctx->msg_slots[head_idx];
-        if (rcv_size < slot->payload_len) {
+        if (slot->payload_len < sizeof(kira_mach_msg_header_t) ||
+            (slot->payload_len & 3u) != 0u ||
+            rcv_size < slot->payload_len) {
             return KIRA_MACH_ERR_MSG_SIZE;
         }
         if (slot->payload_offset > (uint64_t)ctx->payload_pool_bytes ||
@@ -4726,11 +4741,11 @@ static kira_mach_err_t mach_hqueue_port_lookup(kira_mach_hqueue_t *hq,
     }
     uint32_t idx_part = handle & KIRA_MACH_HANDLE_INDEX_MASK;
     uint32_t gen = (handle >> KIRA_MACH_HANDLE_GEN_SHIFT) & KIRA_MACH_HANDLE_GEN_MASK;
-    if (idx_part == 0u || gen == 0u) {
+    if (idx_part == 0u || gen == 0u || gen > KIRA_MACH_HANDLE_GEN_MAX) {
         if (hq->rejected_count < UINT64_MAX) {
             hq->rejected_count++;
         }
-        return KIRA_MACH_ERR_INVALID;
+        return KIRA_MACH_ERR_GUARD;
     }
     uint32_t slot_idx = idx_part - 1u;
     if (slot_idx >= hq->port_capacity) {

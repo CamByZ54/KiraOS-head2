@@ -1677,6 +1677,7 @@ static int kira_metal_vk_staging_arena_alloc_2m(size_t min_bytes,
                                                 kira_huge_buf_t *out_buf) {
     size_t req_bytes;
     size_t aligned_bytes;
+    kira_huge_alloc_meta_t meta;
 
     if (out_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
@@ -1695,8 +1696,10 @@ static int kira_metal_vk_staging_arena_alloc_2m(size_t min_bytes,
         return KIRA_METAL_ERR_OVERFLOW;
     }
 
-    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, true, out_buf) ||
-        !kira_huge_truss_buf_valid(out_buf, aligned_bytes)) {
+    if (!kira_huge_alloc_tier_policy(aligned_bytes, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, out_buf, &meta) ||
+        !kira_huge_truss_buf_valid(out_buf, aligned_bytes) ||
+        (out_buf->mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(out_buf);
         memset(out_buf, 0, sizeof(*out_buf));
         return KIRA_METAL_ERR_NOMEM;
@@ -3539,6 +3542,7 @@ done:
 int kira_metal_vk_arena_init(kira_metal_vk_arena_t *arena, size_t initial_bytes) {
     size_t req_bytes;
     size_t cap;
+    kira_huge_alloc_meta_t meta;
 
     if (arena == NULL) {
         return KIRA_METAL_ERR_ARGS;
@@ -3556,8 +3560,10 @@ int kira_metal_vk_arena_init(kira_metal_vk_arena_t *arena, size_t initial_bytes)
         return KIRA_METAL_ERR_OVERFLOW;
     }
 
-    if (!kira_huge_alloc(req_bytes, true, &arena->slabs[0]) ||
-        !kira_huge_truss_buf_valid(&arena->slabs[0], req_bytes)) {
+    if (!kira_huge_alloc_tier_policy(req_bytes, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, &arena->slabs[0], &meta) ||
+        !kira_huge_truss_buf_valid(&arena->slabs[0], req_bytes) ||
+        (arena->slabs[0].mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(&arena->slabs[0]);
         return KIRA_METAL_ERR_NOMEM;
     }
@@ -3644,10 +3650,16 @@ int kira_metal_vk_arena_alloc(kira_metal_vk_arena_t *arena,
         next_cap = min_needed;
     }
 
-    if (!kira_huge_alloc(next_cap, true, &arena->slabs[arena->slab_count]) ||
-        !kira_huge_truss_buf_valid(&arena->slabs[arena->slab_count], next_cap)) {
-        kira_huge_free(&arena->slabs[arena->slab_count]);
-        return KIRA_METAL_ERR_NOMEM;
+    {
+        kira_huge_alloc_meta_t meta;
+        if (!kira_huge_alloc_tier_policy(next_cap, KIRA_HUGE_TIER_2M, true,
+                                         KIRA_HUGE_FORK_BEST_EFFORT,
+                                         &arena->slabs[arena->slab_count], &meta) ||
+            !kira_huge_truss_buf_valid(&arena->slabs[arena->slab_count], next_cap) ||
+            (arena->slabs[arena->slab_count].mapped_len > 0U && !meta.trim_verified)) {
+            kira_huge_free(&arena->slabs[arena->slab_count]);
+            return KIRA_METAL_ERR_NOMEM;
+        }
     }
 
     new_cap = (arena->slabs[arena->slab_count].mapped_len > 0U)
@@ -5234,6 +5246,7 @@ int kira_metal_device_new_render_pipeline(kira_metal_device_t *dev,
 int kira_metal_cmd_ring_init(kira_metal_cmd_ring_t *ring, size_t min_bytes) {
     size_t req;
     size_t cap_bytes;
+    kira_huge_alloc_meta_t meta;
 
     if (ring == NULL) {
         return KIRA_METAL_ERR_ARGS;
@@ -5251,8 +5264,10 @@ int kira_metal_cmd_ring_init(kira_metal_cmd_ring_t *ring, size_t min_bytes) {
         return KIRA_METAL_ERR_OVERFLOW;
     }
 
-    if (!kira_huge_alloc(req, true, &ring->backing) ||
-        !kira_huge_truss_buf_valid(&ring->backing, req)) {
+    if (!kira_huge_alloc_tier_policy(req, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, &ring->backing, &meta) ||
+        !kira_huge_truss_buf_valid(&ring->backing, req) ||
+        (ring->backing.mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(&ring->backing);
         return KIRA_METAL_ERR_NOMEM;
     }
@@ -6325,6 +6340,7 @@ static bool kira_metal_vk_bda_range_safe(uint64_t base_bda,
 static int kira_metal_vk_arg_ring_init(kira_metal_vk_arg_ring_t *ring,
                                        size_t min_bytes) {
     size_t req;
+    kira_huge_alloc_meta_t meta;
 
     if (ring == NULL) {
         return KIRA_METAL_ERR_ARGS;
@@ -6336,8 +6352,10 @@ static int kira_metal_vk_arg_ring_init(kira_metal_vk_arg_ring_t *ring,
     if (req == 0U) {
         return KIRA_METAL_ERR_OVERFLOW;
     }
-    if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &ring->backing) ||
-        !kira_huge_truss_buf_valid(&ring->backing, req)) {
+    if (!kira_huge_alloc_tier_policy(req, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, &ring->backing, &meta) ||
+        !kira_huge_truss_buf_valid(&ring->backing, req) ||
+        (ring->backing.mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(&ring->backing);
         memset(ring, 0, sizeof(*ring));
         return KIRA_METAL_ERR_NOMEM;
@@ -6680,6 +6698,7 @@ static int kira_metal_vk_cmd_pool_init(kira_metal_vk_cmd_pool_arena_t *pool,
                                        size_t min_bytes,
                                        kira_metal_vk_pool_handle_t *out_handle) {
     size_t req;
+    kira_huge_alloc_meta_t meta;
 
     if (pool == NULL || out_handle == NULL) {
         return KIRA_METAL_ERR_ARGS;
@@ -6692,8 +6711,10 @@ static int kira_metal_vk_cmd_pool_init(kira_metal_vk_cmd_pool_arena_t *pool,
     if (req == 0U) {
         return KIRA_METAL_ERR_OVERFLOW;
     }
-    if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &pool->backing) ||
-        !kira_huge_truss_buf_valid(&pool->backing, req)) {
+    if (!kira_huge_alloc_tier_policy(req, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, &pool->backing, &meta) ||
+        !kira_huge_truss_buf_valid(&pool->backing, req) ||
+        (pool->backing.mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(&pool->backing);
         memset(pool, 0, sizeof(*pool));
         return KIRA_METAL_ERR_NOMEM;

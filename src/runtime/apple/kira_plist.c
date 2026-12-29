@@ -26,8 +26,9 @@
  * Contract: plist_stage_arena_alloc
  *   requires:   out != NULL and min_bytes > 0.
  *   ensures:    allocates a >= max(min_bytes, KIRA_HUGEPAGE_SIZE) byte staging arena via
- *               kira_huge_alloc_tier(KIRA_HUGE_TIER_2M) and verifies postconditions with
- *               kira_huge_truss_buf_valid; on failure, *out is freed and zeroed.
+ *               kira_huge_alloc_tier_policy(KIRA_HUGE_TIER_2M, KIRA_HUGE_FORK_BEST_EFFORT)
+ *               and verifies postconditions with kira_huge_truss_buf_valid and
+ *               meta.trim_verified (for mapped regions); on failure, *out is freed and zeroed.
  *   terminates: O(1) syscall.
  *   effects:    allocates a 2 MiB MADV_HUGEPAGE arena into *out (caller frees via kira_huge_free).
  */
@@ -36,8 +37,11 @@ static int plist_stage_arena_alloc(size_t min_bytes, bool zero_init, kira_huge_b
         return KIRA_PLIST_ERR_INVAL;
     }
     size_t alloc_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
-    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, zero_init, out) ||
-        !kira_huge_truss_buf_valid(out, alloc_bytes)) {
+    kira_huge_alloc_meta_t meta;
+    if (!kira_huge_alloc_tier_policy(alloc_bytes, KIRA_HUGE_TIER_2M, zero_init,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, out, &meta) ||
+        !kira_huge_truss_buf_valid(out, alloc_bytes) ||
+        (out->mapped_len > 0u && !meta.trim_verified)) {
         kira_huge_free(out);
         return KIRA_PLIST_ERR_OVERFLOW;
     }
@@ -1377,6 +1381,9 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             vctx->traversed_edges++;
         }
         cur_idx = read_be_uint(buf + ref_off, tr->object_ref_size);
+        if (sp > UINT32_MAX - depth) {
+            return KIRA_PLIST_ERR_DEPTH;
+        }
         cur_depth = depth + sp;
         descending = true;
     }
@@ -3084,7 +3091,14 @@ static int doc_arena_grow(void **ptr_ref, uint32_t *cap_ref, kira_huge_buf_t *ar
     }
     size_t new_bytes = (size_t)new_cap * elem_sz;
     kira_huge_buf_t next = { NULL, 0u, false };
-    if (!kira_huge_alloc(new_bytes, true, &next) || next.ptr == NULL) {
+    int alloc_rc = (new_bytes >= KIRA_HUGEPAGE_SIZE)
+        ? plist_stage_arena_alloc(new_bytes, true, &next)
+        : (kira_huge_alloc(new_bytes, true, &next) &&
+           kira_huge_truss_buf_valid(&next, new_bytes)
+               ? KIRA_PLIST_OK
+               : KIRA_PLIST_ERR_OVERFLOW);
+    if (alloc_rc != KIRA_PLIST_OK || next.ptr == NULL) {
+        kira_huge_free(&next);
         return KIRA_PLIST_ERR_OVERFLOW;
     }
     if (*ptr_ref != NULL && count_used > 0u) {
@@ -4181,9 +4195,18 @@ static int doc_ref_vec_push(doc_ref_vec_t *v, uint32_t val) {
     if (v->count == v->cap) {
         uint32_t new_cap = (v->cap > KIRA_PLIST_MAX_OBJS / 2u)
                            ? KIRA_PLIST_MAX_OBJS : (v->cap * 2u);
+        _Static_assert((uint64_t)KIRA_PLIST_MAX_OBJS <= (uint64_t)(SIZE_MAX / sizeof(uint32_t)),
+                       "KIRA_PLIST_MAX_OBJS * sizeof(uint32_t) must fit in size_t");
         size_t bytes = (size_t)new_cap * sizeof(uint32_t);
         kira_huge_buf_t next = { NULL, 0u, false };
-        if (!kira_huge_alloc(bytes, false, &next) || next.ptr == NULL) {
+        int alloc_rc = (bytes >= KIRA_HUGEPAGE_SIZE)
+            ? plist_stage_arena_alloc(bytes, false, &next)
+            : (kira_huge_alloc(bytes, false, &next) &&
+               kira_huge_truss_buf_valid(&next, bytes)
+                   ? KIRA_PLIST_OK
+                   : KIRA_PLIST_ERR_OVERFLOW);
+        if (alloc_rc != KIRA_PLIST_OK || next.ptr == NULL) {
+            kira_huge_free(&next);
             return KIRA_PLIST_ERR_OVERFLOW;
         }
         memcpy(next.ptr, v->items, (size_t)v->count * sizeof(uint32_t));
@@ -4662,7 +4685,14 @@ static int ser_ensure(ser_buf_t *s, size_t extra) {
         new_cap *= 2u;
     }
     kira_huge_buf_t next = { NULL, 0u, false };
-    if (!kira_huge_alloc(new_cap, false, &next) || next.ptr == NULL) {
+    int alloc_rc = (new_cap >= KIRA_HUGEPAGE_SIZE)
+        ? plist_stage_arena_alloc(new_cap, false, &next)
+        : (kira_huge_alloc(new_cap, false, &next) &&
+           kira_huge_truss_buf_valid(&next, new_cap)
+               ? KIRA_PLIST_OK
+               : KIRA_PLIST_ERR_OVERFLOW);
+    if (alloc_rc != KIRA_PLIST_OK || next.ptr == NULL) {
+        kira_huge_free(&next);
         return KIRA_PLIST_ERR_OVERFLOW;
     }
     if (s->buf != NULL && s->len > 0u) {
@@ -4854,8 +4884,21 @@ int kira_plist_serialize_bplist(const kira_plist_doc_t *doc, kira_huge_buf_t *ou
     kira_huge_buf_t off_arena = { NULL, 0u, false };
     uint64_t *offsets = small_offsets;
     if (doc->node_count > 128u) {
+        _Static_assert((uint64_t)KIRA_PLIST_MAX_OBJS <= (uint64_t)(SIZE_MAX / sizeof(uint64_t)),
+                       "KIRA_PLIST_MAX_OBJS * sizeof(uint64_t) must fit in size_t");
+        if (doc->node_count > KIRA_PLIST_MAX_OBJS) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
         size_t obytes = (size_t)doc->node_count * sizeof(uint64_t);
-        if (!kira_huge_alloc(obytes, false, &off_arena) || off_arena.ptr == NULL) {
+        int alloc_rc = (obytes >= KIRA_HUGEPAGE_SIZE ||
+                        doc->blob_size >= KIRA_HUGEPAGE_SIZE)
+            ? plist_stage_arena_alloc(obytes, false, &off_arena)
+            : (kira_huge_alloc(obytes, false, &off_arena) &&
+               kira_huge_truss_buf_valid(&off_arena, obytes)
+                   ? KIRA_PLIST_OK
+                   : KIRA_PLIST_ERR_OVERFLOW);
+        if (alloc_rc != KIRA_PLIST_OK || off_arena.ptr == NULL) {
+            kira_huge_free(&off_arena);
             return KIRA_PLIST_ERR_OVERFLOW;
         }
         offsets = (uint64_t *)off_arena.ptr;

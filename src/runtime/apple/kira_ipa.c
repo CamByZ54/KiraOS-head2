@@ -139,20 +139,23 @@ static void copy_str(char *dst, size_t dst_cap, const char *src) {
  * Contract: alloc_huge_stage_arena
  *   requires:   out != NULL, needed > 0, needed <= KIRA_IPA_EXTRACT_MAX_BYTES.
  *   ensures:    on true, out->ptr != NULL and allocated size >= max(needed, 2 MiB)
- *               backed by kira_huge_alloc_tier (KIRA_HUGE_TIER_2M, MADV_HUGEPAGE on
- *               POSIX, no 4 MiB cap); writes allocated capacity to *out_cap if non-NULL;
+ *               backed by kira_huge_alloc_tier_policy (KIRA_HUGE_TIER_2M, MADV_HUGEPAGE
+ *               on POSIX, no 4 MiB cap) with verified munmap trims recorded in
+ *               kira_huge_alloc_meta_t; writes allocated capacity to *out_cap if non-NULL;
  *               on false, out is cleared via kira_huge_free.
  *   terminates: O(1) syscall
  *   effects:    allocates virtual memory into *out and writes *out_cap.
  */
 static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out, size_t *out_cap) {
     size_t alloc_sz;
+    kira_huge_alloc_meta_t meta;
     if (out_cap) {
         *out_cap = 0U;
     }
     if (out) {
         memset(out, 0, sizeof(*out));
     }
+    memset(&meta, 0, sizeof(meta));
     if (!out || needed == 0U || needed > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return false;
     }
@@ -162,8 +165,10 @@ static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out, size_t *
     if (alloc_sz == 0U || alloc_sz > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return false;
     }
-    if (!kira_huge_alloc_tier(alloc_sz, KIRA_HUGE_TIER_2M, true, out) ||
-        !kira_huge_truss_buf_valid(out, alloc_sz)) {
+    if (!kira_huge_alloc_tier_policy(alloc_sz, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT, out, &meta) ||
+        !kira_huge_truss_buf_valid(out, alloc_sz) ||
+        (out->mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(out);
         return false;
     }
@@ -865,6 +870,14 @@ static bool ipa_entry_strict_path_ok(const uint8_t *name, size_t len) {
     return kira_ipa_is_safe_entry(name, len) != 0;
 }
 
+/*
+ * Contract: parse_payload_entry
+ *   requires:   name != NULL, app_out != NULL, app_cap > 0, rest_out != NULL, rest_len_out != NULL.
+ *   ensures:    returns true iff name matches "Payload/<App>.app/<rest>" with a safe
+ *               non-empty <App> name, writing NUL-terminated <App> to app_out.
+ *   terminates: O(len)
+ *   effects:    writes app_out, *rest_out, and *rest_len_out on true.
+ */
 static bool parse_payload_entry(const uint8_t *name, size_t len,
                                 char *app_out, size_t app_cap,
                                 const char **rest_out, size_t *rest_len_out);
@@ -872,13 +885,14 @@ static bool parse_payload_entry(const uint8_t *name, size_t len,
 /*
  * Contract: ipa_build_extract_plan
  *   requires:   buf != NULL, out_plan != NULL.
- *   ensures:    parses EOCD and Central Directory, allocates the extraction-plan
- *               arena backed by kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...)
- *               with no 4 MiB cap (bounded by KIRA_IPA_EXTRACT_MAX_BYTES), rejects
- *               path traversal (.., leading /, NUL, \), symlink/special external
- *               attributes, and checked compression-ratio / zip-bomb totals;
- *               verifies Payload/<App>.app/ containment, Info.plist, and Mach-O
- *               executable presence. On any error, frees the arena and zeroes
+ *   ensures:    parses EOCD and Central Directory, rejects ZIP64 sentinels/locator,
+ *               allocates the extraction-plan arena backed by kira_huge_alloc_tier_policy
+ *               (KIRA_HUGE_TIER_2M, no 4 MiB cap, bounded by KIRA_IPA_EXTRACT_MAX_BYTES)
+ *               with verified munmap trims in kira_huge_alloc_meta_t, rejects path
+ *               traversal (.., leading /, NUL, \), symlink/special external attributes,
+ *               mismatched/out-of-bounds LFH headers, and checked compression-ratio /
+ *               zip-bomb totals; verifies Payload/<App>.app/ containment, Info.plist,
+ *               and Mach-O executable presence. On any error, frees the arena and zeroes
  *               *out_plan (zero partial staging).
  *   terminates: bounded by len_eocd_scan + KIRA_IPA_MAX_CD_ENTRIES.
  *   effects:    allocates out_plan->arena and writes *out_plan (zeroed on error).
@@ -898,6 +912,7 @@ static int ipa_build_extract_plan(const uint8_t *buf, size_t len,
     size_t cd_end;
     size_t needed;
     size_t alloc_sz;
+    kira_huge_alloc_meta_t alloc_meta;
     uint64_t digest = KIRA_IPA_FNV1A64_OFFSET;
     uint16_t i;
 
@@ -905,6 +920,7 @@ static int ipa_build_extract_plan(const uint8_t *buf, size_t len,
         return KIRA_IPA_ERR_ARGS;
     }
     memset(out_plan, 0, sizeof(*out_plan));
+    memset(&alloc_meta, 0, sizeof(alloc_meta));
     if (!buf) {
         return KIRA_IPA_ERR_ARGS;
     }
@@ -939,7 +955,8 @@ static int ipa_build_extract_plan(const uint8_t *buf, size_t len,
     }
     if (disk_num != 0U || cd_disk != 0U || disk_entries != total_entries ||
         total_entries == 0xFFFFU || cd_size == 0xFFFFFFFFU || cd_offset == 0xFFFFFFFFU ||
-        total_entries > KIRA_IPA_MAX_CD_ENTRIES) {
+        total_entries > KIRA_IPA_MAX_CD_ENTRIES ||
+        (pos >= 20U && rd_le32(buf + pos - 20U) == 0x07064B50U)) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
     if ((size_t)cd_offset > pos || (size_t)cd_size > (pos - (size_t)cd_offset)) {
@@ -958,8 +975,11 @@ static int ipa_build_extract_plan(const uint8_t *buf, size_t len,
     if (alloc_sz == 0U || alloc_sz > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return KIRA_IPA_ERR_OOM;
     }
-    if (!kira_huge_alloc_tier(alloc_sz, KIRA_HUGE_TIER_2M, true, &out_plan->arena) ||
-        !ipa_staging_is_hugepage_aligned(&out_plan->arena, alloc_sz)) {
+    if (!kira_huge_alloc_tier_policy(alloc_sz, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT,
+                                     &out_plan->arena, &alloc_meta) ||
+        !ipa_staging_is_hugepage_aligned(&out_plan->arena, alloc_sz) ||
+        (out_plan->arena.mapped_len > 0U && !alloc_meta.trim_verified)) {
         ipa_extract_plan_free(out_plan);
         return KIRA_IPA_ERR_OOM;
     }
@@ -1041,6 +1061,28 @@ static int ipa_build_extract_plan(const uint8_t *buf, size_t len,
             (is_dir_entry && (comp_sz != 0U || uncomp_sz != 0U))) {
             ipa_extract_plan_free(out_plan);
             return KIRA_IPA_ERR_BAD_ZIP;
+        }
+        if (cd_offset > 0U) {
+            uint16_t lfh_fname_len;
+            uint16_t lfh_extra_len;
+            size_t lfh_data_off;
+            size_t lfh_var_len;
+
+            if ((size_t)lfh_off >= (size_t)cd_offset ||
+                ((size_t)cd_offset - (size_t)lfh_off) < 30U ||
+                rd_le32(buf + lfh_off) != KIRA_IPA_ZIP_SIG_LFH) {
+                ipa_extract_plan_free(out_plan);
+                return KIRA_IPA_ERR_BAD_ZIP;
+            }
+            lfh_fname_len = rd_le16(buf + lfh_off + 26U);
+            lfh_extra_len = rd_le16(buf + lfh_off + 28U);
+            lfh_data_off  = (size_t)lfh_off + 30U;
+            lfh_var_len   = (size_t)lfh_fname_len + (size_t)lfh_extra_len;
+            if (lfh_var_len > (size_t)cd_offset - lfh_data_off ||
+                (size_t)comp_sz > (size_t)cd_offset - (lfh_data_off + lfh_var_len)) {
+                ipa_extract_plan_free(out_plan);
+                return KIRA_IPA_ERR_BAD_ZIP;
+            }
         }
 
         if (is_zip_bomb_entry(method, comp_sz, uncomp_sz, len) ||
@@ -1154,18 +1196,22 @@ typedef struct {
  *   requires:   tbl != NULL.
  *   ensures:    initializes open-addressed table for expected_entries using inline
  *               512-byte stack storage for small archives (<= 64 entries) or
- *               zeroed kira_huge_buf_t storage (64 KiB mTHP tier when >= 64 KiB).
+ *               zeroed kira_huge_buf_t storage via kira_huge_alloc_tier_policy
+ *               (64 KiB mTHP tier when >= 64 KiB) with verified munmap trims in
+ *               kira_huge_alloc_meta_t.
  *   terminates: O(cap)
- *   effects:    zeroes stack_slots or allocates tbl->backing via kira_huge_alloc_tier.
+ *   effects:    zeroes stack_slots or allocates tbl->backing via kira_huge_alloc_tier_policy.
  */
 static bool ipa_dup_table_init(ipa_dup_table_t *tbl, uint16_t expected_entries) {
     size_t cap = 128U;
     size_t bytes;
     kira_huge_tier_t min_tier;
+    kira_huge_alloc_meta_t meta;
     if (!tbl) {
         return false;
     }
     memset(tbl, 0, sizeof(*tbl));
+    memset(&meta, 0, sizeof(meta));
     if (expected_entries <= 64U) {
         tbl->slots = tbl->stack_slots;
         tbl->cap = 128U;
@@ -1183,8 +1229,11 @@ static bool ipa_dup_table_init(ipa_dup_table_t *tbl, uint16_t expected_entries) 
     }
     bytes = cap * sizeof(uint32_t);
     min_tier = (bytes >= KIRA_MTHP_64K_SIZE) ? KIRA_HUGE_TIER_64K : KIRA_HUGE_TIER_NONE;
-    if (!kira_huge_alloc_tier(bytes, min_tier, true, &tbl->backing) ||
-        !kira_huge_truss_buf_valid(&tbl->backing, bytes)) {
+    if (!kira_huge_alloc_tier_policy(bytes, min_tier, true,
+                                     KIRA_HUGE_FORK_BEST_EFFORT,
+                                     &tbl->backing, &meta) ||
+        !kira_huge_truss_buf_valid(&tbl->backing, bytes) ||
+        (tbl->backing.mapped_len > 0U && !meta.trim_verified)) {
         kira_huge_free(&tbl->backing);
         return false;
     }
@@ -1501,9 +1550,10 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
     if (!found_eocd) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
-    /* Reject multi-disk archives, mismatched entry counts, and ZIP64 sentinels */
+    /* Reject multi-disk archives, mismatched entry counts, ZIP64 sentinels, and ZIP64 EOCD locator */
     if (disk_num != 0U || cd_disk != 0U || disk_entries != total_entries ||
-        total_entries == 0xFFFFU || cd_size == 0xFFFFFFFFU || cd_offset == 0xFFFFFFFFU) {
+        total_entries == 0xFFFFU || cd_size == 0xFFFFFFFFU || cd_offset == 0xFFFFFFFFU ||
+        (pos >= 20U && rd_le32(buf + pos - 20U) == 0x07064B50U)) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
     if (total_entries > KIRA_IPA_MAX_CD_ENTRIES) {

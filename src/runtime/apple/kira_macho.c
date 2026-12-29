@@ -1240,9 +1240,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
                     goto fail;
                 }
                 err = record_segment_in_slice(&seg, out);
-            if (err != KIRA_MACHO_OK) {
-                goto fail;
-            }
+                if (err != KIRA_MACHO_OK) {
+                    goto fail;
+                }
             } else {
                 err = apply_load_command_common(cmd_ptr, cmd, cmdsize, cmd_end,
                                                 slice_size, be, out);
@@ -1327,10 +1327,14 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
                    cmd == KIRA_MACHO_LC_LOAD_DYLINKER) {
             /* Back large (> 16 KiB) variable-string load commands with tiered mTHP allocation */
             kira_huge_buf_t cmd_buf;
+            kira_huge_alloc_meta_t cmd_meta;
             memset(&cmd_buf, 0, sizeof(cmd_buf));
+            memset(&cmd_meta, 0, sizeof(cmd_meta));
             kira_huge_tier_t cmd_tier = kira_huge_select_tier((size_t)cmdsize);
-            if (!kira_huge_alloc_tier((size_t)cmdsize, cmd_tier, false, &cmd_buf) ||
-                !kira_huge_truss_buf_valid(&cmd_buf, (size_t)cmdsize)) {
+            if (!kira_huge_alloc_tier_policy((size_t)cmdsize, cmd_tier, false,
+                                             KIRA_HUGE_FORK_STRICT, &cmd_buf, &cmd_meta) ||
+                !kira_huge_truss_buf_valid(&cmd_buf, (size_t)cmdsize) ||
+                (cmd_buf.mapped_len > 0U && (!cmd_meta.dontfork_ok || !cmd_meta.trim_verified))) {
                 kira_huge_free(&cmd_buf);
                 err = KIRA_MACHO_ERR_IO;
                 goto fail;
@@ -1402,7 +1406,11 @@ static int validate_fat_descs(const uint8_t *table_buf,
         }
         descs[i].filetype = 0U;
 
-        if (descs[i].align > 31U) {
+        if (descs[i].cputype == 0U || descs[i].align > 31U) {
+            return KIRA_MACHO_ERR_FAT_BOUNDS;
+        }
+        uint64_t align_bytes = 1ULL << descs[i].align;
+        if ((descs[i].slice_offset & (align_bytes - 1ULL)) != 0ULL) {
             return KIRA_MACHO_ERR_FAT_BOUNDS;
         }
         if (descs[i].slice_offset < header_end ||
@@ -1901,12 +1909,18 @@ static int prepare_exec_arena_layout(const kira_macho_slice_t *slice,
         return KIRA_MACHO_ERR_TOO_LARGE;
     }
     size_t alloc_size = kira_huge_align_up((size_t)vm_span, KIRA_HUGEPAGE_SIZE);
-    if (alloc_size < KIRA_HUGEPAGE_SIZE) {
+    if (alloc_size < KIRA_HUGEPAGE_SIZE || alloc_size < (size_t)vm_span) {
         return KIRA_MACHO_ERR_TOO_LARGE;
     }
 
-    if (!kira_huge_alloc(alloc_size, true, &out_arena->arena) ||
-        !kira_huge_truss_buf_valid(&out_arena->arena, alloc_size)) {
+    kira_huge_alloc_meta_t arena_meta;
+    memset(&arena_meta, 0, sizeof(arena_meta));
+    if (!kira_huge_alloc_tier_policy(alloc_size, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_STRICT,
+                                     &out_arena->arena, &arena_meta) ||
+        !kira_huge_truss_buf_valid(&out_arena->arena, alloc_size) ||
+        (out_arena->arena.mapped_len > 0U &&
+         (!arena_meta.dontfork_ok || !arena_meta.trim_verified))) {
         kira_macho_free_exec_arena(out_arena);
         return KIRA_MACHO_ERR_IO;
     }
@@ -2152,8 +2166,13 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
             kira_macho_free_exec_arena(out_arena);
             return KIRA_MACHO_ERR_SEG_BOUNDS;
         }
+        if (seg->vmaddr < vm_base) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
         uint64_t arena_off = seg->vmaddr - vm_base;
-        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size)) {
+        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size) ||
+            !range_ok(seg->fileoff, seg->filesize, (uint64_t)slice_len)) {
             kira_macho_free_exec_arena(out_arena);
             return KIRA_MACHO_ERR_SEG_BOUNDS;
         }
@@ -2211,13 +2230,19 @@ int kira_macho_prepare_exec_arena_fd(const kira_macho_slice_t *slice,
             kira_macho_free_exec_arena(out_arena);
             return KIRA_MACHO_ERR_SEG_BOUNDS;
         }
+        if (seg->vmaddr < vm_base) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
         uint64_t arena_off = seg->vmaddr - vm_base;
-        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size)) {
+        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size) ||
+            !range_ok(seg->fileoff, seg->filesize, slice->slice_size)) {
             kira_macho_free_exec_arena(out_arena);
             return KIRA_MACHO_ERR_SEG_BOUNDS;
         }
         if (seg->filesize > 0ULL) {
-            if (seg->fileoff > UINT64_MAX - slice->slice_offset) {
+            if (slice->slice_offset > (uint64_t)INT64_MAX ||
+                seg->fileoff > (uint64_t)INT64_MAX - slice->slice_offset) {
                 kira_macho_free_exec_arena(out_arena);
                 return KIRA_MACHO_ERR_SEG_BOUNDS;
             }
@@ -3615,9 +3640,13 @@ static int macho_stage_verify_2m_arena(const uint8_t *image_buf,
     }
 
     kira_huge_buf_t stage;
+    kira_huge_alloc_meta_t stage_meta;
     memset(&stage, 0, sizeof(stage));
-    if (!kira_huge_alloc_tier(stage_len, KIRA_HUGE_TIER_2M, true, &stage) ||
-        !kira_huge_truss_buf_valid(&stage, stage_len)) {
+    memset(&stage_meta, 0, sizeof(stage_meta));
+    if (!kira_huge_alloc_tier_policy(stage_len, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_STRICT, &stage, &stage_meta) ||
+        !kira_huge_truss_buf_valid(&stage, stage_len) ||
+        (stage.mapped_len > 0U && (!stage_meta.dontfork_ok || !stage_meta.trim_verified))) {
         kira_huge_free(&stage);
         return KIRA_MACHO_ERR_IO;
     }
@@ -3846,9 +3875,13 @@ static int macho_stage_fat_or_thin_2m_verify(const uint8_t *image_buf,
     }
 
     kira_huge_buf_t stage;
+    kira_huge_alloc_meta_t stage_meta;
     memset(&stage, 0, sizeof(stage));
-    if (!kira_huge_alloc_tier(stage_len, KIRA_HUGE_TIER_2M, true, &stage) ||
-        !kira_huge_truss_buf_valid(&stage, stage_len)) {
+    memset(&stage_meta, 0, sizeof(stage_meta));
+    if (!kira_huge_alloc_tier_policy(stage_len, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_STRICT, &stage, &stage_meta) ||
+        !kira_huge_truss_buf_valid(&stage, stage_len) ||
+        (stage.mapped_len > 0U && (!stage_meta.dontfork_ok || !stage_meta.trim_verified))) {
         kira_huge_free(&stage);
         return KIRA_MACHO_ERR_IO;
     }
@@ -4119,9 +4152,13 @@ static int macho_validate_and_stage_segments_2m(const uint8_t *image_buf,
     }
 
     kira_huge_buf_t arena;
+    kira_huge_alloc_meta_t arena_meta;
     memset(&arena, 0, sizeof(arena));
-    if (!kira_huge_alloc_tier((size_t)aligned_span, KIRA_HUGE_TIER_2M, true, &arena) ||
-        !kira_huge_truss_buf_valid(&arena, (size_t)aligned_span)) {
+    memset(&arena_meta, 0, sizeof(arena_meta));
+    if (!kira_huge_alloc_tier_policy((size_t)aligned_span, KIRA_HUGE_TIER_2M, true,
+                                     KIRA_HUGE_FORK_STRICT, &arena, &arena_meta) ||
+        !kira_huge_truss_buf_valid(&arena, (size_t)aligned_span) ||
+        (arena.mapped_len > 0U && (!arena_meta.dontfork_ok || !arena_meta.trim_verified))) {
         kira_huge_free(&arena);
         return KIRA_MACHO_ERR_IO;
     }
