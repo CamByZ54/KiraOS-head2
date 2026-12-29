@@ -1221,12 +1221,18 @@ int kira_ns_jail_create(const char *base_dir,
         return -1;
     }
 
-    snprintf(out_jail->app_id, sizeof(out_jail->app_id), "%s", app_id);
-    snprintf(out_jail->base_dir, sizeof(out_jail->base_dir), "%s", canon_base);
+    int aid_n = snprintf(out_jail->app_id, sizeof(out_jail->app_id), "%s", app_id);
+    int base_n = snprintf(out_jail->base_dir, sizeof(out_jail->base_dir), "%s", canon_base);
+    if (aid_n < 0 || (size_t)aid_n >= sizeof(out_jail->app_id) ||
+        base_n < 0 || (size_t)base_n >= sizeof(out_jail->base_dir)) {
+        memset(out_jail, 0, sizeof(*out_jail));
+        return -1;
+    }
 
     int n = snprintf(out_jail->jail_dir, sizeof(out_jail->jail_dir),
                      "%s/%s", canon_base, app_id);
     if (n < 0 || (size_t)n >= sizeof(out_jail->jail_dir)) {
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
 
@@ -1247,6 +1253,7 @@ int kira_ns_jail_create(const char *base_dir,
     };
 
     if (mkdir_p(out_jail->jail_dir, 0750) != 0) {
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
 
@@ -1254,9 +1261,11 @@ int kira_ns_jail_create(const char *base_dir,
         int wn = snprintf(layout[i].dest, layout[i].cap, "%s/%s",
                           out_jail->jail_dir, layout[i].sub);
         if (wn < 0 || (size_t)wn >= layout[i].cap) {
+            memset(out_jail, 0, sizeof(*out_jail));
             return -1;
         }
         if (mkdir_p(layout[i].dest, layout[i].mode) != 0) {
+            memset(out_jail, 0, sizeof(*out_jail));
             return -1;
         }
     }

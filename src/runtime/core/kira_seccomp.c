@@ -3144,7 +3144,10 @@ static int kira_seccomp_l3_dual_pass_intersect(const kira_seccomp_sid_entry_t *p
     if (p_cnt > KIRA_SECCOMP_L3_MAX_SIDS || r_cnt > KIRA_SECCOMP_L3_MAX_SIDS) {
         return KIRA_SECCOMP_ERR_FULL;
     }
-    if (p_cnt == 0U || primary == NULL) {
+    if (p_cnt > 0U && primary == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (p_cnt == 0U) {
         return KIRA_SECCOMP_OK;
     }
 
@@ -3157,7 +3160,10 @@ static int kira_seccomp_l3_dual_pass_intersect(const kira_seccomp_sid_entry_t *p
         *out_mask = pass1;
         return KIRA_SECCOMP_OK;
     }
-    if (r_cnt == 0U || restricted == NULL) {
+    if (r_cnt > 0U && restricted == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (r_cnt == 0U) {
         *out_mask = 0U;
         return KIRA_SECCOMP_OK;
     }
@@ -3382,6 +3388,9 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
             return KIRA_SECCOMP_ERR_ARGS;
         }
     }
+    if (!seccomp_ret_action_is_valid(verdict)) {
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
     if ((verdict & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW &&
         (arena->hdr->effective_mask & required_mask) != required_mask) {
         return KIRA_SECCOMP_ERR_VERIFY;
@@ -3432,8 +3441,9 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
  * Contract:
  *   requires:   insns readable for insn_count elements; out_buf != NULL; out_fprog != NULL
  *   ensures:    on KIRA_SECCOMP_OK, *out_buf holds a >= 2 MiB (no 4 MiB cap) MADV_HUGEPAGE-backed
- *               copy of insns via kira_huge_alloc_tier and *out_fprog points into out_buf->ptr;
- *               fails closed and zeroes outputs on invalid args, overflow, or allocation failure
+ *               copy of insns (1 <= insn_count <= BPF_MAXINSNS) via kira_huge_alloc_tier and
+ *               *out_fprog points into out_buf->ptr; fails closed and zeroes outputs on invalid
+ *               args, overflow, or allocation failure
  *   terminates: always (O(insn_count))
  *   effects:    allocates backing storage in *out_buf and writes *out_fprog
  */
@@ -3452,7 +3462,8 @@ static int kira_seccomp_stage_fprog_2m(const struct sock_filter *insns,
         out_fprog->filter = NULL;
     }
     if (insns == NULL || out_buf == NULL || out_fprog == NULL ||
-        insn_count == 0U || insn_count > (size_t)UINT16_MAX) {
+        insn_count == 0U || insn_count > (size_t)BPF_MAXINSNS ||
+        insn_count > (size_t)UINT16_MAX) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
     if (insn_count > SIZE_MAX / sizeof(struct sock_filter)) {

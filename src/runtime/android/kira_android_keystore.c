@@ -523,7 +523,7 @@ static bool aks_fill_random(uint8_t *buf, size_t len) {
                 break;
             }
         }
-        close(fd);
+        (void)close(fd);
     }
 
     return offset == len;
@@ -1840,6 +1840,19 @@ static kira_aks_status_t aks_view_advance_epoch(aks_store_view_t *view, uint32_t
 }
 
 /*
+ * Saturating increment for uint64_t audit/telemetry counters.
+ * requires:   none (safe no-op if counter == NULL).
+ * ensures:    *counter increases by 1 iff *counter < UINT64_MAX; never wraps.
+ * terminates: O(1)
+ * effects:    updates *counter when non-NULL and below UINT64_MAX.
+ */
+static inline void aks_sat_inc_u64(uint64_t *counter) {
+    if (counter != NULL && *counter < UINT64_MAX) {
+        (*counter)++;
+    }
+}
+
+/*
  * Evaluate KeyMint policy on a store view, enforcing UID+namespace isolation,
  * key-blob MAC, lifecycle state, anti-rollback epoch, lock, purpose, time, auth, usage.
  * requires:   view != NULL, valid domain, valid alias, single-bit purpose, decision != NULL.
@@ -1887,7 +1900,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         } else {
             decision->reason = KIRA_AKS_DENY_KEY_NOT_FOUND;
         }
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, 0U,
                               false, decision->reason);
@@ -1902,7 +1915,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_BLOB_TAMPERED;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1918,7 +1931,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
     if (entry->revoked || entry->slot_state == KIRA_AKS_SLOT_REVOKED) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_KEY_REVOKED;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1929,7 +1942,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         decision->reason = (entry->slot_state == KIRA_AKS_SLOT_SUSPENDED)
                                ? KIRA_AKS_DENY_KEY_SUSPENDED
                                : KIRA_AKS_DENY_BLOB_TAMPERED;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1941,7 +1954,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
     if (cur_epoch < entry->min_allowed_epoch || cur_epoch < entry->created_epoch) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_ROLLBACK_DETECTED;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1952,7 +1965,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
     if (entry->attrs.unlocked_device_required && *view->device_locked) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_DEVICE_LOCKED;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1963,7 +1976,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
     if ((entry->attrs.purpose_mask & purpose) != purpose) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_PURPOSE_MISMATCH;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1975,7 +1988,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         now_sec < entry->attrs.active_not_before_sec) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_NOT_YET_ACTIVE;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1985,7 +1998,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         now_sec > entry->attrs.origination_expire_sec) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_EXPIRED;
-        (*view->auth_deny_count)++;
+        aks_sat_inc_u64(view->auth_deny_count);
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
                               false, decision->reason);
@@ -1997,7 +2010,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         if (last_user_auth_sec == 0U || last_user_auth_sec > now_sec) {
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_AUTH_REQUIRED;
-            (*view->auth_deny_count)++;
+            aks_sat_inc_u64(view->auth_deny_count);
             aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                                   domain, uid, namespace_id, entry->key_handle,
                                   false, decision->reason);
@@ -2008,7 +2021,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         if (age > (uint64_t)entry->attrs.auth_timeout_sec) {
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_AUTH_EXPIRED;
-            (*view->auth_deny_count)++;
+            aks_sat_inc_u64(view->auth_deny_count);
             aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                                   domain, uid, namespace_id, entry->key_handle,
                                   false, decision->reason);
@@ -2024,7 +2037,7 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_MAX_USES_EXCEEDED;
             decision->remaining_uses = 0U;
-            (*view->auth_deny_count)++;
+            aks_sat_inc_u64(view->auth_deny_count);
             aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                                   domain, uid, namespace_id, entry->key_handle,
                                   false, decision->reason);
@@ -3588,23 +3601,24 @@ kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
  * ============================================================================ */
 
 /*
- * Checked saturating addition for 0-float INT8 anomaly scoring in [0, 127].
+ * Checked saturating addition for 0-float INT8 anomaly scoring in [0, 126].
+ * Reserves 127 exclusively for fail-closed invalid/corrupted/tampered states.
  * requires:   none (handles arbitrary signed int32 inputs without UB).
- * ensures:    returns clamp(acc + delta, 0, 127) with zero signed overflow or float ops.
+ * ensures:    returns clamp(acc + delta, 0, 126) with zero signed overflow or float ops.
  * terminates: O(1)
  * effects:    none (pure).
  */
 static inline int32_t aks_checked_add_score_i32(int32_t acc, int32_t delta) {
     if (acc < 0) {
         acc = 0;
-    } else if (acc > 127) {
-        acc = 127;
+    } else if (acc > 126) {
+        acc = 126;
     }
     if (delta <= 0) {
         return acc;
     }
-    if (delta >= 127 - acc) {
-        return 127;
+    if (delta >= 126 - acc) {
+        return 126;
     }
     return acc + delta;
 }
@@ -3612,9 +3626,9 @@ static inline int32_t aks_checked_add_score_i32(int32_t acc, int32_t delta) {
 /*
  * Evaluate 0-float deterministic INT8 LSM syscall anomaly score over a store view.
  * requires:   none (fail-closed 127 on NULL/invalid view or args).
- * ensures:    returns clamped INT8 score in [0, 127] with zero floating-point ops;
+ * ensures:    returns graded INT8 score in [0, 126] with zero floating-point ops;
  *             returns 0 for a clean, hardware-backed, verified-boot authorized op,
- *             and 127 on invalid inputs, corrupted state, or key-blob MAC tampering.
+ *             and 127 exclusively on invalid inputs, corrupted state, or MAC tampering.
  * terminates: O(view->key_capacity)
  * effects:    none (read-only, 0 floating-point operations).
  */

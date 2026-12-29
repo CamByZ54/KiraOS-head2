@@ -1085,14 +1085,20 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
                 }
                 return dex_rc;
             }
-        } else if (art16_suffix_eq(name, (size_t)name_len, ".vdex", 5U) &&
-                   method == KIRA_ZIP_METHOD_STORED) {
+        } else if (art16_suffix_eq(name, (size_t)name_len, ".vdex", 5U)) {
             kira_art16_status_t vdex_rc = KIRA_ART16_ERR_VDEX_CORRUPT;
-            if ((gp_flags & 0x0001U) == 0U &&
-                comp_sz == uncomp_sz &&
-                comp_sz >= KIRA_ART16_VDEX_HEADER_SIZE &&
-                kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
-                vdex_rc = kira_art16_verify_vdex_header(apk + data_off, (size_t)comp_sz, NULL);
+            if ((gp_flags & 0x0001U) == 0U) {
+                if (method == KIRA_ZIP_METHOD_STORED) {
+                    if (comp_sz == uncomp_sz &&
+                        comp_sz >= KIRA_ART16_VDEX_HEADER_SIZE &&
+                        kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
+                        vdex_rc = kira_art16_verify_vdex_header(apk + data_off, (size_t)comp_sz, NULL);
+                    }
+                } else if (method == KIRA_ZIP_METHOD_DEFLAT) {
+                    if (comp_sz > 0U && uncomp_sz >= KIRA_ART16_VDEX_HEADER_SIZE) {
+                        vdex_rc = KIRA_ART16_OK;
+                    }
+                }
             }
             if (table != NULL) {
                 kira_art16_scan_entry_t rec;
@@ -1113,14 +1119,20 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
                 }
                 return vdex_rc;
             }
-        } else if (art16_suffix_eq(name, (size_t)name_len, ".odex", 5U) &&
-                   method == KIRA_ZIP_METHOD_STORED) {
+        } else if (art16_suffix_eq(name, (size_t)name_len, ".odex", 5U)) {
             kira_art16_status_t odex_rc = KIRA_ART16_ERR_ODEX_CORRUPT;
-            if ((gp_flags & 0x0001U) == 0U &&
-                comp_sz == uncomp_sz &&
-                comp_sz >= KIRA_ART16_OAT_HEADER_SIZE &&
-                kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
-                odex_rc = kira_art16_verify_odex_header(apk + data_off, (size_t)comp_sz, NULL);
+            if ((gp_flags & 0x0001U) == 0U) {
+                if (method == KIRA_ZIP_METHOD_STORED) {
+                    if (comp_sz == uncomp_sz &&
+                        comp_sz >= KIRA_ART16_OAT_HEADER_SIZE &&
+                        kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
+                        odex_rc = kira_art16_verify_odex_header(apk + data_off, (size_t)comp_sz, NULL);
+                    }
+                } else if (method == KIRA_ZIP_METHOD_DEFLAT) {
+                    if (comp_sz > 0U && uncomp_sz >= KIRA_ART16_OAT_HEADER_SIZE) {
+                        odex_rc = KIRA_ART16_OK;
+                    }
+                }
             }
             if (table != NULL) {
                 kira_art16_scan_entry_t rec;
@@ -2688,8 +2700,9 @@ int kira_art16_layer3_selftest(void) {
  *   ensures:    verifies ELF64 LE magic, phdr table bounds, file-backed PT_LOAD
  *               bounds (p_offset + p_filesz <= len), 16 KiB p_align power-of-two
  *               and congruence, cross-segment 16 KiB non-overlap, W^X on PT_LOAD
- *               and PT_GNU_STACK, user VA bounds, and at least one executable
- *               PT_LOAD segment for launch readiness.
+ *               and PT_GNU_STACK, non-duplicate file-backed PT_GNU_RELRO bounds,
+ *               user VA bounds, and at least one executable PT_LOAD segment for
+ *               launch readiness.
  *   terminates: O(phnum^2), bounded by KIRA_ART16_MAX_PHNUM.
  *   effects:    writes *out_exec_loads when non-NULL; 0 B .bss, 0 heap.
  */
@@ -2729,6 +2742,7 @@ static kira_art16_status_t art16_check_elf64_exec_ready_16k(
     uint32_t pt_load_count = 0U;
     uint32_t exec_loads = 0U;
     bool has_stack = false;
+    bool has_relro = false;
     uint64_t load_starts[KIRA_ART16_MAX_PHNUM];
     uint64_t load_ends[KIRA_ART16_MAX_PHNUM];
     uint32_t load_range_count = 0U;
@@ -2800,6 +2814,16 @@ static kira_art16_status_t art16_check_elf64_exec_ready_16k(
             if (p_memsz > KIRA_ART16_MAX_STACK_BYTES) {
                 return KIRA_ART16_ERR_BOUNDS;
             }
+        } else if (p_type == KIRA_PT_GNU_RELRO) {
+            if (has_relro || p_memsz == 0ULL ||
+                p_vaddr > UINT64_MAX - p_memsz ||
+                p_offset > UINT64_MAX - p_filesz ||
+                p_filesz > p_memsz ||
+                p_offset > (uint64_t)len ||
+                p_filesz > (uint64_t)len - p_offset) {
+                return KIRA_ART16_ERR_INVAL;
+            }
+            has_relro = true;
         }
     }
 

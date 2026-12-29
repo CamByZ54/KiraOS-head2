@@ -374,17 +374,26 @@ int kira_selinux_parse_ctx(const char *str, kira_selinux_ctx_t *out) {
         return KIRA_SELINUX_ERR_INVAL;
     }
 
-    const char *c1 = strchr(str, ':');
+    size_t u_scan = bounded_strnlen(str, KIRA_SELINUX_MAX_IDENT + 1U);
+    const char *c1 = memchr(str, ':', u_scan);
     if (!c1) {
-        return KIRA_SELINUX_ERR_SYNTAX;
+        return (u_scan > KIRA_SELINUX_MAX_IDENT)
+                   ? KIRA_SELINUX_ERR_OVERFLOW
+                   : KIRA_SELINUX_ERR_SYNTAX;
     }
-    const char *c2 = strchr(c1 + 1, ':');
+    size_t r_scan = bounded_strnlen(c1 + 1, KIRA_SELINUX_MAX_IDENT + 1U);
+    const char *c2 = memchr(c1 + 1, ':', r_scan);
     if (!c2) {
-        return KIRA_SELINUX_ERR_SYNTAX;
+        return (r_scan > KIRA_SELINUX_MAX_IDENT)
+                   ? KIRA_SELINUX_ERR_OVERFLOW
+                   : KIRA_SELINUX_ERR_SYNTAX;
     }
-    const char *c3 = strchr(c2 + 1, ':');
+    size_t t_scan = bounded_strnlen(c2 + 1, KIRA_SELINUX_MAX_IDENT + 1U);
+    const char *c3 = memchr(c2 + 1, ':', t_scan);
     if (!c3) {
-        return KIRA_SELINUX_ERR_SYNTAX;
+        return (t_scan > KIRA_SELINUX_MAX_IDENT)
+                   ? KIRA_SELINUX_ERR_OVERFLOW
+                   : KIRA_SELINUX_ERR_SYNTAX;
     }
 
     kira_selinux_ctx_t tmp;
@@ -773,9 +782,27 @@ static bool is_meta_char(char c) {
 }
 
 /*
+ * Contract: trailing_backslashes_odd
+ *   requires:   pat != NULL.
+ *   ensures:    returns true iff pat[0..base_len) ends with an odd number of '\' bytes,
+ *               meaning pat[base_len] is escaped and not a standalone metacharacter.
+ *   terminates: O(base_len).
+ *   effects:    none (pure).
+ */
+static bool trailing_backslashes_odd(const char *pat, size_t base_len) {
+    size_t count = 0U;
+    while (base_len > 0U && pat[base_len - 1U] == '\\') {
+        count++;
+        base_len--;
+    }
+    return (count & 1U) != 0U;
+}
+
+/*
  * Contract: classify_pattern
  *   requires:   pat != NULL, out_kind != NULL, out_stem_len != NULL, out_literal_len != NULL.
- *   ensures:    classifies pattern into EXACT, PREFIX, or WILDCARD with stem & literal lengths.
+ *   ensures:    classifies pattern into EXACT, PREFIX, or WILDCARD with stem & literal lengths;
+ *               does not classify escaped trailing suffixes as PREFIX.
  *   terminates: O(strlen(pat)).
  *   effects:    writes *out_kind, *out_stem_len, *out_literal_len.
  */
@@ -817,7 +844,8 @@ static void classify_pattern(const char *pat,
 
     /* Check if pattern is a pure prefix form: <literal_stem>(/.*)? | <literal_stem>/.* | <literal_stem>/ + * */
     bool is_prefix = false;
-    if (len >= 6 && strcmp(pat + len - 6, "(/.*)?") == 0) {
+    if (len >= 6 && strcmp(pat + len - 6, "(/.*)?") == 0 &&
+        !trailing_backslashes_odd(pat, len - 6)) {
         is_prefix = true;
         for (size_t i = 0; i < len - 6; i++) {
             if (pat[i] == '\\' && i + 1 < len - 6) {
@@ -829,7 +857,8 @@ static void classify_pattern(const char *pat,
                 break;
             }
         }
-    } else if (len >= 3 && (strcmp(pat + len - 3, "/.*") == 0)) {
+    } else if (len >= 3 && (strcmp(pat + len - 3, "/.*") == 0) &&
+               !trailing_backslashes_odd(pat, len - 3)) {
         is_prefix = true;
         for (size_t i = 0; i < len - 3; i++) {
             if (pat[i] == '\\' && i + 1 < len - 3) {
@@ -841,7 +870,8 @@ static void classify_pattern(const char *pat,
                 break;
             }
         }
-    } else if (len >= 2 && strcmp(pat + len - 2, "/*") == 0) {
+    } else if (len >= 2 && strcmp(pat + len - 2, "/*") == 0 &&
+               !trailing_backslashes_odd(pat, len - 2)) {
         is_prefix = true;
         for (size_t i = 0; i < len - 2; i++) {
             if (pat[i] == '\\' && i + 1 < len - 2) {
@@ -3135,8 +3165,8 @@ static bool str_starts_with(const char *str, const char *prefix) {
 /*
  * Contract: kira_selinux_score_policy_anomaly_i8
  *   requires:   te_arena may be NULL or valid; eval may be NULL or valid.
- *   ensures:    0-float deterministic INT8 anomaly scorer returning [0, 127]
- *               (fail-closed 127 on NULL/invalid inputs or corrupted te_arena).
+ *   ensures:    0-float deterministic INT8 anomaly scorer returning [0, 126] on valid
+ *               inputs (fail-closed 127 strictly on NULL/invalid inputs or corrupted te_arena).
  *               Returns 0 for a clean, enforcing, confined request matching MLS
  *               dominance with zero neverallow violations and valid allow rule.
  *   terminates: O(te_arena->count) when te_arena != NULL, O(1) otherwise.
@@ -3243,8 +3273,8 @@ int8_t kira_selinux_score_policy_anomaly_i8(const kira_selinux_te_arena_t *te_ar
     if (score < 0) {
         score = 0;
     }
-    if (score > 127) {
-        score = 127;
+    if (score > 126) {
+        score = 126;
     }
     return (int8_t)score;
 }
@@ -3254,7 +3284,8 @@ int8_t kira_selinux_score_policy_anomaly_i8(const kira_selinux_te_arena_t *te_ar
  *   requires:   te_arena != NULL, eval != NULL, out_decision != NULL.
  *   ensures:    enforces TE + neverallow + permissive + MLS and evaluates 0-float INT8
  *               anomaly score; fails closed in *out_decision if TE denies, !enforcing,
- *               or score > max_anomaly_score. Returns clamped INT8 score in [0, 127].
+ *               score >= 127 (fail-closed sentinel), or score > max_anomaly_score.
+ *               Returns clamped INT8 score in [0, 126] or 127 fail-closed.
  *   terminates: O(te_arena->count).
  *   effects:    writes *out_decision.
  */
@@ -3292,7 +3323,8 @@ int8_t kira_selinux_lsm_syscall_guard_i8(const kira_selinux_te_arena_t *te_arena
         return score;
     }
 
-    if (!eval->enforcing || max_anomaly_score < 0 || score > max_anomaly_score) {
+    if (!eval->enforcing || max_anomaly_score < 0 ||
+        score >= (int8_t)127 || score > max_anomaly_score) {
         out_decision->allowed = false;
         out_decision->denied_mask = eval->requested_perms;
         out_decision->err = KIRA_SELINUX_ERR_DENIED;
@@ -3534,7 +3566,7 @@ int kira_selinux_selftest(void) {
     neverallow_eval.has_type_transition = false;
 
     int8_t na_score = kira_selinux_score_policy_anomaly_i8(&te_arena, &neverallow_eval);
-    if (na_score < 96) {
+    if (na_score < 96 || na_score > 126) {
         kira_selinux_te_arena_destroy(&te_arena);
         return -21;
     }
@@ -3853,7 +3885,13 @@ int kira_selinux_selftest(void) {
         return -47;
     }
     if (kira_selinux_fc_arena_add_rule(&fc_arena, long_pat, KIRA_SELINUX_FTYPE_REG,
-                                       "u:object_r:system_file:s0") != KIRA_SELINUX_ERR_OVERFLOW) {
+                                       "u:object_r:system_file:s0") != KIRA_SELINUX_ERR_OVERFLOW ||
+        kira_selinux_fc_arena_add_rule(&fc_arena, "/data/esc\\(/.*)?",
+                                       KIRA_SELINUX_FTYPE_ANY,
+                                       "u:object_r:app_data_file:s0") != KIRA_SELINUX_OK ||
+        kira_selinux_fc_arena_match(&fc_arena, "/data/esc/child",
+                                    KIRA_SELINUX_FTYPE_ANY, &matched) != KIRA_SELINUX_ERR_NO_MATCH ||
+        kira_selinux_parse_ctx(long_id, &matched) != KIRA_SELINUX_ERR_OVERFLOW) {
         kira_selinux_fc_arena_destroy(&fc_arena);
         kira_selinux_avc_arena_destroy(&avc);
         kira_selinux_sidtab_destroy(&sidtab);

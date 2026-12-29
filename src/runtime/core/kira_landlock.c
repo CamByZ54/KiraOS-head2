@@ -825,8 +825,9 @@ int kira_ll_validate_ruleset(const kira_ll_ruleset_t *rs) {
  * Contract: kira_ll_path_is_canonical_rule
  *   requires:   path != NULL if len > 0.
  *   ensures:    returns true iff path[0..len) is NUL-terminated at path[len],
- *               starts with '/', contains no embedded NUL bytes, and contains
- *               no '..' parent-traversal path segment.
+ *               starts with '/', has no trailing slash (except "/"), no repeated
+ *               slashes, no embedded NUL/control/DEL/backslash bytes, and no '..'
+ *               parent-traversal path segment.
  *   terminates: always (linear scan of len bytes).
  *   effects:    none (pure).
  */
@@ -837,16 +838,27 @@ static bool kira_ll_path_is_canonical_rule(const char *path, size_t len) {
     if (path[0] != '/' || path[len] != '\0') {
         return false;
     }
+    if (len > 1U && path[len - 1U] == '/') {
+        return false;
+    }
     if (memchr(path, '\0', len) != NULL) {
         return false;
     }
     for (size_t i = 0U; i < len; ++i) {
-        if (path[i] == '/' &&
-            (i + 2U) < len &&
-            path[i + 1U] == '.' &&
-            path[i + 2U] == '.' &&
-            ((i + 3U) == len || path[i + 3U] == '/')) {
+        unsigned char uc = (unsigned char)path[i];
+        if (uc < 0x20U || uc == 0x7FU || uc == (unsigned char)'\\') {
             return false;
+        }
+        if (uc == (unsigned char)'/') {
+            if ((i + 1U) < len && path[i + 1U] == '/') {
+                return false;
+            }
+            if ((i + 2U) < len &&
+                path[i + 1U] == '.' &&
+                path[i + 2U] == '.' &&
+                ((i + 3U) == len || path[i + 3U] == '/')) {
+                return false;
+            }
         }
     }
     return true;
@@ -3176,6 +3188,23 @@ int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
             }
             return KIRA_LL_ERR_UNSUPPORTED_ABI;
         }
+        {
+            kira_ll_syscall_event_t load_ev;
+            memset(&load_ev, 0, sizeof(load_ev));
+            load_ev.op = KIRA_LL_OP_RULESET_LOAD;
+            load_ev.decision = KIRA_LL_ALLOW;
+            load_ev.req_rights = preflight_plan.effective_fs;
+            load_ev.abi_version = (int32_t)kernel_abi;
+            load_ev.require_landlock = require_landlock;
+            kira_ll_anomaly_verdict_t verdict;
+            int anom_rc = kira_ll_eval_syscall_anomaly(&load_ev, 0U, &verdict);
+            if (anom_rc == KIRA_LL_ERR_ANOMALY || verdict.block) {
+                if (out_plan != NULL) {
+                    *out_plan = preflight_plan;
+                }
+                return KIRA_LL_ERR_ANOMALY;
+            }
+        }
     }
 
     int worst_rc = KIRA_LL_OK;
@@ -3765,7 +3794,17 @@ static int8_t kira_ll_access_anomaly_guard_i8(const kira_ll_syscall_event_t *ev,
                            ev->decision == KIRA_LL_DENY ||
                            ev->decision == KIRA_LL_DENY_TRAVERSAL ||
                            ev->decision == KIRA_LL_DENY_INVALID);
-    if (!valid_op || !valid_decision || ev->syscall_errno < 0) {
+    bool valid_rights = true;
+    if (ev->op == KIRA_LL_OP_PATH_ACCESS ||
+        ev->op == KIRA_LL_OP_IOCTL_DEV ||
+        ev->op == KIRA_LL_OP_RULESET_LOAD) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_FS_MASK) == 0ULL);
+    } else if (ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_NET_MASK) == 0ULL);
+    } else if (ev->op == KIRA_LL_OP_IPC_SCOPE) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_SCOPE_MASK) == 0ULL);
+    }
+    if (!valid_op || !valid_decision || !valid_rights || ev->syscall_errno < 0) {
         return (int8_t)127;
     }
 
@@ -3797,7 +3836,13 @@ static int8_t kira_ll_access_anomaly_guard_i8(const kira_ll_syscall_event_t *ev,
         score += 48;
     }
 
-    if (ev->symlink_eloop) {
+    bool is_eloop = ev->symlink_eloop;
+#ifdef ELOOP
+    if (ev->syscall_errno == ELOOP) {
+        is_eloop = true;
+    }
+#endif
+    if (is_eloop) {
         score += 40;
     }
     if (ev->decision == KIRA_LL_DENY_INVALID) {

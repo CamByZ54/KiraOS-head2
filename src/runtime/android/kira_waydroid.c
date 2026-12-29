@@ -2637,10 +2637,16 @@ static int wd_binder_ctl_add_ctx(kira_wd_binder_ctx_t *ctx,
     memcpy(dev.name, node_name, name_len);
     dev.name[name_len] = '\0';
 
-    if (ioctl(fd, KIRA_BINDER_CTL_ADD, &dev) < 0) {
-        int err = errno;
-        (void)close(fd);
-        return (err > 0) ? -err : -EIO;
+    {
+        int io_rc;
+        do {
+            io_rc = ioctl(fd, KIRA_BINDER_CTL_ADD, &dev);
+        } while (io_rc < 0 && errno == EINTR);
+        if (io_rc < 0) {
+            int err = (errno > 0) ? errno : EIO;
+            (void)close(fd);
+            return -err;
+        }
     }
 
     (void)close(fd);
@@ -3051,10 +3057,14 @@ static int wd_write_cgroup_freeze(const char *path, char state_ch) {
     do {
         n = write(fd, &state_ch, 1U);
     } while (n < 0 && errno == EINTR);
-    int err = errno;
-    (void)close(fd);
+    int write_err = (n < 0 && errno > 0) ? errno : EIO;
+    int close_rc = close(fd);
+    int close_err = (close_rc != 0 && errno > 0) ? errno : EIO;
     if (n != 1) {
-        return (err > 0) ? -err : -EIO;
+        return -write_err;
+    }
+    if (close_rc != 0) {
+        return -close_err;
     }
     return 0;
 }
@@ -4155,6 +4165,17 @@ int kira_wd_lsm_score_int8(const kira_wd_lsm_features_t *feat,
     }
 
     {
+        if (feat->path_traversal_risk == (int8_t)-128 ||
+            feat->cap_priv_risk       == (int8_t)-128 ||
+            feat->ipc_ashmem_risk     == (int8_t)-128 ||
+            feat->mount_escape_risk   == (int8_t)-128 ||
+            feat->syscall_burst_z     == (int8_t)-128 ||
+            feat->zip_ratio_risk      == (int8_t)-128) {
+            out->raw_logit = 0;
+            out->risk_score = 100U;
+            out->action = KIRA_WD_ANOMALY_DENY;
+            return 0;
+        }
         int32_t f0 = (feat->path_traversal_risk > 0) ? (int32_t)feat->path_traversal_risk : 0;
         int32_t f1 = (feat->cap_priv_risk       > 0) ? (int32_t)feat->cap_priv_risk       : 0;
         int32_t f2 = (feat->ipc_ashmem_risk     > 0) ? (int32_t)feat->ipc_ashmem_risk     : 0;
@@ -4243,7 +4264,9 @@ int kira_wd_lsm_eval_launch(const kira_waydroid_launch_plan_t *plan,
         !kira_huge_truss_buf_valid(&plan->staging_arena, KIRA_WAYDROID_STAGING_MIN_BYTES)) {
         feat.mount_escape_risk = 90;
     }
-    feat.syscall_burst_z = (syscall_burst_z < 0) ? 0 : syscall_burst_z;
+    feat.syscall_burst_z = (syscall_burst_z == (int8_t)-128)
+                               ? (int8_t)-128
+                               : ((syscall_burst_z < 0) ? (int8_t)0 : syscall_burst_z);
     if (apk) {
         if (apk->has_zip_slip || !apk->has_manifest ||
             apk->entry_count == 0U ||

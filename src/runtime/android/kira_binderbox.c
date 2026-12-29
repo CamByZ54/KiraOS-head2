@@ -271,6 +271,9 @@ int kira_bbox_audit_elf64_align(const uint8_t *buf, size_t len,
     if (len < 64U) {
         return KIRA_BBOX_ERR_BAD_ELF;
     }
+    if (!kira_huge_truss_range_valid(buf, len)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
 
     kira_art16_report_t rep;
     memset(&rep, 0, sizeof(rep));
@@ -1703,7 +1706,7 @@ int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
     entry.view_id = view_id;
     entry.size_bytes = size_bytes;
     entry.memfd = (int32_t)fd;
-    entry.seal_flags = (uint32_t)cur_seals;
+    entry.seal_flags = (uint32_t)cur_seals & KIRA_BBOX_SEAL_IMMUTABLE;
     entry.transport_flags = transport_flags;
     entry.sealed = 1U;
     return kira_bbox_view_table_insert(tbl, &entry);
@@ -2832,7 +2835,9 @@ static int kira_bbox_port_view_check_use(const kira_bbox_port_view_t *view,
                                          size_t len,
                                          uint8_t write_intent) {
     if (!view || view->ref_pinned == 0U || view->mapped == 0U ||
-        view->cap_id == 0ULL || view->base_ptr == NULL || view->slice_len == 0U) {
+        view->cap_id == 0ULL || view->base_ptr == NULL || view->slice_len == 0U ||
+        view->slice_len > KIRA_BBOX_MAX_PARCEL_BYTES ||
+        !kira_huge_truss_range_valid(view->base_ptr, view->slice_len)) {
         return KIRA_BBOX_ERR_CAP;
     }
     if (write_intent != 0U && view->sealed_ro != 0U) {

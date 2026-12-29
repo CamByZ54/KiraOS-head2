@@ -953,6 +953,9 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
 
     long sys_ret = syscall(SYS_openat2, dirfd, rel_path, &how, sizeof(how));
     if (sys_ret >= 0) {
+        if (sys_ret > (long)INT_MAX) {
+            return -EOVERFLOW;
+        }
         fd = (int)sys_ret;
     } else if (errno == ENOSYS) {
         fd = open_beneath_fallback(dirfd, rel_path, open_flags);
@@ -965,7 +968,7 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
             return fd;
         }
     } else {
-        int err = errno;
+        int err = (errno != 0) ? errno : EIO;
         if (err == ELOOP) {
             kira_l3_sat_inc_u32(&g_picker_state.symlink_hits);
         } else if (err == EXDEV || err == EPERM) {
@@ -1597,11 +1600,13 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     return 0;
 }
 
+static void picker_gen_token(uint8_t out[16]);
+
 /*
  * Truss contract: commit_via_fallback_tmp
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), validated dest_name, (len == 0 || data != NULL).
- *   ensures:    creates O_EXCL temp file beneath dirfd, writes & fsyncs data, links to dest_name,
- *               and unlinks temp name; returns 0 or negative errno.
+ *   ensures:    creates O_EXCL temp file beneath dirfd with randomized nonce, writes & fsyncs data,
+ *               links to dest_name, and unlinks temp name; returns 0 or negative errno.
  *   terminates: always (at most 64 temp-name attempts).
  *   effects:    creates, writes, links, and unlinks files beneath dirfd.
  */
@@ -1614,10 +1619,14 @@ static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
     char tmp_name[128];
     int fd = -1;
     pid_t pid = getpid();
+    uint8_t tok[16];
+    picker_gen_token(tok);
+    uint64_t nonce = 0ULL;
+    memcpy(&nonce, tok, sizeof(nonce));
 
     for (unsigned int attempt = 0; attempt < 64U; attempt++) {
-        int n = snprintf(tmp_name, sizeof(tmp_name), ".kira_ptmp_%ld_%u",
-                         (long)pid, attempt);
+        int n = snprintf(tmp_name, sizeof(tmp_name), ".kira_ptmp_%ld_%016llx_%u",
+                         (long)pid, (unsigned long long)nonce, attempt);
         if (n <= 0 || (size_t)n >= sizeof(tmp_name)) {
             return -ENAMETOOLONG;
         }
@@ -1627,7 +1636,7 @@ static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
             break;
         }
         if (errno != EEXIST) {
-            return -errno;
+            return (errno != 0) ? -errno : -EIO;
         }
     }
 
