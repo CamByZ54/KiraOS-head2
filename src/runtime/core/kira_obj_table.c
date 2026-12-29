@@ -540,6 +540,54 @@ uint32_t kira_obj_count_by_object(const kira_obj_table_t *tbl,
 #define KIRA_L3_SEQLOCK_RETRIES 64u
 #define KIRA_L3_DEFER_EXT_MAGIC 0x4B334F42u /* "K3OB" */
 
+/* NT 3.5-style generic access & MAXIMUM_ALLOWED mapping bits (non-overlapping with specific rights) */
+#define KIRA_L3_GENERIC_READ     (1u << 31)
+#define KIRA_L3_GENERIC_WRITE    (1u << 30)
+#define KIRA_L3_GENERIC_EXECUTE  (1u << 29)
+#define KIRA_L3_GENERIC_ALL      (1u << 28)
+#define KIRA_L3_MAXIMUM_ALLOWED  (1u << 25)
+#define KIRA_L3_GENERIC_KNOWN_MASK \
+    (KIRA_L3_GENERIC_READ | KIRA_L3_GENERIC_WRITE | \
+     KIRA_L3_GENERIC_EXECUTE | KIRA_L3_GENERIC_ALL | \
+     KIRA_L3_MAXIMUM_ALLOWED)
+
+typedef struct {
+    uint32_t generic_read;
+    uint32_t generic_write;
+    uint32_t generic_exec;
+    uint32_t generic_all;
+} kira_l3_generic_map_t;
+
+static const kira_l3_generic_map_t KIRA_L3_GENERIC_MAPS[5] = {
+    /* KIRA_OBJ_NONE (unused) */
+    { 0u, 0u, 0u, 0u },
+    /* KIRA_OBJ_NT_HANDLE */
+    { KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_QUERY_INFO,
+      KIRA_OBJ_RIGHT_WRITE,
+      KIRA_OBJ_RIGHT_EXEC,
+      KIRA_OBJ_RIGHT_ALL_VALID },
+    /* KIRA_OBJ_MACH_PORT */
+    { KIRA_OBJ_RIGHT_RECEIVE | KIRA_OBJ_RIGHT_QUERY_INFO,
+      KIRA_OBJ_RIGHT_SEND | KIRA_OBJ_RIGHT_SEND_ONCE,
+      KIRA_OBJ_RIGHT_EXEC,
+      KIRA_OBJ_RIGHT_ALL_VALID },
+    /* KIRA_OBJ_BINDER_REF */
+    { KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_RECEIVE | KIRA_OBJ_RIGHT_QUERY_INFO,
+      KIRA_OBJ_RIGHT_WRITE | KIRA_OBJ_RIGHT_SEND,
+      KIRA_OBJ_RIGHT_EXEC,
+      KIRA_OBJ_RIGHT_ALL_VALID },
+    /* KIRA_OBJ_LINUX_FD */
+    { KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_QUERY_INFO,
+      KIRA_OBJ_RIGHT_WRITE,
+      KIRA_OBJ_RIGHT_EXEC,
+      KIRA_OBJ_RIGHT_ALL_VALID }
+};
+
+typedef struct {
+    _Atomic uint32_t audit_mask;
+    uint32_t         scope_tag;
+} kira_l3_audit_sidecar_t;
+
 typedef struct {
     uint32_t         uid;
     uint32_t         limit;
@@ -553,7 +601,11 @@ typedef struct {
     uint32_t              quota_configured;
     uint64_t              ns_hash_key[2];
     kira_l3_quota_entry_t quotas[KIRA_L3_QUOTA_BUCKETS];
+    kira_huge_buf_t       audit_slabs[KIRA_L3_MAX_DIR_SLABS];
 } kira_l3_defer_ext_t;
+
+_Static_assert(sizeof(kira_l3_audit_sidecar_t) == 8u,
+               "kira_l3_audit_sidecar_t must be 8 B");
 
 _Static_assert(sizeof(kira_l3_obj_slot_t) == 64u,
                "kira_l3_obj_slot_t must remain exactly 64 B");
@@ -1008,7 +1060,17 @@ void kira_l3_obj_mgr_destroy(kira_l3_obj_mgr_t *mgr) {
         kira_huge_free(&mgr->dir_buf);
     }
     kira_huge_free(&mgr->ns_buf);
-    kira_huge_free(&mgr->defer_buf);
+    if (mgr->defer_buf.ptr != NULL) {
+        kira_l3_defer_ext_t *ext = l3_mgr_ext(mgr);
+        if (ext != NULL) {
+            for (uint32_t i = 0u; i < mgr->num_slabs && i < KIRA_L3_MAX_DIR_SLABS; ++i) {
+                if (ext->audit_slabs[i].ptr != NULL) {
+                    kira_huge_free(&ext->audit_slabs[i]);
+                }
+            }
+        }
+        kira_huge_free(&mgr->defer_buf);
+    }
     memset(mgr, 0, sizeof(*mgr));
 }
 
@@ -1270,6 +1332,16 @@ uint32_t kira_l3_defer_drain(kira_l3_obj_mgr_t *mgr) {
             if (qidx != KIRA_L3_QUOTA_NONE) {
                 l3_quota_return_idx(ext, qidx);
             }
+            if (ext != NULL) {
+                uint64_t sidx = gidx >> KIRA_L3_SLAB_IDX_SHIFT;
+                uint64_t lidx = gidx & KIRA_L3_SLOT_IDX_MASK;
+                if (sidx < KIRA_L3_MAX_DIR_SLABS && ext->audit_slabs[sidx].ptr != NULL) {
+                    kira_l3_audit_sidecar_t *sc =
+                        (kira_l3_audit_sidecar_t *)ext->audit_slabs[sidx].ptr;
+                    atomic_store_explicit(&sc[lidx].audit_mask, 0u, memory_order_release);
+                    sc[lidx].scope_tag = 0u;
+                }
+            }
             uint32_t bumped = next_gen_id(s->gen_id);
             memset(s, 0, sizeof(*s));
             s->gen_id = bumped;
@@ -1291,6 +1363,153 @@ uint32_t kira_l3_defer_drain(kira_l3_obj_mgr_t *mgr) {
         q->drained_total = UINT32_MAX;
     }
     return drained;
+}
+
+/*
+ * Truss contract (parallel per-slab audit sidecar accessor):
+ *   requires:   ext != NULL, gidx < (uint64_t)KIRA_L3_MAX_DIR_SLABS * KIRA_L3_SLOTS_PER_SLAB.
+ *   ensures:    returns pointer to 8 B sidecar for gidx, lazily allocating the 256 KiB slab
+ *               sidecar buffer when create is true; returns NULL on bounds error or OOM.
+ *   terminates: always (O(1) steady-state; bounded slab zero-init on first touch).
+ *   effects:    may allocate ext->audit_slabs[sidx] when create is true.
+ */
+static kira_l3_audit_sidecar_t *l3_audit_sidecar_get(kira_l3_defer_ext_t *ext,
+                                                     uint64_t gidx,
+                                                     bool create) {
+    if (ext == NULL) {
+        return NULL;
+    }
+    uint64_t sidx = gidx >> KIRA_L3_SLAB_IDX_SHIFT;
+    uint64_t lidx = gidx & KIRA_L3_SLOT_IDX_MASK;
+    if (sidx >= KIRA_L3_MAX_DIR_SLABS) {
+        return NULL;
+    }
+    if (ext->audit_slabs[sidx].ptr == NULL) {
+        if (!create) {
+            return NULL;
+        }
+        size_t sidecar_bytes = (size_t)KIRA_L3_SLOTS_PER_SLAB * sizeof(kira_l3_audit_sidecar_t);
+        if (!kira_huge_alloc_tier(sidecar_bytes, KIRA_HUGE_TIER_64K, true,
+                                  &ext->audit_slabs[sidx])) {
+            return NULL;
+        }
+        kira_l3_audit_sidecar_t *arr = (kira_l3_audit_sidecar_t *)ext->audit_slabs[sidx].ptr;
+        for (uint32_t i = 0u; i < KIRA_L3_SLOTS_PER_SLAB; ++i) {
+            atomic_init(&arr[i].audit_mask, 0u);
+            arr[i].scope_tag = 0u;
+        }
+    }
+    kira_l3_audit_sidecar_t *arr = (kira_l3_audit_sidecar_t *)ext->audit_slabs[sidx].ptr;
+    return &arr[lidx];
+}
+
+/*
+ * Truss contract (NT5-style one-shot atomic audit_mask CAS latch):
+ *   requires:   mgr != NULL, right_mask != 0, (right_mask & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0.
+ *   ensures:    verifies handle and CapVault MAC, then atomically latches right_mask into the
+ *               parallel slab sidecar audit_mask via atomic_compare_exchange_weak_explicit;
+ *               writes exact newly latched bits (right_mask & ~prev) to *out_newly_latched so
+ *               each right emits an audit event at most once per handle lifetime.
+ *   terminates: always (bounded CAS retry loop on live slot sidecar).
+ *   effects:    may lazily allocate slab sidecar, updates sidecar audit_mask, writes *out_newly_latched.
+ */
+static kira_obj_err_t kira_l3_obj_audit_latch(kira_l3_obj_mgr_t *mgr,
+                                              kira_handle_t handle,
+                                              uint32_t right_mask,
+                                              uint32_t *out_newly_latched) {
+    if (out_newly_latched != NULL) {
+        *out_newly_latched = 0u;
+    }
+    if (mgr == NULL || right_mask == 0u ||
+        (right_mask & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    kira_l3_defer_ext_t *ext = l3_mgr_ext(mgr);
+    if (ext == NULL) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    kira_l3_audit_sidecar_t *sc = l3_audit_sidecar_get(ext, gidx, true);
+    if (sc == NULL) {
+        return KIRA_OBJ_ERR_FULL;
+    }
+    uint32_t cur = atomic_load_explicit(&sc->audit_mask, memory_order_acquire);
+    for (;;) {
+        uint32_t next = cur | right_mask;
+        if (next == cur) {
+            if (out_newly_latched != NULL) {
+                *out_newly_latched = 0u;
+            }
+            return KIRA_OBJ_OK;
+        }
+        if (atomic_compare_exchange_weak_explicit(&sc->audit_mask, &cur, next,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            if (out_newly_latched != NULL) {
+                *out_newly_latched = right_mask & ~cur;
+            }
+            return KIRA_OBJ_OK;
+        }
+    }
+}
+
+/*
+ * Truss contract (NT 3.5-style MAXIMUM_ALLOWED & generic access mapping):
+ *   requires:   is_valid_type(type), desired_access != 0, out_mapped != NULL,
+ *               (granted_ceiling & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0.
+ *   ensures:    zeroes *out_mapped on entry/error; rejects unknown bits with KIRA_OBJ_ERR_INVALID;
+ *               maps KIRA_L3_MAXIMUM_ALLOWED to granted_ceiling (denying if 0); maps generic bits
+ *               via .rodata KIRA_L3_GENERIC_MAPS and fails closed with KIRA_OBJ_ERR_ACCESS_DENIED
+ *               if granted_ceiling != 0 and any mapped bit exceeds granted_ceiling.
+ *   terminates: always (O(1), branch-bounded).
+ *   effects:    writes *out_mapped when non-NULL; no table state mutated.
+ */
+static kira_obj_err_t kira_l3_map_generic_rights(kira_obj_type_t type,
+                                                 uint32_t desired_access,
+                                                 uint32_t granted_ceiling,
+                                                 uint32_t *out_mapped) {
+    if (out_mapped != NULL) {
+        *out_mapped = 0u;
+    }
+    if (out_mapped == NULL || !is_valid_type(type) || desired_access == 0u ||
+        (granted_ceiling & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u ||
+        (desired_access & ~(KIRA_OBJ_RIGHT_ALL_VALID | KIRA_L3_GENERIC_KNOWN_MASK)) != 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    if ((desired_access & KIRA_L3_MAXIMUM_ALLOWED) != 0u) {
+        if (granted_ceiling == 0u) {
+            return KIRA_OBJ_ERR_ACCESS_DENIED;
+        }
+        *out_mapped = granted_ceiling;
+        return KIRA_OBJ_OK;
+    }
+    const kira_l3_generic_map_t *m = &KIRA_L3_GENERIC_MAPS[(uint32_t)type];
+    uint32_t mapped = desired_access & KIRA_OBJ_RIGHT_ALL_VALID;
+    if ((desired_access & KIRA_L3_GENERIC_READ) != 0u) {
+        mapped |= m->generic_read;
+    }
+    if ((desired_access & KIRA_L3_GENERIC_WRITE) != 0u) {
+        mapped |= m->generic_write;
+    }
+    if ((desired_access & KIRA_L3_GENERIC_EXECUTE) != 0u) {
+        mapped |= m->generic_exec;
+    }
+    if ((desired_access & KIRA_L3_GENERIC_ALL) != 0u) {
+        mapped |= m->generic_all;
+    }
+    if (mapped == 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    if (granted_ceiling != 0u && (mapped & ~granted_ceiling) != 0u) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    *out_mapped = mapped;
+    return KIRA_OBJ_OK;
 }
 
 /*
@@ -2177,6 +2396,42 @@ int kira_obj_table_selftest(void) {
         kira_l3_obj_batch_guard_i8(&mgr, 64u, 0u) >= (int8_t)127) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -27;
+    }
+
+    /* Replayable Case 7: One-shot audit_mask CAS latch & MAXIMUM_ALLOWED generic mapping */
+    uint32_t newly_latched = 0u;
+    uint32_t mapped_rights = 0u;
+    if (kira_l3_obj_audit_latch(&mgr, h_seq, KIRA_OBJ_RIGHT_READ, &newly_latched) != KIRA_OBJ_OK ||
+        newly_latched != KIRA_OBJ_RIGHT_READ ||
+        kira_l3_obj_audit_latch(&mgr, h_seq, KIRA_OBJ_RIGHT_READ, &newly_latched) != KIRA_OBJ_OK ||
+        newly_latched != 0u ||
+        kira_l3_obj_audit_latch(&mgr, h_seq, KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_CLOSE,
+                                &newly_latched) != KIRA_OBJ_OK ||
+        newly_latched != KIRA_OBJ_RIGHT_CLOSE ||
+        kira_l3_obj_audit_latch(&mgr, q_h2, KIRA_OBJ_RIGHT_READ, &newly_latched) != KIRA_OBJ_ERR_STALE_HANDLE ||
+        kira_l3_obj_audit_latch(&mgr, h_seq, 0u, &newly_latched) != KIRA_OBJ_ERR_INVALID) {
+        kira_l3_obj_mgr_destroy(&mgr);
+        return -28;
+    }
+    if (kira_l3_map_generic_rights(KIRA_OBJ_NT_HANDLE, KIRA_L3_MAXIMUM_ALLOWED,
+                                   KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_CLOSE,
+                                   &mapped_rights) != KIRA_OBJ_OK ||
+        mapped_rights != (KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_CLOSE) ||
+        kira_l3_map_generic_rights(KIRA_OBJ_NT_HANDLE, KIRA_L3_MAXIMUM_ALLOWED, 0u,
+                                   &mapped_rights) != KIRA_OBJ_ERR_ACCESS_DENIED ||
+        kira_l3_map_generic_rights(KIRA_OBJ_MACH_PORT, KIRA_L3_GENERIC_WRITE,
+                                   KIRA_OBJ_RIGHT_SEND | KIRA_OBJ_RIGHT_SEND_ONCE,
+                                   &mapped_rights) != KIRA_OBJ_OK ||
+        mapped_rights != (KIRA_OBJ_RIGHT_SEND | KIRA_OBJ_RIGHT_SEND_ONCE) ||
+        kira_l3_map_generic_rights(KIRA_OBJ_NT_HANDLE, KIRA_L3_GENERIC_WRITE,
+                                   KIRA_OBJ_RIGHT_READ,
+                                   &mapped_rights) != KIRA_OBJ_ERR_ACCESS_DENIED ||
+        kira_l3_map_generic_rights(KIRA_OBJ_NONE, KIRA_L3_GENERIC_READ, 0u,
+                                   &mapped_rights) != KIRA_OBJ_ERR_INVALID ||
+        kira_l3_map_generic_rights(KIRA_OBJ_NT_HANDLE, (1u << 26), 0u,
+                                   &mapped_rights) != KIRA_OBJ_ERR_INVALID) {
+        kira_l3_obj_mgr_destroy(&mgr);
+        return -29;
     }
 
     kira_l3_obj_mgr_destroy(&mgr);

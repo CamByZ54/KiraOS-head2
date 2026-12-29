@@ -2636,6 +2636,241 @@ static int kira_bbox_reply_arena_reset_pages(kira_bbox_reply_arena_t *arena) {
     return KIRA_BBOX_OK;
 }
 
+#define KIRA_BBOX_PORT_MSG_MAGIC         0x4B42504DU
+#define KIRA_BBOX_PORT_MSG_VERSION       1U
+#define KIRA_BBOX_PORT_MSG_REQUEST       1U
+#define KIRA_BBOX_PORT_MSG_REPLY         2U
+#define KIRA_BBOX_PORT_MSG_CALLBACK_REQ  3U
+#define KIRA_BBOX_PORT_MSG_DATA_INFO     4U
+#define KIRA_BBOX_PORT_FLAG_VIEW_PINNED  (1U << 0)
+#define KIRA_BBOX_PORT_FLAG_SEALED_RO    (1U << 1)
+#define KIRA_BBOX_PORT_FLAG_ALLOWED_MASK 0x03U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t msg_type;
+    uint32_t data_len;
+    uint32_t total_len;
+    uint64_t msg_id;
+    uint64_t callback_id;
+    uint32_t caller_uid;
+    uint32_t caller_pid;
+    uint32_t lsm_sid;
+    uint32_t flags;
+    uint64_t view_cap_id;
+    uint32_t crc32c;
+    uint32_t reserved;
+} kira_bbox_port_msg_hdr_t;
+
+typedef struct {
+    uint64_t cap_id;
+    void    *base_ptr;
+    size_t   slice_len;
+    uint32_t caller_uid;
+    uint32_t lsm_sid;
+    uint32_t binder_handle;
+    uint8_t  ref_pinned;
+    uint8_t  mapped;
+    uint8_t  sealed_ro;
+    uint8_t  reserved;
+} kira_bbox_port_view_t;
+
+_Static_assert(sizeof(kira_bbox_port_msg_hdr_t) == 64U,
+               "kira_bbox_port_msg_hdr_t must be exactly 64 B");
+_Static_assert(offsetof(kira_bbox_port_msg_hdr_t, crc32c) == 56U,
+               "kira_bbox_port_msg_hdr_t.crc32c must sit at offset 56");
+_Static_assert(offsetof(kira_bbox_port_msg_hdr_t, reserved) == 60U,
+               "kira_bbox_port_msg_hdr_t.reserved must sit at offset 60");
+_Static_assert(sizeof(kira_bbox_port_view_t) == 40U,
+               "kira_bbox_port_view_t must be exactly 40 B");
+
+/*
+ * Contract: kira_bbox_port_msg_hdr_seal_crc
+ *   requires:   hdr != NULL.
+ *   ensures:    clears hdr->reserved and populates hdr->crc32c over bytes [0, 56).
+ *   terminates: O(1) (56-byte CRC32C).
+ *   effects:    writes hdr->reserved and hdr->crc32c only (0 B .bss).
+ */
+static int kira_bbox_port_msg_hdr_seal_crc(kira_bbox_port_msg_hdr_t *hdr) {
+    if (!hdr) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    hdr->reserved = 0U;
+    hdr->crc32c = kira_bbox_crc32c(hdr, offsetof(kira_bbox_port_msg_hdr_t, crc32c));
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_port_msg_hdr_validate
+ *   requires:   hdr != NULL.
+ *   ensures:    captures *hdr once onto the stack and returns KIRA_BBOX_OK iff magic, version,
+ *               msg_type, non-wrapping 64-bit msg_id/callback_id, peer UID/PID/SID,
+ *               overflow-safe data_len + sizeof(*hdr) <= total_len (respecting optional
+ *               max_total_len with no artificial 4 MiB cap), view_cap_id flag consistency,
+ *               reserved == 0, and CRC32C all verify.
+ *   terminates: O(1).
+ *   effects:    none (pure read via single stack capture; 0 B .bss).
+ */
+static int kira_bbox_port_msg_hdr_validate(const kira_bbox_port_msg_hdr_t *hdr,
+                                           uint32_t expected_uid,
+                                           uint32_t expected_lsm_sid,
+                                           uint32_t max_total_len) {
+    if (!hdr) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    kira_bbox_port_msg_hdr_t snap = *hdr;
+
+    if (snap.magic != KIRA_BBOX_PORT_MSG_MAGIC ||
+        snap.version != KIRA_BBOX_PORT_MSG_VERSION ||
+        snap.reserved != 0U ||
+        (snap.flags & ~KIRA_BBOX_PORT_FLAG_ALLOWED_MASK) != 0U) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    switch (snap.msg_type) {
+    case KIRA_BBOX_PORT_MSG_REQUEST:
+    case KIRA_BBOX_PORT_MSG_REPLY:
+    case KIRA_BBOX_PORT_MSG_CALLBACK_REQ:
+    case KIRA_BBOX_PORT_MSG_DATA_INFO:
+        break;
+    default:
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    if (snap.msg_id == 0ULL || snap.msg_id == UINT64_MAX) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    if (snap.msg_type == KIRA_BBOX_PORT_MSG_CALLBACK_REQ &&
+        (snap.callback_id == 0ULL || snap.callback_id == UINT64_MAX)) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    if (snap.caller_pid == 0U || snap.caller_pid == UINT32_MAX ||
+        snap.caller_uid == UINT32_MAX) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if ((expected_uid != 0U && snap.caller_uid != expected_uid) ||
+        (expected_lsm_sid != 0U && snap.lsm_sid != expected_lsm_sid)) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    uint64_t required_total = 0ULL;
+    if (!kira_bbox_add_u64((uint64_t)snap.data_len,
+                           (uint64_t)sizeof(kira_bbox_port_msg_hdr_t),
+                           &required_total) ||
+        required_total > (uint64_t)snap.total_len ||
+        (uint64_t)snap.total_len > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (max_total_len != 0U && snap.total_len > max_total_len) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    bool pin_flag = (snap.flags & KIRA_BBOX_PORT_FLAG_VIEW_PINNED) != 0U;
+    if (pin_flag != (snap.view_cap_id != 0ULL)) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    if (kira_bbox_crc32c(&snap, offsetof(kira_bbox_port_msg_hdr_t, crc32c)) != snap.crc32c) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_port_view_pin_and_bind
+ *   requires:   caps != NULL, out != NULL, base_ptr != NULL,
+ *               0 < slice_len <= KIRA_BBOX_MAX_PARCEL_BYTES, sealed_ro <= 1,
+ *               required_rights != 0.
+ *   ensures:    acquires a capability reference via kira_bbox_cap_acquire_ref strictly
+ *               BEFORE binding base_ptr/slice_len into *out; on failure *out remains zeroed.
+ *   terminates: O(1).
+ *   effects:    increments capability inflight_refs in *caps and writes *out on success (0 B .bss).
+ */
+static int kira_bbox_port_view_pin_and_bind(kira_bbox_cap_table_t *caps,
+                                            uint64_t cap_id,
+                                            uint32_t caller_uid,
+                                            uint32_t lsm_sid,
+                                            uint32_t required_rights,
+                                            void *base_ptr,
+                                            size_t slice_len,
+                                            uint8_t sealed_ro,
+                                            kira_bbox_port_view_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!caps || !out || !base_ptr || slice_len == 0U ||
+        slice_len > KIRA_BBOX_MAX_PARCEL_BYTES || sealed_ro > 1U ||
+        !kira_huge_truss_range_valid(base_ptr, slice_len)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    uint32_t binder_handle = 0U;
+    int rc = kira_bbox_cap_acquire_ref(caps, cap_id, caller_uid, lsm_sid,
+                                       required_rights, &binder_handle);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    out->cap_id = cap_id;
+    out->base_ptr = base_ptr;
+    out->slice_len = slice_len;
+    out->caller_uid = caller_uid;
+    out->lsm_sid = lsm_sid;
+    out->binder_handle = binder_handle;
+    out->ref_pinned = 1U;
+    out->mapped = 1U;
+    out->sealed_ro = sealed_ro;
+    out->reserved = 0U;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_port_view_check_use
+ *   requires:   view != NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff view holds an active pinned reference and mapping,
+ *               write_intent does not violate sealed_ro, and [offset, offset + len) fits within
+ *               view->slice_len without size_t overflow.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int kira_bbox_port_view_check_use(const kira_bbox_port_view_t *view,
+                                         size_t offset,
+                                         size_t len,
+                                         uint8_t write_intent) {
+    if (!view || view->ref_pinned == 0U || view->mapped == 0U ||
+        view->cap_id == 0ULL || view->base_ptr == NULL || view->slice_len == 0U) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    if (write_intent != 0U && view->sealed_ro != 0U) {
+        return KIRA_BBOX_ERR_SEAL;
+    }
+    size_t end = 0U;
+    if (!kira_bbox_add_sz(offset, len, &end)) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    if (end > view->slice_len) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_port_view_unmap_and_release
+ *   requires:   caps != NULL, view != NULL.
+ *   ensures:    refuses unmap if view->ref_pinned == 0; otherwise unbinds mapping state
+ *               before releasing the capability reference via kira_bbox_cap_release_ref
+ *               and zeros *view.
+ *   terminates: O(1).
+ *   effects:    clears *view and decrements capability inflight_refs in *caps (0 B .bss).
+ */
+static int kira_bbox_port_view_unmap_and_release(kira_bbox_cap_table_t *caps,
+                                                 kira_bbox_port_view_t *view) {
+    if (!caps || !view || view->ref_pinned == 0U || view->cap_id == 0ULL) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    uint64_t cap_id = view->cap_id;
+    view->mapped = 0U;
+    view->base_ptr = NULL;
+    view->slice_len = 0U;
+    int rc = kira_bbox_cap_release_ref(caps, cap_id);
+    memset(view, 0, sizeof(*view));
+    return rc;
+}
+
 /*
  * Contract: kira_binderbox_layer3_selftest
  *   requires:   none.
@@ -3425,6 +3660,92 @@ int kira_binderbox_layer3_selftest(void) {
         kira_bbox_reply_arena_free(&rarena);
         if (rarena.buf.ptr != NULL || rarena.arena_bytes != 0U) {
             return -75;
+        }
+    }
+
+    /* 16. 64 B port message header validation & pinned ref-before-map view lifecycle */
+    {
+        kira_bbox_port_msg_hdr_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = KIRA_BBOX_PORT_MSG_MAGIC;
+        hdr.version = KIRA_BBOX_PORT_MSG_VERSION;
+        hdr.msg_type = KIRA_BBOX_PORT_MSG_REQUEST;
+        hdr.data_len = 6U * 1024U * 1024U;
+        hdr.total_len = hdr.data_len + (uint32_t)sizeof(hdr);
+        hdr.msg_id = 42ULL;
+        hdr.caller_uid = 10042U;
+        hdr.caller_pid = 4242U;
+        hdr.lsm_sid = 7U;
+        if (kira_bbox_port_msg_hdr_seal_crc(&hdr) != KIRA_BBOX_OK ||
+            kira_bbox_port_msg_hdr_validate(&hdr, 10042U, 7U, 0U) != KIRA_BBOX_OK) {
+            return -76;
+        }
+
+        /* Bad magic, bad CRC, truncated total_len, mismatched peer, and pin inconsistency fail closed */
+        kira_bbox_port_msg_hdr_t bad_hdr = hdr;
+        bad_hdr.magic = 0U;
+        if (kira_bbox_port_msg_hdr_validate(&bad_hdr, 10042U, 7U, 0U) != KIRA_BBOX_ERR_TX_BOUNDS) {
+            return -77;
+        }
+        bad_hdr = hdr;
+        bad_hdr.crc32c ^= 1U;
+        if (kira_bbox_port_msg_hdr_validate(&bad_hdr, 10042U, 7U, 0U) != KIRA_BBOX_ERR_TX_BOUNDS) {
+            return -78;
+        }
+        bad_hdr = hdr;
+        bad_hdr.total_len = (uint32_t)sizeof(hdr) + 16U;
+        if (kira_bbox_port_msg_hdr_seal_crc(&bad_hdr) != KIRA_BBOX_OK ||
+            kira_bbox_port_msg_hdr_validate(&bad_hdr, 10042U, 7U, 0U) != KIRA_BBOX_ERR_PARCEL_LIMIT) {
+            return -79;
+        }
+        bad_hdr = hdr;
+        bad_hdr.msg_type = KIRA_BBOX_PORT_MSG_CALLBACK_REQ;
+        bad_hdr.callback_id = 0ULL;
+        if (kira_bbox_port_msg_hdr_seal_crc(&bad_hdr) != KIRA_BBOX_OK ||
+            kira_bbox_port_msg_hdr_validate(&bad_hdr, 10042U, 7U, 0U) != KIRA_BBOX_ERR_TX_BOUNDS) {
+            return -80;
+        }
+        bad_hdr = hdr;
+        bad_hdr.flags = KIRA_BBOX_PORT_FLAG_VIEW_PINNED;
+        bad_hdr.view_cap_id = 0ULL;
+        if (kira_bbox_port_msg_hdr_seal_crc(&bad_hdr) != KIRA_BBOX_OK ||
+            kira_bbox_port_msg_hdr_validate(&bad_hdr, 10042U, 7U, 0U) != KIRA_BBOX_ERR_CAP) {
+            return -81;
+        }
+        if (kira_bbox_port_msg_hdr_validate(&hdr, 10099U, 7U, 0U) != KIRA_BBOX_ERR_PEER_CRED) {
+            return -82;
+        }
+
+        /* Pinned ref-before-map view lifecycle */
+        uint8_t view_buf[64];
+        memset(view_buf, 0, sizeof(view_buf));
+        kira_bbox_cap_table_t vcaps;
+        kira_bbox_cap_table_init(&vcaps);
+        uint64_t vcap = 0ULL;
+        if (kira_bbox_cap_grant(&vcaps, 99U, 10042U, 7U, KIRA_BBOX_CAP_CALL, &vcap) != KIRA_BBOX_OK) {
+            return -83;
+        }
+        kira_bbox_port_view_t pview;
+        memset(&pview, 0, sizeof(pview));
+        if (kira_bbox_port_view_check_use(&pview, 0U, 8U, 0U) != KIRA_BBOX_ERR_CAP ||
+            kira_bbox_port_view_unmap_and_release(&vcaps, &pview) != KIRA_BBOX_ERR_CAP) {
+            return -84;
+        }
+        if (kira_bbox_port_view_pin_and_bind(&vcaps, vcap, 10042U, 7U, KIRA_BBOX_CAP_CALL,
+                                             view_buf, sizeof(view_buf), 1U, &pview) != KIRA_BBOX_OK) {
+            return -85;
+        }
+        if (kira_bbox_port_view_check_use(&pview, 0U, 32U, 0U) != KIRA_BBOX_OK ||
+            kira_bbox_port_view_check_use(&pview, 0U, 8U, 1U) != KIRA_BBOX_ERR_SEAL ||
+            kira_bbox_port_view_check_use(&pview, 60U, 8U, 0U) != KIRA_BBOX_ERR_PARCEL_LIMIT ||
+            kira_bbox_port_view_check_use(&pview, SIZE_MAX - 2U, 8U, 0U) != KIRA_BBOX_ERR_OVERFLOW) {
+            return -86;
+        }
+        if (kira_bbox_port_view_unmap_and_release(&vcaps, &pview) != KIRA_BBOX_OK ||
+            pview.ref_pinned != 0U || pview.mapped != 0U ||
+            kira_bbox_port_view_check_use(&pview, 0U, 8U, 0U) != KIRA_BBOX_ERR_CAP ||
+            kira_bbox_port_view_unmap_and_release(&vcaps, &pview) != KIRA_BBOX_ERR_CAP) {
+            return -87;
         }
     }
 

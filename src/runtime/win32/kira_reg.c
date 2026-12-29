@@ -8496,6 +8496,213 @@ static int reg_nt_mutlog_replay(const kira_nt_mutation_log_t *log,
     return (frame_n == applied) ? KIRA_REG_OK : KIRA_REG_ERR_IO;
 }
 
+/* =========================================================================
+ * Unsigned Cell Reference, 16-Bucket Free-List & Dirty-Range Delta WAL
+ * ========================================================================= */
+
+#define KIRA_HIVE_CELL_ALLOC_FILL  0xB2u
+#define KIRA_HIVE_CELL_FREE_POISON 0xFCu
+#define KIRA_HIVE_SEG_BUCKET_COUNT 16u
+#define KIRA_HIVE_CELL_ALIGN_BYTES 8u
+#define KIRA_HIVE_PROOF_MAGIC      0x48565031u /* "HVP1" */
+
+typedef struct {
+    uint32_t bin_id;
+    uint32_t offset;
+    uint32_t gen;
+    uint32_t size;
+} kira_hive_cell_ref_t;
+
+_Static_assert(sizeof(kira_hive_cell_ref_t) == 16u,
+               "kira_hive_cell_ref_t must be exactly 16 bytes");
+
+typedef struct {
+    uint32_t bin_id;
+    uint32_t offset;
+    uint32_t length;
+    uint32_t pre_crc32c;
+    uint32_t post_crc32c;
+    uint32_t flags;
+} kira_hive_dirty_run_t;
+
+_Static_assert(sizeof(kira_hive_dirty_run_t) == 24u,
+               "kira_hive_dirty_run_t must be exactly 24 bytes");
+
+typedef struct {
+    uint32_t magic;
+    uint32_t run_count;
+    uint64_t epoch;
+    uint32_t pre_chain_crc;
+    uint32_t post_chain_crc;
+    uint32_t delta_bytes;
+    uint32_t proof_crc32c;
+} kira_hive_proof_t;
+
+_Static_assert(sizeof(kira_hive_proof_t) == 32u,
+               "kira_hive_proof_t must be exactly 32 bytes");
+
+/*
+ * Contract: reg_hive_cell_ref_validate
+ *   requires:   ref may be NULL; bin_count and bin_capacity are unsigned bounds.
+ *   ensures:    returns true iff ref is non-NULL, bin_id < bin_count, gen != 0,
+ *               offset and size are non-zero 8-byte aligned (size > 0), and
+ *               [offset, offset + size) fits inside [0, bin_capacity) without overflow.
+ *               Fail-closed on all invalid inputs; no artificial 4 MiB cap.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool reg_hive_cell_ref_validate(const kira_hive_cell_ref_t *ref,
+                                       uint32_t bin_count,
+                                       uint32_t bin_capacity) {
+    if (!ref || ref->bin_id >= bin_count || ref->gen == 0u || ref->size == 0u) {
+        return false;
+    }
+    if ((ref->offset & (KIRA_HIVE_CELL_ALIGN_BYTES - 1u)) != 0u ||
+        (ref->size & (KIRA_HIVE_CELL_ALIGN_BYTES - 1u)) != 0u) {
+        return false;
+    }
+    if (ref->offset >= bin_capacity || ref->size > bin_capacity - ref->offset) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: reg_hive_seg_bucket_for_size
+ *   requires:   any unsigned uint32_t cell_size.
+ *   ensures:    returns segregated power-of-two bucket index in
+ *               [0, KIRA_HIVE_SEG_BUCKET_COUNT - 1] starting at 16-byte class 0.
+ *   terminates: O(1) (at most 15 shifts).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_hive_seg_bucket_for_size(uint32_t cell_size) {
+    uint32_t bound = 16u;
+    for (uint32_t b = 0u; b < KIRA_HIVE_SEG_BUCKET_COUNT - 1u; ++b) {
+        if (cell_size <= bound) {
+            return b;
+        }
+        bound <<= 1u;
+    }
+    return KIRA_HIVE_SEG_BUCKET_COUNT - 1u;
+}
+
+/*
+ * Contract: reg_hive_cell_fill_pattern
+ *   requires:   cell_payload != NULL when size > 0.
+ *   ensures:    fills cell_payload[0..size) with 0xB2 when allocated is true,
+ *               or 0xFC free-poison when allocated is false; returns false if
+ *               cell_payload is NULL or size == 0.
+ *   terminates: O(size).
+ *   effects:    mutates cell_payload[0..size).
+ */
+static bool reg_hive_cell_fill_pattern(void *cell_payload, uint32_t size, bool allocated) {
+    if (!cell_payload || size == 0u) {
+        return false;
+    }
+    memset(cell_payload,
+           allocated ? (int)KIRA_HIVE_CELL_ALLOC_FILL : (int)KIRA_HIVE_CELL_FREE_POISON,
+           (size_t)size);
+    return true;
+}
+
+/*
+ * Contract: reg_hive_dirty_run_validate
+ *   requires:   run may be NULL; bin_count and bin_capacity are unsigned bounds.
+ *   ensures:    returns true iff run is non-NULL, bin_id < bin_count, length > 0,
+ *               and [offset, offset + length) fits inside [0, bin_capacity) without overflow.
+ *               Fail-closed; no artificial 4 MiB cap.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool reg_hive_dirty_run_validate(const kira_hive_dirty_run_t *run,
+                                        uint32_t bin_count,
+                                        uint32_t bin_capacity) {
+    if (!run || run->bin_id >= bin_count || run->length == 0u) {
+        return false;
+    }
+    if (run->offset >= bin_capacity || run->length > bin_capacity - run->offset) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: reg_hive_build_proof
+ *   requires:   out_proof != NULL; runs != NULL when run_count > 0;
+ *               run_count <= UINT32_MAX.
+ *   ensures:    validates every dirty run against bin_count/bin_capacity, accumulates
+ *               overflow-checked delta_bytes and chained CRC32C witnesses, writes a
+ *               sealed 32-byte kira_hive_proof_t into *out_proof, and returns KIRA_REG_OK.
+ *               Fails closed with KIRA_REG_ERR_ARGS / KIRA_REG_ERR_OVERFLOW on invalid input.
+ *   terminates: O(run_count).
+ *   effects:    writes *out_proof.
+ */
+static int reg_hive_build_proof(const kira_hive_dirty_run_t *runs,
+                                size_t run_count,
+                                uint32_t bin_count,
+                                uint32_t bin_capacity,
+                                uint64_t epoch,
+                                kira_hive_proof_t *out_proof) {
+    if (!out_proof || (run_count > 0u && !runs)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (run_count > (size_t)UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    uint32_t pre_crc = 0xFFFFFFFFu;
+    uint32_t post_crc = 0xFFFFFFFFu;
+    uint32_t total_delta = 0u;
+
+    for (size_t i = 0u; i < run_count; ++i) {
+        if (!reg_hive_dirty_run_validate(&runs[i], bin_count, bin_capacity)) {
+            return KIRA_REG_ERR_ARGS;
+        }
+        if (runs[i].length > UINT32_MAX - total_delta) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        total_delta += runs[i].length;
+        pre_crc = reg_crc32c_update(pre_crc, &runs[i].bin_id, sizeof(runs[i].bin_id));
+        pre_crc = reg_crc32c_update(pre_crc, &runs[i].offset, sizeof(runs[i].offset));
+        pre_crc = reg_crc32c_update(pre_crc, &runs[i].length, sizeof(runs[i].length));
+        pre_crc = reg_crc32c_update(pre_crc, &runs[i].pre_crc32c, sizeof(runs[i].pre_crc32c));
+        post_crc = reg_crc32c_update(post_crc, &runs[i].bin_id, sizeof(runs[i].bin_id));
+        post_crc = reg_crc32c_update(post_crc, &runs[i].offset, sizeof(runs[i].offset));
+        post_crc = reg_crc32c_update(post_crc, &runs[i].length, sizeof(runs[i].length));
+        post_crc = reg_crc32c_update(post_crc, &runs[i].post_crc32c, sizeof(runs[i].post_crc32c));
+    }
+
+    kira_hive_proof_t p;
+    memset(&p, 0, sizeof(p));
+    p.magic = KIRA_HIVE_PROOF_MAGIC;
+    p.run_count = (uint32_t)run_count;
+    p.epoch = epoch;
+    p.pre_chain_crc = ~pre_crc;
+    p.post_chain_crc = ~post_crc;
+    p.delta_bytes = total_delta;
+    p.proof_crc32c = ~reg_crc32c_update(0xFFFFFFFFu, &p,
+                                        offsetof(kira_hive_proof_t, proof_crc32c));
+    *out_proof = p;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_hive_verify_proof
+ *   requires:   proof may be NULL.
+ *   ensures:    returns true iff proof is non-NULL, magic equals KIRA_HIVE_PROOF_MAGIC,
+ *               and trailing proof_crc32c matches CRC32C over the preceding 28 bytes.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool reg_hive_verify_proof(const kira_hive_proof_t *proof) {
+    if (!proof || proof->magic != KIRA_HIVE_PROOF_MAGIC) {
+        return false;
+    }
+    uint32_t expected = ~reg_crc32c_update(0xFFFFFFFFu, proof,
+                                           offsetof(kira_hive_proof_t, proof_crc32c));
+    return proof->proof_crc32c == expected;
+}
+
 /*
  * Contract: kira_hive_v2_selftest
  *   requires:   none.
@@ -9524,6 +9731,64 @@ int kira_hive_v2_selftest(void) {
         return -72;
     }
     reg_nt_arena_free(&fl_arena);
+
+    /* Unsigned cell ref, 16-bucket classifier, 0xB2/0xFC fill & delta WAL proof selftests */
+    const uint32_t test_bin_cap = 2u * 1024u * 1024u;
+    kira_hive_cell_ref_t ref_ok = { 0u, 64u, 1u, 128u };
+    kira_hive_cell_ref_t ref_oob_bin = { 2u, 64u, 1u, 64u };
+    kira_hive_cell_ref_t ref_zero_gen = { 0u, 64u, 0u, 64u };
+    kira_hive_cell_ref_t ref_unalign = { 0u, 68u, 1u, 64u };
+    kira_hive_cell_ref_t ref_ovf = { 0u, test_bin_cap - 16u, 1u, 64u };
+    if (!reg_hive_cell_ref_validate(&ref_ok, 2u, test_bin_cap) ||
+        reg_hive_cell_ref_validate(NULL, 2u, test_bin_cap) ||
+        reg_hive_cell_ref_validate(&ref_oob_bin, 2u, test_bin_cap) ||
+        reg_hive_cell_ref_validate(&ref_zero_gen, 2u, test_bin_cap) ||
+        reg_hive_cell_ref_validate(&ref_unalign, 2u, test_bin_cap) ||
+        reg_hive_cell_ref_validate(&ref_ovf, 2u, test_bin_cap)) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -73;
+    }
+
+    uint8_t fill_buf[32];
+    if (reg_hive_seg_bucket_for_size(0u) != 0u ||
+        reg_hive_seg_bucket_for_size(16u) != 0u ||
+        reg_hive_seg_bucket_for_size(17u) != 1u ||
+        reg_hive_seg_bucket_for_size(262144u) != 14u ||
+        reg_hive_seg_bucket_for_size(262145u) != 15u ||
+        !reg_hive_cell_fill_pattern(fill_buf, sizeof(fill_buf), true) ||
+        fill_buf[0] != (uint8_t)KIRA_HIVE_CELL_ALLOC_FILL ||
+        !reg_hive_cell_fill_pattern(fill_buf, sizeof(fill_buf), false) ||
+        fill_buf[sizeof(fill_buf) - 1u] != (uint8_t)KIRA_HIVE_CELL_FREE_POISON) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -74;
+    }
+
+    const kira_hive_dirty_run_t runs[2] = {
+        { 0u, 0u, 4096u, 0x11223344u, 0x55667788u, 0u },
+        { 1u, 4096u, 8192u, 0x99AABBCCu, 0xDDEEFF00u, 0u }
+    };
+    const kira_hive_dirty_run_t bad_run = { 0u, test_bin_cap - 1024u, 4096u, 0u, 0u, 0u };
+    kira_hive_proof_t proof;
+    if (reg_hive_build_proof(runs, 2u, 2u, test_bin_cap, 42u, &proof) != KIRA_REG_OK ||
+        proof.run_count != 2u || proof.delta_bytes != 12288u ||
+        !reg_hive_verify_proof(&proof) ||
+        reg_hive_build_proof(&bad_run, 1u, 2u, test_bin_cap, 43u, &proof) == KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -75;
+    }
+    proof.delta_bytes ^= 1u;
+    if (reg_hive_verify_proof(&proof)) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -75;
+    }
 
     reg_nt_mutlog_free(&mlog);
     reg_nt_lh_index_free(&lh_idx);

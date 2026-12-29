@@ -6,6 +6,7 @@
 #endif
 
 #include "kira_exec_elf64.h"
+#include "kira_hugepage.h"
 
 #include <elf.h>
 #include <string.h>
@@ -27,18 +28,30 @@ typedef int64_t (*kira_exec_elf64_entry_fn)(int64_t a0,
                                             int64_t a2,
                                             int64_t a3);
 
+/*
+ * requires:   none
+ * ensures:    returns a non-zero power-of-two host page size (default 4096).
+ * terminates: O(1) syscall
+ * effects:    queries sysconf(_SC_PAGESIZE).
+ */
 static uint64_t query_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     if (ps <= 0) {
         return 4096ULL;
     }
     uint64_t ups = (uint64_t)ps;
-    if ((ups & (ups - 1ULL)) != 0ULL) {
+    if (ups > (uint64_t)SIZE_MAX || !kira_huge_truss_is_pow2((size_t)ups)) {
         return 4096ULL;
     }
     return ups;
 }
 
+/*
+ * requires:   none
+ * ensures:    maps ELF PF_R/PF_W/PF_X bits to corresponding POSIX PROT_* flags.
+ * terminates: O(1)
+ * effects:    none (pure)
+ */
 static int elf_flags_to_prot(uint32_t p_flags) {
     int prot = PROT_NONE;
     if ((p_flags & PF_R) != 0U) {
@@ -53,6 +66,18 @@ static int elf_flags_to_prot(uint32_t p_flags) {
     return prot;
 }
 
+/*
+ * requires:   elf_bytes points to at least elf_len readable bytes (checked
+ *             against NULL); out_img != NULL.
+ * ensures:    on KIRA_EXEC_ELF64_OK, out_img->loaded == true, all PT_LOAD
+ *             segments are mapped without overlap, satisfy strict W^X, have
+ *             non-wrapping file/virtual bounds, BSS tails are zero-filled, and
+ *             out_img->auxv is populated. On error, any partial mappings are
+ *             unmapped and out_img is zeroed.
+ * terminates: bounded by ehdr.e_phnum <= UINT16_MAX and seg_count <= KIRA_EXEC_ELF64_MAX_SEGMENTS.
+ * effects:    reserves/maps/protects/unmaps virtual memory, issues best-effort
+ *             mTHP advisory, and populates *out_img.
+ */
 int kira_exec_elf64_load(const uint8_t *elf_bytes,
                          size_t elf_len,
                          kira_exec_elf64_image_t *out_img) {
@@ -226,6 +251,10 @@ int kira_exec_elf64_load(const uint8_t *elf_bytes,
     if (reservation == MAP_FAILED) {
         return KIRA_EXEC_ELF64_ERR_MMAP;
     }
+    if (!kira_huge_truss_range_valid(reservation, (size_t)total_span)) {
+        (void)munmap(reservation, (size_t)total_span);
+        return KIRA_EXEC_ELF64_ERR_MMAP;
+    }
 
     out_img->reservation_base = reservation;
     out_img->reservation_size = (size_t)total_span;
@@ -241,9 +270,14 @@ int kira_exec_elf64_load(const uint8_t *elf_bytes,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                             -1,
                             0);
-        if (mapped == MAP_FAILED || mapped != seg_base) {
+        if (mapped == MAP_FAILED || mapped != seg_base ||
+            !kira_huge_truss_range_valid(mapped, seg_map_size)) {
             kira_exec_elf64_unload(out_img);
             return KIRA_EXEC_ELF64_ERR_MMAP;
+        }
+        if (seg_map_size >= KIRA_MTHP_64K_SIZE) {
+            (void)kira_huge_advise_tier(mapped, seg_map_size,
+                                        kira_huge_select_tier(seg_map_size));
         }
 
         size_t page_offset = (size_t)(s->vaddr - s->page_start);
@@ -302,6 +336,13 @@ int kira_exec_elf64_load(const uint8_t *elf_bytes,
     return KIRA_EXEC_ELF64_OK;
 }
 
+/*
+ * requires:   img != NULL, img->loaded == true, img->entry_addr != 0.
+ * ensures:    invokes img->entry_addr(arg0, arg1, arg2, arg3) and writes the
+ *             result to *out_ret when out_ret != NULL.
+ * terminates: depends on loaded entry code.
+ * effects:    executes mapped code; writes *out_ret if non-NULL.
+ */
 int kira_exec_elf64_run_fn(const kira_exec_elf64_image_t *img,
                            int64_t arg0,
                            int64_t arg1,
@@ -323,6 +364,13 @@ int kira_exec_elf64_run_fn(const kira_exec_elf64_image_t *img,
     return KIRA_EXEC_ELF64_OK;
 }
 
+/*
+ * requires:   none (safe when img == NULL or already unloaded).
+ * ensures:    if reservation_base != NULL and reservation_size > 0, unmaps the
+ *             full virtual reservation and zeroes *img.
+ * terminates: O(1) syscall
+ * effects:    unmaps virtual memory and zeroes *img.
+ */
 void kira_exec_elf64_unload(kira_exec_elf64_image_t *img) {
     if (img == NULL) {
         return;
@@ -335,6 +383,12 @@ void kira_exec_elf64_unload(kira_exec_elf64_image_t *img) {
     memset(img, 0, sizeof(*img));
 }
 
+/*
+ * requires:   none
+ * ensures:    returns a non-NULL static NUL-terminated description for rc.
+ * terminates: O(1)
+ * effects:    none (pure)
+ */
 const char *kira_exec_elf64_strerror(int rc) {
     switch (rc) {
     case KIRA_EXEC_ELF64_OK:                  return "ok";

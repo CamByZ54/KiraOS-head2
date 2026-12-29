@@ -2691,10 +2691,12 @@ static int kira_l3_ioport_v2_enqueue_raw(kira_l3_ioport_v2_t *port,
  * Contract: kira_l3_ioport_v2_complete_and_post
  *   requires:   kira_l3_ioport_v2_is_valid(port),
  *               kira_l3_csq_arena_is_valid(arena), token != 0ULL.
- *   ensures:    validates arena/slot generation and state, charges NPFS byte
- *               quota unless is_cancel or zero_copy, atomically claims
- *               exclusive completion/cancellation ownership in arena, and
- *               enqueues a v2 CQE; releases quota on any post-charge failure.
+ *   ensures:    validates arena/slot generation and state, performs a read-only
+ *               NPFS byte quota pre-check when charging is required, then uses
+ *               Win-Before-Charge ordering: wins exclusive completion/cancellation
+ *               ownership in arena BEFORE charging pipe_quota_bytes (so a lost
+ *               CAS race never charges or rolls back quota), and enqueues a v2
+ *               CQE; releases quota on post-charge enqueue failure.
  *   terminates: always (bounded by enqueue_raw CAS spin limit).
  *   effects:    mutates arena slot/inflight, port quota, and port CQE ring.
  */
@@ -2740,18 +2742,31 @@ static int kira_l3_ioport_v2_complete_and_post(kira_l3_ioport_v2_t *port,
     }
     uint64_t user_ctx = slots[idx].user_ctx;
 
+    /* Non-mutating quota pre-check so an obviously exhausted quota leaves the
+     * arena slot QUEUED instead of completing it uncharged. */
     uint64_t charge = (!is_cancel && result > 0) ? (uint64_t)result : 0ULL;
-    int qrc = kira_l3_ioport_v2_quota_charge(port, charge, zero_copy);
-    if (qrc != KIRA_UNP_OK) {
-        return qrc;
+    if (!zero_copy && port->pipe_quota_bytes > 0ULL && charge > 0ULL) {
+        uint64_t used_pre = atomic_load_explicit(&port->quota_used_bytes,
+                                                 memory_order_acquire);
+        if (charge > port->pipe_quota_bytes ||
+            used_pre > (port->pipe_quota_bytes - charge)) {
+            atomic_fetch_add_explicit(&port->quota_rejects_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_ERR_FULL;
+        }
     }
 
+    /* Win-Before-Charge: claim exclusive arena ownership BEFORE charging quota. */
     int rc = is_cancel
                  ? kira_l3_csq_arena_cancel(arena, token)
                  : kira_l3_csq_arena_complete(arena, token, result);
     if (rc != KIRA_UNP_OK) {
-        kira_l3_ioport_v2_quota_release(port, charge, zero_copy);
         return rc;
+    }
+
+    int qrc = kira_l3_ioport_v2_quota_charge(port, charge, zero_copy);
+    if (qrc != KIRA_UNP_OK) {
+        return qrc;
     }
 
     uint32_t flags = (is_cancel ? KIRA_L3_CQE_F_CANCELED : 0u) |
@@ -3331,6 +3346,341 @@ static void kira_l3_ioport_v2_destroy(kira_l3_ioport_v2_t *port,
     }
     kira_huge_free(&port->cqe_buf);
     memset(port, 0, sizeof(*port));
+}
+
+/* ============================================================================
+ * ABA-Safe Treiber LIFO Idle-Worker Stack & 0-Float INT8 Wake Guard
+ * ============================================================================ */
+
+#define KIRA_L3_WORKER_STACK_MAGIC    0x4B4C3357u  /* "KL3W" */
+#define KIRA_L3_WORKER_IDX_NONE       0xFFFFFFFFu
+#define KIRA_L3_WORKER_TAG_SHIFT      32u
+#define KIRA_L3_WORKER_IDX_MASK       0xFFFFFFFFULL
+#define KIRA_L3_WORKER_STATE_FREE     0u
+#define KIRA_L3_WORKER_STATE_PARKED   1u
+#define KIRA_L3_WORKER_STATE_WOKEN    2u
+#define KIRA_L3_WORKER_MAX_CAS_SPINS  1024u
+
+typedef struct kira_l3_worker_node {
+    _Atomic uint64_t next_tag;     /* [63:32]=ABA tag, [31:0]=next node idx */
+    uint64_t         wake_seq;     /* monotonic wake sequence assigned on pop */
+    uint32_t         worker_tid;   /* logical/OS worker identifier */
+    uint32_t         min_complete; /* minimum pending CQEs required to wake */
+    uint32_t         state;        /* KIRA_L3_WORKER_STATE_* */
+    uint32_t         flags;        /* reserved flags (must be 0) */
+} kira_l3_worker_node_t;
+
+_Static_assert(sizeof(kira_l3_worker_node_t) == 32u,
+               "kira_l3_worker_node_t must be 32 bytes");
+
+typedef struct kira_l3_worker_stack {
+    uint32_t              magic;
+    uint32_t              capacity;
+    _Atomic bool          removing;
+    uint32_t              reserved;
+    kira_huge_buf_t       nodes_buf;
+    _Alignas(64) _Atomic uint64_t head_tag;
+    _Atomic uint64_t      next_wake_seq;
+    _Atomic uint32_t      parked_count;
+    _Atomic uint64_t      push_total;
+    _Atomic uint64_t      pop_total;
+    _Atomic uint64_t      cas_retries_total;
+} kira_l3_worker_stack_t;
+
+_Static_assert(sizeof(kira_l3_worker_stack_t) < 512u,
+               "kira_l3_worker_stack_t descriptor must stay < 512 B");
+_Static_assert(sizeof(kira_l3_worker_stack_t) < 65536u,
+               "kira_l3_worker_stack_t must stay below 64 KiB stack frame limit");
+
+/*
+ * Contract: kira_l3_worker_pack_tag
+ *   requires:   true (any uint32_t tag and node index).
+ *   ensures:    packs [63:32]=tag | [31:0]=idx for ABA-safe Treiber CAS.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
+static uint64_t kira_l3_worker_pack_tag(uint32_t tag, uint32_t idx) {
+    return ((uint64_t)tag << KIRA_L3_WORKER_TAG_SHIFT) | (uint64_t)idx;
+}
+
+/*
+ * Contract: kira_l3_worker_stack_is_valid
+ *   requires:   true (stk may be NULL or malformed).
+ *   ensures:    returns true iff stk carries KIRA_L3_WORKER_STACK_MAGIC,
+ *               0 < capacity < KIRA_L3_WORKER_IDX_NONE, overflow-free byte span,
+ *               and valid nodes_buf backing for capacity * 32 bytes.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_l3_worker_stack_is_valid(const kira_l3_worker_stack_t *stk) {
+    if (stk == NULL || stk->magic != KIRA_L3_WORKER_STACK_MAGIC) {
+        return false;
+    }
+    if (stk->capacity == 0u || stk->capacity >= KIRA_L3_WORKER_IDX_NONE) {
+        return false;
+    }
+    size_t req_bytes = (size_t)stk->capacity * sizeof(kira_l3_worker_node_t);
+    if ((req_bytes / sizeof(kira_l3_worker_node_t)) != (size_t)stk->capacity) {
+        return false;
+    }
+    return kira_huge_truss_buf_valid(&stk->nodes_buf, req_bytes) &&
+           kira_huge_truss_range_valid(stk->nodes_buf.ptr, req_bytes);
+}
+
+/*
+ * Contract: kira_l3_worker_stack_init
+ *   requires:   stk != NULL; 0 < capacity < KIRA_L3_WORKER_IDX_NONE.
+ *               No 4 MiB cap is imposed.
+ *   ensures:    allocates 2 MiB HugePage-tier backing for capacity 32-byte
+ *               worker nodes via kira_huge_alloc_tier, initializes head_tag
+ *               to empty (idx = KIRA_L3_WORKER_IDX_NONE), and returns KIRA_UNP_OK
+ *               or KIRA_UNP_ERR_INVAL on invalid args or allocation failure.
+ *   terminates: always, in O(capacity) node initialization.
+ *   effects:    mutates *stk and allocates HugePage-backed memory.
+ */
+static int kira_l3_worker_stack_init(kira_l3_worker_stack_t *stk,
+                                     uint32_t capacity) {
+    if (stk == NULL || capacity == 0u || capacity >= KIRA_L3_WORKER_IDX_NONE) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    size_t bytes = (size_t)capacity * sizeof(kira_l3_worker_node_t);
+    if ((bytes / sizeof(kira_l3_worker_node_t)) != (size_t)capacity) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (stk->magic == KIRA_L3_WORKER_STACK_MAGIC) {
+        kira_huge_free(&stk->nodes_buf);
+    }
+    memset(stk, 0, sizeof(*stk));
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &stk->nodes_buf)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&stk->nodes_buf, bytes)) {
+        kira_huge_free(&stk->nodes_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+    kira_l3_worker_node_t *nodes = (kira_l3_worker_node_t *)stk->nodes_buf.ptr;
+    for (uint32_t i = 0u; i < capacity; i++) {
+        atomic_init(&nodes[i].next_tag,
+                    kira_l3_worker_pack_tag(0u, KIRA_L3_WORKER_IDX_NONE));
+        nodes[i].wake_seq = 0ULL;
+        nodes[i].worker_tid = 0u;
+        nodes[i].min_complete = 1u;
+        nodes[i].state = KIRA_L3_WORKER_STATE_FREE;
+        nodes[i].flags = 0u;
+    }
+    stk->magic = KIRA_L3_WORKER_STACK_MAGIC;
+    stk->capacity = capacity;
+    atomic_init(&stk->removing, false);
+    atomic_init(&stk->head_tag,
+                kira_l3_worker_pack_tag(0u, KIRA_L3_WORKER_IDX_NONE));
+    atomic_init(&stk->next_wake_seq, 1ULL);
+    atomic_init(&stk->parked_count, 0u);
+    atomic_init(&stk->push_total, 0ULL);
+    atomic_init(&stk->pop_total, 0ULL);
+    atomic_init(&stk->cas_retries_total, 0ULL);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_worker_stack_destroy
+ *   requires:   true (stk may be NULL or initialized).
+ *   ensures:    sets removing=true, releases HugePage nodes_buf via
+ *               kira_huge_free, and zeroes *stk.
+ *   terminates: always (constant-time).
+ *   effects:    frees HugePage memory and zeroes *stk.
+ */
+static void kira_l3_worker_stack_destroy(kira_l3_worker_stack_t *stk) {
+    if (stk == NULL) {
+        return;
+    }
+    if (stk->magic == KIRA_L3_WORKER_STACK_MAGIC) {
+        atomic_store_explicit(&stk->removing, true, memory_order_release);
+    }
+    kira_huge_free(&stk->nodes_buf);
+    memset(stk, 0, sizeof(*stk));
+}
+
+/*
+ * Contract: kira_l3_worker_stack_push
+ *   requires:   kira_l3_worker_stack_is_valid(stk), node_idx < stk->capacity.
+ *   ensures:    rejects NULL/invalid stack, active removing, out-of-bounds
+ *               node_idx, or already-parked node; otherwise publishes node as
+ *               new LIFO head via ABA-safe tagged CAS bounded by
+ *               KIRA_L3_WORKER_MAX_CAS_SPINS retries.
+ *   terminates: always (bounded by KIRA_L3_WORKER_MAX_CAS_SPINS + 1 spins).
+ *   effects:    mutates nodes[node_idx], stk->head_tag, parked_count, push_total.
+ */
+static int kira_l3_worker_stack_push(kira_l3_worker_stack_t *stk,
+                                     uint32_t node_idx,
+                                     uint32_t worker_tid,
+                                     uint32_t min_complete) {
+    if (!kira_l3_worker_stack_is_valid(stk) || node_idx >= stk->capacity) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&stk->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+    kira_l3_worker_node_t *nodes = (kira_l3_worker_node_t *)stk->nodes_buf.ptr;
+    kira_l3_worker_node_t *node = &nodes[node_idx];
+    if (node->state == KIRA_L3_WORKER_STATE_PARKED) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    node->worker_tid = worker_tid;
+    node->min_complete = (min_complete == 0u) ? 1u : min_complete;
+    node->wake_seq = 0ULL;
+    node->state = KIRA_L3_WORKER_STATE_PARKED;
+    node->flags = 0u;
+
+    uint64_t head = atomic_load_explicit(&stk->head_tag, memory_order_acquire);
+    uint32_t spins = 0u;
+    for (;;) {
+        uint32_t old_tag = (uint32_t)(head >> KIRA_L3_WORKER_TAG_SHIFT);
+        uint32_t old_idx = (uint32_t)(head & KIRA_L3_WORKER_IDX_MASK);
+        if (old_idx != KIRA_L3_WORKER_IDX_NONE && old_idx >= stk->capacity) {
+            node->state = KIRA_L3_WORKER_STATE_FREE;
+            return KIRA_UNP_ERR_INVAL;
+        }
+        atomic_store_explicit(&node->next_tag,
+                              kira_l3_worker_pack_tag(old_tag, old_idx),
+                              memory_order_release);
+        uint64_t next_head = kira_l3_worker_pack_tag(old_tag + 1u, node_idx);
+        if (atomic_compare_exchange_weak_explicit(
+                &stk->head_tag, &head, next_head,
+                memory_order_acq_rel, memory_order_acquire)) {
+            atomic_fetch_add_explicit(&stk->parked_count, 1u,
+                                      memory_order_relaxed);
+            atomic_fetch_add_explicit(&stk->push_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_OK;
+        }
+        atomic_fetch_add_explicit(&stk->cas_retries_total, 1ULL,
+                                  memory_order_relaxed);
+        if (++spins > KIRA_L3_WORKER_MAX_CAS_SPINS) {
+            node->state = KIRA_L3_WORKER_STATE_FREE;
+            return KIRA_UNP_ERR_RACE;
+        }
+    }
+}
+
+/*
+ * Contract: kira_l3_worker_stack_pop
+ *   requires:   kira_l3_worker_stack_is_valid(stk); output pointers may be NULL.
+ *   ensures:    pops at most one parked worker from the LIFO head via ABA-safe
+ *               tagged CAS iff pending_cqes >= node->min_complete; assigns a
+ *               monotonic wake_seq, decrements parked_count, and writes optional
+ *               out_* fields. Returns KIRA_UNP_ERR_DONE if empty or below
+ *               min_complete threshold, ERR_REMOVING on teardown, ERR_INVAL on
+ *               corruption, or ERR_RACE on CAS spin exhaustion.
+ *   terminates: always (bounded by KIRA_L3_WORKER_MAX_CAS_SPINS + 1 spins).
+ *   effects:    mutates stk->head_tag, popped node state/wake_seq, counters.
+ */
+static int kira_l3_worker_stack_pop(kira_l3_worker_stack_t *stk,
+                                    uint32_t pending_cqes,
+                                    uint32_t *out_node_idx,
+                                    uint32_t *out_worker_tid,
+                                    uint64_t *out_wake_seq) {
+    if (!kira_l3_worker_stack_is_valid(stk)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&stk->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+
+    kira_l3_worker_node_t *nodes = (kira_l3_worker_node_t *)stk->nodes_buf.ptr;
+    uint64_t head = atomic_load_explicit(&stk->head_tag, memory_order_acquire);
+    uint32_t spins = 0u;
+    for (;;) {
+        uint32_t cur_tag = (uint32_t)(head >> KIRA_L3_WORKER_TAG_SHIFT);
+        uint32_t cur_idx = (uint32_t)(head & KIRA_L3_WORKER_IDX_MASK);
+        if (cur_idx == KIRA_L3_WORKER_IDX_NONE) {
+            return KIRA_UNP_ERR_DONE;
+        }
+        if (cur_idx >= stk->capacity) {
+            return KIRA_UNP_ERR_INVAL;
+        }
+        kira_l3_worker_node_t *node = &nodes[cur_idx];
+        if (pending_cqes < node->min_complete) {
+            return KIRA_UNP_ERR_DONE;
+        }
+        uint64_t nt = atomic_load_explicit(&node->next_tag, memory_order_acquire);
+        uint32_t next_idx = (uint32_t)(nt & KIRA_L3_WORKER_IDX_MASK);
+        if (next_idx != KIRA_L3_WORKER_IDX_NONE && next_idx >= stk->capacity) {
+            return KIRA_UNP_ERR_INVAL;
+        }
+        uint64_t next_head = kira_l3_worker_pack_tag(cur_tag + 1u, next_idx);
+        if (atomic_compare_exchange_weak_explicit(
+                &stk->head_tag, &head, next_head,
+                memory_order_acq_rel, memory_order_acquire)) {
+            uint64_t wseq = atomic_fetch_add_explicit(&stk->next_wake_seq, 1ULL,
+                                                      memory_order_relaxed);
+            node->wake_seq = wseq;
+            node->state = KIRA_L3_WORKER_STATE_WOKEN;
+            kira_l3_atomic_dec_sat_u32(&stk->parked_count);
+            atomic_fetch_add_explicit(&stk->pop_total, 1ULL,
+                                      memory_order_relaxed);
+            if (out_node_idx != NULL) {
+                *out_node_idx = cur_idx;
+            }
+            if (out_worker_tid != NULL) {
+                *out_worker_tid = node->worker_tid;
+            }
+            if (out_wake_seq != NULL) {
+                *out_wake_seq = wseq;
+            }
+            return KIRA_UNP_OK;
+        }
+        atomic_fetch_add_explicit(&stk->cas_retries_total, 1ULL,
+                                  memory_order_relaxed);
+        if (++spins > KIRA_L3_WORKER_MAX_CAS_SPINS) {
+            return KIRA_UNP_ERR_RACE;
+        }
+    }
+}
+
+/*
+ * Contract: kira_l3_ioport_wake_guard_i8
+ *   requires:   true (port and stk may be NULL or uninitialized; fails closed to 127).
+ *   ensures:    returns overflow-free 0-float INT8 Q7 wake urgency score in [0..126]
+ *               for healthy port/stack state, or 127 fail-closed when port is invalid
+ *               or removing, port pressure is 127, stk is invalid or removing, or
+ *               stk->parked_count > stk->capacity.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
+static int8_t kira_l3_ioport_wake_guard_i8(const kira_l3_ioport_v2_t *port,
+                                           const kira_l3_worker_stack_t *stk,
+                                           uint32_t pending_cqes) {
+    if (!kira_l3_ioport_v2_is_valid(port) || !kira_l3_worker_stack_is_valid(stk)) {
+        return (int8_t)127;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire) ||
+        atomic_load_explicit(&stk->removing, memory_order_acquire)) {
+        return (int8_t)127;
+    }
+    int8_t pressure = kira_l3_ioport_v2_pressure_i8(port);
+    if (pressure < 0 || pressure >= 127) {
+        return (int8_t)127;
+    }
+    uint32_t parked = atomic_load_explicit(&stk->parked_count, memory_order_acquire);
+    if (parked > stk->capacity) {
+        return (int8_t)127;
+    }
+
+    int32_t score = (int32_t)pressure;
+    if (pending_cqes > 0u && parked > 0u) {
+        int32_t demand = (pending_cqes >= 16u) ? 24 : (int32_t)((pending_cqes * 24u) / 16u);
+        score += demand;
+    }
+    if (parked == 0u && pending_cqes > 0u) {
+        score += 16;
+    }
+    if (score < 0) {
+        score = 0;
+    } else if (score > 126) {
+        score = 126;
+    }
+    return (int8_t)score;
 }
 
 int kira_l3_proof_emit_public(uint64_t posted_total,
@@ -4306,6 +4656,82 @@ int kira_unp_selftest(void) {
     if (kira_l3_mdl_pressure_guard_i8(&mdl_tbl) != 127) {
         return -98;
     }
+
+    /* 22. Treiber LIFO idle-worker stack, INT8 wake guard & Win-Before-Charge */
+    kira_l3_worker_stack_t wstk;
+    if (kira_l3_worker_stack_init(NULL, 16u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_worker_stack_init(&wstk, 0u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_worker_stack_init(&wstk, KIRA_L3_WORKER_IDX_NONE) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_worker_stack_push(NULL, 0u, 100u, 1u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_worker_stack_pop(NULL, 1u, NULL, NULL, NULL) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_wake_guard_i8(NULL, NULL, 1u) != 127 ||
+        kira_l3_worker_stack_init(&wstk, 16u) != KIRA_UNP_OK) {
+        return -99;
+    }
+
+    uint32_t w_idx = 0u, w_tid = 0u;
+    uint64_t w_seq1 = 0ULL, w_seq2 = 0ULL;
+    if (kira_l3_worker_stack_push(&wstk, 16u, 101u, 1u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_worker_stack_push(&wstk, 0u, 101u, 1u) != KIRA_UNP_OK ||
+        kira_l3_worker_stack_push(&wstk, 0u, 101u, 1u) != KIRA_UNP_ERR_INVAL || /* double-push */
+        kira_l3_worker_stack_push(&wstk, 1u, 202u, 4u) != KIRA_UNP_OK ||
+        atomic_load_explicit(&wstk.parked_count, memory_order_relaxed) != 2u ||
+        /* Top node (idx=1) requires min_complete=4 -> pending=2 must leave parked */
+        kira_l3_worker_stack_pop(&wstk, 2u, &w_idx, &w_tid, &w_seq1) != KIRA_UNP_ERR_DONE ||
+        /* pending=4 pops idx=1 first (LIFO), then idx=0 */
+        kira_l3_worker_stack_pop(&wstk, 4u, &w_idx, &w_tid, &w_seq1) != KIRA_UNP_OK ||
+        w_idx != 1u || w_tid != 202u || w_seq1 == 0ULL ||
+        kira_l3_worker_stack_pop(&wstk, 1u, &w_idx, &w_tid, &w_seq2) != KIRA_UNP_OK ||
+        w_idx != 0u || w_tid != 101u || w_seq2 <= w_seq1 ||
+        kira_l3_worker_stack_pop(&wstk, 1u, &w_idx, &w_tid, NULL) != KIRA_UNP_ERR_DONE ||
+        atomic_load_explicit(&wstk.parked_count, memory_order_relaxed) != 0u) {
+        kira_l3_worker_stack_destroy(&wstk);
+        return -100;
+    }
+
+    if (kira_l3_ioport_v2_init(&port2, KIRA_L3_IOPORT_MIN_CAP, 2u, 4096ULL) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_init(&arena) != KIRA_UNP_OK) {
+        kira_l3_worker_stack_destroy(&wstk);
+        kira_l3_ioport_v2_destroy(&port2, NULL);
+        return -101;
+    }
+
+    int8_t wg_ok = kira_l3_ioport_wake_guard_i8(&port2, &wstk, 4u);
+    if (wg_ok < 0 || wg_ok > 126 ||
+        kira_l3_ioport_wake_guard_i8(&port2, NULL, 4u) != 127 ||
+        kira_l3_ioport_wake_guard_i8(NULL, &wstk, 4u) != 127) {
+        kira_l3_worker_stack_destroy(&wstk);
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -102;
+    }
+
+    /* Win-Before-Charge: losing a CAS race on an already-completed token
+     * must return ERR_DONE without charging quota_used_bytes. */
+    kira_l3_cancel_token_t wbc_tok = 0ULL;
+    if (kira_l3_csq_arena_insert(&arena, 0xE001ULL, 1024u, 0u, &wbc_tok) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_complete(&arena, wbc_tok, 1024) != KIRA_UNP_OK ||
+        kira_l3_ioport_v2_complete_and_post(&port2, &arena, wbc_tok, 1024, false, false, 7ULL) != KIRA_UNP_ERR_DONE ||
+        atomic_load_explicit(&port2.quota_used_bytes, memory_order_relaxed) != 0ULL ||
+        atomic_load_explicit(&port2.quota_rejects_total, memory_order_relaxed) != 0ULL) {
+        kira_l3_worker_stack_destroy(&wstk);
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -103;
+    }
+
+    atomic_store_explicit(&wstk.removing, true, memory_order_release);
+    if (kira_l3_ioport_wake_guard_i8(&port2, &wstk, 1u) != 127 ||
+        kira_l3_worker_stack_push(&wstk, 0u, 101u, 1u) != KIRA_UNP_ERR_REMOVING) {
+        kira_l3_worker_stack_destroy(&wstk);
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -104;
+    }
+
+    kira_l3_worker_stack_destroy(&wstk);
+    kira_l3_ioport_v2_destroy(&port2, &arena);
+    kira_l3_csq_arena_destroy(&arena);
 
     return KIRA_UNP_OK;
 }

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_exec_macho64.h"
+#include "kira_hugepage.h"
 
 #include <string.h>
 #include <sys/mman.h>
@@ -30,14 +31,21 @@ static size_t get_page_size(void) {
     return (size_t)ps;
 }
 
+/*
+ * requires:   out != NULL; align is a non-zero power of two.
+ * ensures:    returns true iff val rounds up to *out without size_t overflow;
+ *             on false, *out is unmodified.
+ * terminates: O(1)
+ * effects:    writes *out on success.
+ */
 static bool align_up_size(size_t val, size_t align, size_t *out) {
-    if (align == 0U || (align & (align - 1U)) != 0U) {
+    if (out == NULL || !kira_huge_truss_is_pow2(align)) {
         return false;
     }
     if (val > SIZE_MAX - (align - 1U)) {
         return false;
     }
-    *out = (val + (align - 1U)) & ~(align - 1U);
+    *out = kira_huge_align_up(val, align);
     return true;
 }
 
@@ -71,6 +79,19 @@ static bool segname_equals(const char segname[16], const char *expected) {
     return true;
 }
 
+/*
+ * requires:   buf != NULL, cmd_ptr != NULL, img != NULL, page_size is a power
+ *             of two, cmd_ptr points to at least cmdsize readable bytes.
+ * ensures:    on KIRA_MACHO64_OK, img->segments[old_count] is populated and
+ *             mapped (when vmsize > 0 and not __PAGEZERO) with strict W^X on
+ *             both initprot and maxprot, non-overlapping VM range, and
+ *             non-wrapping [vmaddr, vmaddr+vmsize) and [fileoff, fileoff+filesize).
+ *             On error, no new mapping is retained and img->segment_count is unchanged.
+ * terminates: bounded by img->segment_count <= KIRA_MACHO64_MAX_SEGMENTS.
+ * effects:    allocates anonymous memory via mmap(), copies segment bytes,
+ *             issues best-effort mTHP advisory, updates page protections via
+ *             mprotect(), and appends to img->segments.
+ */
 static int validate_and_map_segment(const uint8_t *buf,
                                     size_t len,
                                     const uint8_t *cmd_ptr,
@@ -101,17 +122,37 @@ static int validate_and_map_segment(const uint8_t *buf,
         return KIRA_MACHO64_ERR_TRUNCATED;
     }
 
-    /* Validate protection bits and enforce strict W^X */
-    if ((initprot & ~KIRA_MACHO64_VM_PROT_MASK) != 0U) {
+    /* Validate protection bits, strict W^X on initprot/maxprot, and subset invariant */
+    if ((initprot & ~KIRA_MACHO64_VM_PROT_MASK) != 0U ||
+        (maxprot & ~KIRA_MACHO64_VM_PROT_MASK) != 0U) {
         return KIRA_MACHO64_ERR_BAD_SEGMENT;
     }
-    if ((initprot & KIRA_MACHO64_VM_PROT_WRITE) != 0U &&
-        (initprot & KIRA_MACHO64_VM_PROT_EXECUTE) != 0U) {
+    if (((initprot & KIRA_MACHO64_VM_PROT_WRITE) != 0U &&
+         (initprot & KIRA_MACHO64_VM_PROT_EXECUTE) != 0U) ||
+        ((maxprot & KIRA_MACHO64_VM_PROT_WRITE) != 0U &&
+         (maxprot & KIRA_MACHO64_VM_PROT_EXECUTE) != 0U)) {
         return KIRA_MACHO64_ERR_WX_VIOLATION;
     }
+    /* Reject duplicate __PAGEZERO or invalid __PAGEZERO permissions/backing */
+    bool is_pagezero = segname_equals(segname, "__PAGEZERO");
+    if (is_pagezero) {
+        if (img->has_pagezero ||
+            initprot != KIRA_MACHO64_VM_PROT_NONE ||
+            maxprot != KIRA_MACHO64_VM_PROT_NONE ||
+            filesize != 0U) {
+            return KIRA_MACHO64_ERR_BAD_PAGEZERO;
+        }
+    }
 
-    /* Validate address and file range arithmetic */
+    if ((initprot & ~maxprot) != 0U) {
+        return KIRA_MACHO64_ERR_BAD_SEGMENT;
+    }
+
+    /* Validate address and file range arithmetic against integer overflow */
     if (vmaddr > UINT64_MAX - vmsize) {
+        return KIRA_MACHO64_ERR_BAD_SEGMENT;
+    }
+    if (fileoff > UINT64_MAX - filesize) {
         return KIRA_MACHO64_ERR_BAD_SEGMENT;
     }
     if (fileoff > (uint64_t)len || filesize > (uint64_t)len - fileoff) {
@@ -119,6 +160,21 @@ static int validate_and_map_segment(const uint8_t *buf,
     }
     if (filesize > vmsize) {
         return KIRA_MACHO64_ERR_BAD_SEGMENT;
+    }
+
+    /* Fail closed on overlapping virtual memory ranges across segments */
+    if (vmsize > 0U) {
+        uint64_t seg_end = vmaddr + vmsize;
+        for (uint32_t j = 0U; j < img->segment_count; ++j) {
+            const kira_exec_macho64_segment_t *prev = &img->segments[j];
+            if (prev->vmsize == 0U) {
+                continue;
+            }
+            uint64_t prev_end = prev->vmaddr + prev->vmsize;
+            if (vmaddr < prev_end && prev->vmaddr < seg_end) {
+                return KIRA_MACHO64_ERR_BAD_SEGMENT;
+            }
+        }
     }
 
     kira_exec_macho64_segment_t *seg = &img->segments[img->segment_count];
@@ -132,11 +188,7 @@ static int validate_and_map_segment(const uint8_t *buf,
     seg->initprot = initprot;
     seg->maxprot  = maxprot;
 
-    /* __PAGEZERO must have zero initial protection and no file data */
-    if (segname_equals(segname, "__PAGEZERO")) {
-        if (initprot != KIRA_MACHO64_VM_PROT_NONE || filesize != 0U) {
-            return KIRA_MACHO64_ERR_BAD_PAGEZERO;
-        }
+    if (is_pagezero) {
         img->has_pagezero = true;
         seg->is_mapped = false;
         img->segment_count++;
@@ -164,6 +216,13 @@ static int validate_and_map_segment(const uint8_t *buf,
     if (mapped == MAP_FAILED) {
         return KIRA_MACHO64_ERR_MMAP;
     }
+    if (!kira_huge_truss_range_valid(mapped, map_size)) {
+        (void)munmap(mapped, map_size);
+        return KIRA_MACHO64_ERR_MMAP;
+    }
+    if (map_size >= KIRA_MTHP_64K_SIZE) {
+        (void)kira_huge_advise_tier(mapped, map_size, kira_huge_select_tier(map_size));
+    }
 
     if (filesize > 0U) {
         memcpy(mapped, buf + (size_t)fileoff, (size_t)filesize);
@@ -184,6 +243,14 @@ static int validate_and_map_segment(const uint8_t *buf,
     return KIRA_MACHO64_OK;
 }
 
+/*
+ * requires:   cmd_ptr != NULL, img != NULL, cmd_ptr points to cmdsize readable bytes.
+ * ensures:    on KIRA_MACHO64_OK, copies a NUL-terminated non-empty dylib path
+ *             (< KIRA_MACHO64_DYLIB_PATH_MAX) into img->dylibs and increments
+ *             img->dylib_count. On error, img is unmodified.
+ * terminates: O(cmdsize) via memchr.
+ * effects:    mutates img->dylibs and img->dylib_count on success.
+ */
 static int parse_load_dylib(const uint8_t *cmd_ptr,
                             uint32_t cmdsize,
                             kira_exec_macho64_image_t *img) {
@@ -215,6 +282,13 @@ static int parse_load_dylib(const uint8_t *cmd_ptr,
     return KIRA_MACHO64_OK;
 }
 
+/*
+ * requires:   cmd_ptr != NULL, img != NULL, cmd_ptr points to cmdsize readable bytes.
+ * ensures:    on KIRA_MACHO64_OK, sets img->entryoff, img->stacksize, and
+ *             img->has_main = true. Rejects duplicate LC_MAIN commands.
+ * terminates: O(1)
+ * effects:    mutates img entry metadata on success.
+ */
 static int parse_lc_main(const uint8_t *cmd_ptr,
                          uint32_t cmdsize,
                          kira_exec_macho64_image_t *img) {
@@ -230,6 +304,13 @@ static int parse_lc_main(const uint8_t *cmd_ptr,
     return KIRA_MACHO64_OK;
 }
 
+/*
+ * requires:   img != NULL.
+ * ensures:    on KIRA_MACHO64_OK, if img->has_main is true then img->entry_addr
+ *             points inside a mapped executable segment covering img->entryoff.
+ * terminates: bounded by img->segment_count <= KIRA_MACHO64_MAX_SEGMENTS.
+ * effects:    sets img->entry_addr on match.
+ */
 static int resolve_entry_point(kira_exec_macho64_image_t *img) {
     if (!img->has_main) {
         return KIRA_MACHO64_OK;
@@ -244,7 +325,7 @@ static int resolve_entry_point(kira_exec_macho64_image_t *img) {
             continue;
         }
         if (img->entryoff >= seg->fileoff &&
-            img->entryoff < seg->fileoff + seg->filesize) {
+            (img->entryoff - seg->fileoff) < seg->filesize) {
             uint64_t rel = img->entryoff - seg->fileoff;
             if (rel >= (uint64_t)seg->mapped_size) {
                 return KIRA_MACHO64_ERR_BAD_ENTRY;
@@ -257,6 +338,16 @@ static int resolve_entry_point(kira_exec_macho64_image_t *img) {
     return KIRA_MACHO64_ERR_BAD_ENTRY;
 }
 
+/*
+ * requires:   buf points to at least len readable bytes (checked against NULL);
+ *             out_img != NULL.
+ * ensures:    on KIRA_MACHO64_OK, out_img->loaded == true, all mapped segments
+ *             satisfy strict W^X on initprot/maxprot with non-overlapping VM
+ *             ranges, and LC_MAIN (if present) resolves to an executable segment.
+ *             On error, any partial mappings are unmapped and out_img is zeroed.
+ * terminates: bounded by ncmds <= KIRA_MACHO64_MAX_NCMDS.
+ * effects:    allocates/protects/unmaps virtual memory and populates *out_img.
+ */
 int kira_exec_macho64_load(const uint8_t *buf,
                            size_t len,
                            kira_exec_macho64_image_t *out_img) {
@@ -354,6 +445,14 @@ int kira_exec_macho64_load(const uint8_t *buf,
     return KIRA_MACHO64_OK;
 }
 
+/*
+ * requires:   img != NULL, img->loaded == true, img->has_main == true,
+ *             img->entry_addr != NULL, and img->cputype matches host CPU.
+ * ensures:    invokes img->entry_addr(arg0) and stores its return value in
+ *             *out_result when out_result != NULL.
+ * terminates: depends on loaded entry code.
+ * effects:    executes mapped code; writes *out_result if non-NULL.
+ */
 int kira_exec_macho64_run(const kira_exec_macho64_image_t *img,
                           int64_t arg0,
                           int64_t *out_result) {
@@ -387,6 +486,13 @@ int kira_exec_macho64_run(const kira_exec_macho64_image_t *img,
     return KIRA_MACHO64_OK;
 }
 
+/*
+ * requires:   none (safe when img == NULL or already unloaded).
+ * ensures:    all mapped segments in *img are released via munmap() and *img
+ *             is zero-initialized.
+ * terminates: bounded by min(img->segment_count, KIRA_MACHO64_MAX_SEGMENTS).
+ * effects:    unmaps virtual memory and zeroes *img.
+ */
 void kira_exec_macho64_unload(kira_exec_macho64_image_t *img) {
     if (img == NULL) {
         return;

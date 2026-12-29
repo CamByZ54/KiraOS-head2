@@ -4607,6 +4607,288 @@ int kira_shim_truss_proof_verify(const kira_shim_truss_proof_t *proof,
     return 0;
 }
 
+/* Explicit Change-ID quirk bitmask for kira_shim_compat_profile_t. */
+#define KIRA_SHIM_COMPAT_CHANGE_NONE          0u
+#define KIRA_SHIM_COMPAT_CHANGE_WIN10_22H2    (1u << 0)
+#define KIRA_SHIM_COMPAT_CHANGE_SYS32X86      (1u << 1)
+#define KIRA_SHIM_COMPAT_CHANGE_WOW64_DIR     (1u << 2)
+#define KIRA_SHIM_COMPAT_CHANGE_BUILD_LIE     (1u << 3)
+#define KIRA_SHIM_COMPAT_CHANGE_CSD_LIE       (1u << 4)
+#define KIRA_SHIM_COMPAT_CHANGE_NO_ESYNC      (1u << 5)
+#define KIRA_SHIM_COMPAT_CHANGE_NO_FSYNC      (1u << 6)
+#define KIRA_SHIM_COMPAT_CHANGE_LOW_RAM_CAP   (1u << 7)
+#define KIRA_SHIM_COMPAT_CHANGE_VKD3D_NO_HVV  (1u << 8)
+#define KIRA_SHIM_COMPAT_CHANGE_DXVK_GPL_OFF  (1u << 9)
+#define KIRA_SHIM_COMPAT_CHANGE_DISABLE_NVAPI (1u << 10)
+#define KIRA_SHIM_COMPAT_CHANGE_WINED3D       (1u << 11)
+#define KIRA_SHIM_COMPAT_CHANGE_KNOWN_MASK    ((1u << 12) - 1u)
+
+typedef struct {
+    uint16_t major;       /* NT major version (e.g., 10) */
+    uint16_t minor;       /* NT minor version (e.g., 0) */
+    uint32_t build;       /* NT build number (e.g., 19045, 22631, 26100) */
+    uint32_t change_mask; /* Explicit Change-ID quirk bitmask */
+    uint16_t fake_budget; /* Bounded version-lie query budget */
+    uint16_t flags;       /* KIRA_SHIM_VER_FLAG_* */
+} kira_shim_compat_profile_t;
+
+_Static_assert(sizeof(kira_shim_compat_profile_t) == 16u,
+               "kira_shim_compat_profile_t must be exactly 16 B");
+
+/* "KET1" proof-chaining envelope binding KTP3 CRC32C to FNV-1a env audit hash. */
+#define KIRA_SHIM_ENV_CHAIN_MAGIC           0x4B455431u /* "KET1" */
+#define KIRA_SHIM_ENV_FNV1A_OFFSET          14695981039346656037ULL
+#define KIRA_SHIM_ENV_FNV1A_PRIME           1099511628211ULL
+
+#define KIRA_SHIM_ENV_CHAIN_FLAG_NONE       0u
+#define KIRA_SHIM_ENV_CHAIN_FLAG_MATCHED    (1u << 0)
+#define KIRA_SHIM_ENV_CHAIN_FLAG_DLL_OVR    (1u << 1)
+#define KIRA_SHIM_ENV_CHAIN_FLAG_COMPAT_LYR (1u << 2)
+#define KIRA_SHIM_ENV_CHAIN_FLAG_NTSYNC     (1u << 3)
+#define KIRA_SHIM_ENV_CHAIN_FLAG_KNOWN_MASK ((1u << 4) - 1u)
+
+typedef struct {
+    uint32_t magic;            /* KIRA_SHIM_ENV_CHAIN_MAGIC ("KET1") */
+    uint32_t shim_receipt_crc; /* Bound KTP3 proof->receipt_crc32c */
+    uint64_t exe_key64;        /* Bound KTP3 proof->exe_key64 */
+    uint64_t env_proof_fnv1a;  /* FNV-1a 64-bit env-block audit hash */
+    uint64_t env_block_len;    /* Unbounded env block length in bytes */
+    uint32_t flags;            /* KIRA_SHIM_ENV_CHAIN_FLAG_* */
+    int8_t   shim_risk_i8;     /* Saturating INT8 shim risk [0..63] */
+    int8_t   env_risk_i8;      /* Saturating INT8 env risk [0..126] */
+    int8_t   combined_risk_i8; /* Saturating INT8 combined risk [0..126] */
+    uint8_t  status;           /* 0 = valid, non-zero = rejected */
+    uint32_t compat_changes;   /* Bound Change-ID mask from profile */
+    uint8_t  reserved[16];     /* Zero-filled reserved bytes */
+    uint32_t chain_crc32c;     /* Trailing Castagnoli CRC32C of bytes [0..59] */
+} kira_shim_env_chain_t;
+
+_Static_assert(sizeof(kira_shim_env_chain_t) == 64u,
+               "kira_shim_env_chain_t must be exactly 64 B");
+_Static_assert(offsetof(kira_shim_env_chain_t, chain_crc32c) ==
+                   sizeof(kira_shim_env_chain_t) - sizeof(uint32_t),
+               "chain_crc32c must be trailing field with no tail padding");
+
+/*
+ * Contract: kira_shimdb_validate_compat_profile
+ *   requires:   prof != NULL.
+ *   ensures:    returns 0 iff major > 0, build > 0, change_mask and flags
+ *               contain only known bits, and active version-lie profiles carry
+ *               a non-zero fake_budget; returns -1 (fail-closed) otherwise.
+ *   terminates: O(1) unconditional.
+ *   effects:    none (pure, zero heap, zero BSS).
+ */
+static int kira_shimdb_validate_compat_profile(
+    const kira_shim_compat_profile_t *prof) {
+    if (!prof || prof->major == 0u || prof->build == 0u) {
+        return -1;
+    }
+    if ((prof->change_mask & ~KIRA_SHIM_COMPAT_CHANGE_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+    if ((prof->flags & ~KIRA_SHIM_VER_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+    if ((prof->flags & KIRA_SHIM_VER_FLAG_ACTIVE) != 0u &&
+        prof->fake_budget == 0u) {
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_shimdb_select_compat_profile
+ *   requires:   plan != NULL && out != NULL.
+ *   ensures:    zeroes *out when non-NULL; maps plan->quirk_flags to a
+ *               validated 16 B kira_shim_compat_profile_t with explicit
+ *               Change-ID bits and bounded fake_budget; returns 0 on success,
+ *               -1 (fail-closed) on NULL or unknown quirk flags.
+ *   terminates: O(1) unconditional.
+ *   effects:    writes *out only (zero heap, zero BSS).
+ */
+static int kira_shimdb_select_compat_profile(
+    const kira_shim_plan_t *plan,
+    kira_shim_compat_profile_t *out) {
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!plan || (plan->quirk_flags & ~KIRA_SHIM_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+
+    uint32_t changes = KIRA_SHIM_COMPAT_CHANGE_NONE;
+    if (plan->quirk_flags & KIRA_SHIM_NO_ESYNC) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_NO_ESYNC;
+    }
+    if (plan->quirk_flags & KIRA_SHIM_NO_FSYNC) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_NO_FSYNC;
+    }
+    if (plan->quirk_flags & KIRA_SHIM_FORCE_WINED3D) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_WINED3D;
+    }
+    if (plan->quirk_flags & KIRA_SHIM_VKD3D_NO_HVV) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_VKD3D_NO_HVV;
+    }
+    if (plan->quirk_flags & KIRA_SHIM_DXVK_GPL_OFF) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_DXVK_GPL_OFF;
+    }
+    if (plan->quirk_flags & KIRA_SHIM_LOW_RAM_4G_CAP) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_LOW_RAM_CAP;
+    }
+    if (plan->quirk_flags & KIRA_SHIM_DISABLE_NVAPI) {
+        changes |= KIRA_SHIM_COMPAT_CHANGE_DISABLE_NVAPI;
+    }
+
+    out->major = 10u;
+    out->minor = 0u;
+    if (plan->quirk_flags & KIRA_SHIM_WIN10_VERSION_LIE) {
+        out->build = 19045u;
+        out->fake_budget = 64u;
+        out->flags = (uint16_t)(KIRA_SHIM_VER_FLAG_ACTIVE |
+                                KIRA_SHIM_VER_FLAG_SYS32X86 |
+                                KIRA_SHIM_VER_FLAG_WOW64_DIR |
+                                KIRA_SHIM_VER_FLAG_BUILD_LIE);
+        changes |= (KIRA_SHIM_COMPAT_CHANGE_WIN10_22H2 |
+                    KIRA_SHIM_COMPAT_CHANGE_SYS32X86 |
+                    KIRA_SHIM_COMPAT_CHANGE_WOW64_DIR |
+                    KIRA_SHIM_COMPAT_CHANGE_BUILD_LIE);
+    } else if (plan->quirk_flags & KIRA_SHIM_VKD3D_NO_HVV) {
+        out->build = 22631u;
+        out->fake_budget = 32u;
+        out->flags = (uint16_t)(KIRA_SHIM_VER_FLAG_ACTIVE |
+                                KIRA_SHIM_VER_FLAG_BUILD_LIE);
+        changes |= KIRA_SHIM_COMPAT_CHANGE_BUILD_LIE;
+    } else {
+        out->build = 26100u;
+        out->fake_budget = 0u;
+        out->flags = KIRA_SHIM_VER_FLAG_NONE;
+    }
+    out->change_mask = changes;
+    return kira_shimdb_validate_compat_profile(out);
+}
+
+/*
+ * Contract: kira_shimdb_bind_env_chain
+ *   requires:   proof != NULL, plan != NULL, profile != NULL, out_chain != NULL,
+ *               env_proof_fnv1a != 0, 0 <= env_risk_i8 < 127.
+ *   ensures:    zeroes *out_chain when non-NULL; verifies KTP3 proof against
+ *               plan and validates profile; emits a 64 B "KET1" chain record
+ *               binding KTP3 receipt_crc32c and exe_key64 to the FNV-1a env
+ *               audit hash and unbounded uint64_t env_block_len with trailing
+ *               Castagnoli CRC32C. Returns 0 on success, -1 fail-closed.
+ *   terminates: bounded by sizeof(*plan) + sizeof(*proof) + sizeof(*out_chain).
+ *   effects:    writes *out_chain only (zero heap, zero BSS).
+ */
+static int kira_shimdb_bind_env_chain(
+    const kira_shim_truss_proof_t *proof,
+    const kira_shim_plan_t *plan,
+    const kira_shim_compat_profile_t *profile,
+    uint64_t env_proof_fnv1a,
+    uint64_t env_block_len,
+    int8_t env_risk_i8,
+    uint32_t env_flags,
+    kira_shim_env_chain_t *out_chain) {
+    if (!out_chain) {
+        return -1;
+    }
+    memset(out_chain, 0, sizeof(*out_chain));
+    if (kira_shim_truss_proof_verify(proof, plan) != 0 ||
+        kira_shimdb_validate_compat_profile(profile) != 0) {
+        return -1;
+    }
+    if (env_proof_fnv1a == 0ULL || env_risk_i8 < 0 || env_risk_i8 >= 127 ||
+        (env_flags & ~KIRA_SHIM_ENV_CHAIN_FLAG_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+
+    uint32_t bound_flags = env_flags & ~KIRA_SHIM_ENV_CHAIN_FLAG_MATCHED;
+    if ((proof->flags & KIRA_SHIM_TRUSS_FLAG_MATCHED) != 0u) {
+        bound_flags |= KIRA_SHIM_ENV_CHAIN_FLAG_MATCHED;
+    }
+
+    int32_t comb = (int32_t)proof->shim_risk_i8 + (int32_t)env_risk_i8;
+    if (comb > 126) {
+        comb = 126;
+    }
+
+    out_chain->magic = KIRA_SHIM_ENV_CHAIN_MAGIC;
+    out_chain->shim_receipt_crc = proof->receipt_crc32c;
+    out_chain->exe_key64 = proof->exe_key64;
+    out_chain->env_proof_fnv1a = env_proof_fnv1a;
+    out_chain->env_block_len = env_block_len;
+    out_chain->flags = bound_flags;
+    out_chain->shim_risk_i8 = proof->shim_risk_i8;
+    out_chain->env_risk_i8 = env_risk_i8;
+    out_chain->combined_risk_i8 = (int8_t)comb;
+    out_chain->status = 0u;
+    out_chain->compat_changes = profile->change_mask;
+    out_chain->chain_crc32c = crc32c_bytes(
+        out_chain, offsetof(kira_shim_env_chain_t, chain_crc32c));
+    return 0;
+}
+
+/*
+ * Contract: kira_shimdb_verify_env_chain
+ *   requires:   chain != NULL, proof != NULL, plan != NULL,
+ *               expected_env_fnv1a != 0.
+ *   ensures:    re-verifies KTP3 proof against plan, checks "KET1" magic,
+ *               status, flags, zeroed reserved[16], receipt/key/risk linkage,
+ *               exact expected FNV-1a env hash and env_block_len match, and
+ *               trailing Castagnoli CRC32C. Returns 0 on valid replay, -1
+ *               fail-closed on any mismatch or tampering.
+ *   terminates: bounded by sizeof(*plan) + sizeof(*proof) + sizeof(*chain).
+ *   effects:    none (pure, zero heap, zero BSS).
+ */
+static int kira_shimdb_verify_env_chain(
+    const kira_shim_env_chain_t *chain,
+    const kira_shim_truss_proof_t *proof,
+    const kira_shim_plan_t *plan,
+    uint64_t expected_env_fnv1a,
+    uint64_t expected_env_len) {
+    if (!chain || expected_env_fnv1a == 0ULL) {
+        return -1;
+    }
+    if (kira_shim_truss_proof_verify(proof, plan) != 0) {
+        return -1;
+    }
+    if (chain->magic != KIRA_SHIM_ENV_CHAIN_MAGIC || chain->status != 0u) {
+        return -1;
+    }
+    if ((chain->flags & ~KIRA_SHIM_ENV_CHAIN_FLAG_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+    for (size_t i = 0u; i < sizeof(chain->reserved); i++) {
+        if (chain->reserved[i] != 0u) {
+            return -1;
+        }
+    }
+    if (chain->shim_receipt_crc != proof->receipt_crc32c ||
+        chain->exe_key64 != proof->exe_key64 ||
+        chain->shim_risk_i8 != proof->shim_risk_i8) {
+        return -1;
+    }
+    if (chain->env_proof_fnv1a != expected_env_fnv1a ||
+        chain->env_block_len != expected_env_len) {
+        return -1;
+    }
+    if (((chain->flags & KIRA_SHIM_ENV_CHAIN_FLAG_MATCHED) != 0u) !=
+        plan->matched) {
+        return -1;
+    }
+    if (chain->env_risk_i8 < 0 || chain->env_risk_i8 >= 127 ||
+        chain->combined_risk_i8 < 0 || chain->combined_risk_i8 >= 127 ||
+        chain->combined_risk_i8 < chain->shim_risk_i8 ||
+        chain->combined_risk_i8 < chain->env_risk_i8) {
+        return -1;
+    }
+    if (crc32c_bytes(chain, offsetof(kira_shim_env_chain_t, chain_crc32c)) !=
+        chain->chain_crc32c) {
+        return -1;
+    }
+    return 0;
+}
+
 /*
  * Contract: kira_shimdb_layer3_selftest
  *   requires:   none.
@@ -5435,6 +5717,60 @@ int kira_shimdb_layer3_selftest(void) {
         return -160;
     }
     kira_shimdb_unmap_file(&mf_map);
+
+    /* Compat profile (16 B) Change-ID selection and KET1 (64 B) env-chain binding. */
+    {
+        kira_shim_plan_t cp_plan;
+        kira_shim_truss_proof_t cp_proof;
+        kira_shim_compat_profile_t prof;
+        kira_shim_env_chain_t chain;
+        kira_shim_pe_attr_t cp_pe;
+        memset(&cp_pe, 0, sizeof(cp_pe));
+        cp_pe.machine = 0x8664u;
+        cp_pe.pin_mask = KIRA_SHIM_PIN_MACHINE;
+        if (kira_shimdb_lookup_with_proof(NULL, 0u,
+                                          "C:\\Games\\dx12_openworld_profile.exe",
+                                          &cp_pe, 8192u, 1u, &cp_plan, &cp_proof) != 0) {
+            return -161;
+        }
+        kira_shim_compat_profile_t bad_prof;
+        if (kira_shimdb_select_compat_profile(&cp_plan, &prof) != 0 ||
+            prof.build != 22631u || prof.fake_budget != 32u ||
+            (prof.change_mask & KIRA_SHIM_COMPAT_CHANGE_VKD3D_NO_HVV) == 0u ||
+            kira_shimdb_select_compat_profile(NULL, &bad_prof) == 0 ||
+            bad_prof.build != 0u) {
+            return -162;
+        }
+        const uint64_t env_fnv = KIRA_SHIM_ENV_FNV1A_OFFSET ^ 0x5A5AA5A512345678ULL;
+        const uint64_t env_len = (uint64_t)6u * 1024u * 1024u; /* > 4 MiB allowed */
+        if (kira_shimdb_bind_env_chain(&cp_proof, &cp_plan, &prof, env_fnv,
+                                       env_len, 8, KIRA_SHIM_ENV_CHAIN_FLAG_DLL_OVR,
+                                       &chain) != 0 ||
+            chain.magic != KIRA_SHIM_ENV_CHAIN_MAGIC ||
+            chain.env_block_len != env_len ||
+            kira_shimdb_verify_env_chain(&chain, &cp_proof, &cp_plan,
+                                         env_fnv, env_len) != 0) {
+            return -163;
+        }
+        /* Tampered FNV-1a hash, env_len, or reserved byte must fail closed. */
+        if (kira_shimdb_verify_env_chain(&chain, &cp_proof, &cp_plan,
+                                         env_fnv ^ 1ULL, env_len) == 0 ||
+            kira_shimdb_verify_env_chain(&chain, &cp_proof, &cp_plan,
+                                         env_fnv, env_len + 1ULL) == 0) {
+            return -164;
+        }
+        chain.reserved[0] = 1u;
+        if (kira_shimdb_verify_env_chain(&chain, &cp_proof, &cp_plan,
+                                         env_fnv, env_len) == 0) {
+            return -165;
+        }
+        if (kira_shimdb_bind_env_chain(&cp_proof, &cp_plan, &prof, env_fnv,
+                                       env_len, 127, 0u, &chain) == 0 ||
+            kira_shimdb_bind_env_chain(&cp_proof, &cp_plan, &prof, 0ULL,
+                                       env_len, 4, 0u, &chain) == 0) {
+            return -166;
+        }
+    }
 
     return 0;
 }

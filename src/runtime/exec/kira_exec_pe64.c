@@ -573,7 +573,9 @@ static kira_pe64_status_t resolve_import_directory(kira_pe64_image_t *img,
  *               anomaly guard (score < 64), builds strict-W^X map plan via
  *               kira_pe_build_map_plan(), allocates >= 64 KiB / >= 2 MiB images
  *               via kira_huge_alloc_tier (NO 4 MiB cap), applies DIR64 relocs
- *               and IAT snapping, and seals RO/RX sections via
+ *               and IAT snapping, emits and verifies the replayable proof
+ *               BEFORE applying W^X/mseal(2) so proof failure always unmaps
+ *               cleanly, and seals RO/RX sections via
  *               kira_pe_apply_map_plan(..., true).
  *   terminates: bounded by section count, relocation count, and import count.
  *   effects:    maps memory, mutates *out_img, applies mprotect/madvise/mseal.
@@ -823,6 +825,16 @@ kira_pe64_status_t kira_exec_pe64_load(const uint8_t *pe_bytes,
         return KIRA_PE64_ERR_BOUNDS;
     }
 
+    /* 8b. Emit & verify replayable proof BEFORE mprotect/mseal(2) so any
+     *     proof failure unmaps cleanly with zero leaked sealed VMA. */
+    kira_pe_proof_t proof;
+    if (kira_pe_emit_proof(&pe_info, &plan, pe_bytes, pe_len, &proof) != KIRA_PE_OK ||
+        !kira_pe_verify_proof(&proof)) {
+        munmap(base, alloc_size);
+        memset(out_img, 0, sizeof(*out_img));
+        return KIRA_PE64_ERR_BOUNDS;
+    }
+
     /* 9. Enforce strict W^X transitions + 2 MiB MADV_HUGEPAGE + mseal(2) */
     if (mprotect(base, alloc_size, PROT_NONE) != 0 ||
         mprotect(base, headers_page_end, PROT_READ) != 0) {
@@ -844,16 +856,6 @@ kira_pe64_status_t kira_exec_pe64_load(const uint8_t *pe_bytes,
         }
         memset(out_img, 0, sizeof(*out_img));
         return KIRA_PE64_ERR_MPROTECT;
-    }
-
-    kira_pe_proof_t proof;
-    if (kira_pe_emit_proof(&pe_info, &plan, pe_bytes, pe_len, &proof) != KIRA_PE_OK ||
-        !kira_pe_verify_proof(&proof)) {
-        if (!plan.mseal_applied) {
-            munmap(base, alloc_size);
-        }
-        memset(out_img, 0, sizeof(*out_img));
-        return KIRA_PE64_ERR_BOUNDS;
     }
 
     out_img->mseal_applied    = plan.mseal_applied;

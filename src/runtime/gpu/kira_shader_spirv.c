@@ -23,13 +23,22 @@ typedef struct {
     bool            is_be;
 } kira_spv_reader_t;
 
-/* Internal Khronos SPIR-V Type, Constant, Function & CFG opcodes for bounded traversal validation */
+/* Internal Khronos SPIR-V Type, Constant, Memory, Function & CFG opcodes for bounded traversal validation */
 #define KIRA_SPV_OP_TYPE_INT             21u
+#define KIRA_SPV_OP_TYPE_ARRAY           28u
+#define KIRA_SPV_OP_TYPE_RUNTIME_ARRAY   29u
+#define KIRA_SPV_OP_TYPE_STRUCT          30u
+#define KIRA_SPV_OP_TYPE_POINTER         32u
 #define KIRA_SPV_OP_CONSTANT             43u
 #define KIRA_SPV_OP_FUNCTION             54u
 #define KIRA_SPV_OP_FUNCTION_PARAMETER   55u
 #define KIRA_SPV_OP_FUNCTION_END         56u
+#define KIRA_SPV_OP_FUNCTION_CALL        57u
+#define KIRA_SPV_OP_VARIABLE             59u
 #define KIRA_SPV_OP_LOAD                 61u
+#define KIRA_SPV_OP_STORE                62u
+#define KIRA_SPV_OP_ACCESS_CHAIN         65u
+#define KIRA_SPV_OP_PHI                  245u
 #define KIRA_SPV_OP_LOOP_MERGE           246u
 #define KIRA_SPV_OP_SELECTION_MERGE      247u
 #define KIRA_SPV_OP_LABEL                248u
@@ -41,6 +50,22 @@ typedef struct {
 #define KIRA_SPV_OP_RETURN_VALUE         254u
 #define KIRA_SPV_OP_UNREACHABLE          255u
 #define KIRA_SPV_OP_TERMINATE_INVOCATION 4416u
+
+/* Khronos SPIR-V §3.7 Storage Class constants */
+#define KIRA_SPV_SC_UNIFORM_CONSTANT     0u
+#define KIRA_SPV_SC_INPUT                1u
+#define KIRA_SPV_SC_UNIFORM              2u
+#define KIRA_SPV_SC_OUTPUT               3u
+#define KIRA_SPV_SC_WORKGROUP            4u
+#define KIRA_SPV_SC_CROSS_WORKGROUP      5u
+#define KIRA_SPV_SC_PRIVATE              6u
+#define KIRA_SPV_SC_FUNCTION             7u
+#define KIRA_SPV_SC_GENERIC              8u
+#define KIRA_SPV_SC_PUSH_CONSTANT        9u
+#define KIRA_SPV_SC_ATOMIC_COUNTER       10u
+#define KIRA_SPV_SC_IMAGE                11u
+#define KIRA_SPV_SC_STORAGE_BUFFER       12u
+#define KIRA_SPV_SC_PHYSICAL_STORAGE_BUF 5349u
 
 /* SPIR-V §2.4 logical layout monotonic section phases */
 typedef enum {
@@ -140,6 +165,10 @@ static const kira_spv_op_desc_t k_kira_spv_op_descs[] = {
     { KIRA_SPV_OP_EXECUTION_MODE,           KIRA_SPV_PHASE_ENTRY, 3u, KIRA_SPV_WC_ANY, 0x0001u },
     { KIRA_SPV_OP_CAPABILITY,               KIRA_SPV_PHASE_CAP,   2u, 2u,              0x0000u },
     { KIRA_SPV_OP_TYPE_INT,                 KIRA_SPV_PHASE_BODY,  4u, 4u,              0x0001u },
+    { KIRA_SPV_OP_TYPE_ARRAY,               KIRA_SPV_PHASE_BODY,  4u, 4u,              0x0007u },
+    { KIRA_SPV_OP_TYPE_RUNTIME_ARRAY,       KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
+    { KIRA_SPV_OP_TYPE_STRUCT,              KIRA_SPV_PHASE_BODY,  2u, KIRA_SPV_WC_ANY, 0x0001u },
+    { KIRA_SPV_OP_TYPE_POINTER,             KIRA_SPV_PHASE_BODY,  4u, 4u,              0x0005u },
     { KIRA_SPV_OP_CONSTANT,                 KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0003u },
     { KIRA_SPV_OP_SPEC_CONSTANT_TRUE,       KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
     { KIRA_SPV_OP_SPEC_CONSTANT_FALSE,      KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
@@ -148,8 +177,13 @@ static const kira_spv_op_desc_t k_kira_spv_op_descs[] = {
     { KIRA_SPV_OP_FUNCTION,                 KIRA_SPV_PHASE_BODY,  5u, 5u,              0x000Bu },
     { KIRA_SPV_OP_FUNCTION_PARAMETER,       KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
     { KIRA_SPV_OP_FUNCTION_END,             KIRA_SPV_PHASE_BODY,  1u, 1u,              0x0000u },
+    { KIRA_SPV_OP_FUNCTION_CALL,            KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0007u },
+    { KIRA_SPV_OP_VARIABLE,                 KIRA_SPV_PHASE_BODY,  4u, 5u,              0x0003u },
     { KIRA_SPV_OP_LOAD,                     KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0007u },
+    { KIRA_SPV_OP_STORE,                    KIRA_SPV_PHASE_BODY,  3u, KIRA_SPV_WC_ANY, 0x0003u },
+    { KIRA_SPV_OP_ACCESS_CHAIN,             KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0007u },
     { KIRA_SPV_OP_DECORATE,                 KIRA_SPV_PHASE_ANNOT, 3u, KIRA_SPV_WC_ANY, 0x0001u },
+    { KIRA_SPV_OP_PHI,                      KIRA_SPV_PHASE_BODY,  3u, KIRA_SPV_WC_ANY, 0x0003u },
     { KIRA_SPV_OP_LOOP_MERGE,               KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0003u },
     { KIRA_SPV_OP_SELECTION_MERGE,          KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0001u },
     { KIRA_SPV_OP_LABEL,                    KIRA_SPV_PHASE_BODY,  2u, 2u,              0x0001u },
@@ -585,6 +619,33 @@ static bool kira_spv_exec_model_valid(uint32_t exec_model) {
         default:
             return false;
     }
+}
+
+/*
+ * Contract: kira_spv_storage_class_valid
+ *   requires:   none.
+ *   ensures:    returns true iff sc is a supported Khronos SPIR-V §3.7 StorageClass.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
+static inline bool kira_spv_storage_class_valid(uint32_t sc) {
+    return sc <= KIRA_SPV_SC_STORAGE_BUFFER ||
+           sc == KIRA_SPV_SC_PHYSICAL_STORAGE_BUF;
+}
+
+/*
+ * Contract: kira_spv_storage_class_readonly
+ *   requires:   none.
+ *   ensures:    returns true iff sc denotes an immutable shader storage class
+ *               (UniformConstant, Input, Uniform, or PushConstant).
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
+static inline bool kira_spv_storage_class_readonly(uint32_t sc) {
+    return sc == KIRA_SPV_SC_UNIFORM_CONSTANT ||
+           sc == KIRA_SPV_SC_INPUT ||
+           sc == KIRA_SPV_SC_UNIFORM ||
+           sc == KIRA_SPV_SC_PUSH_CONSTANT;
 }
 
 _Static_assert(sizeof(kira_spv_module_t) <= 16384u,
@@ -3779,9 +3840,14 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
 #define KIRA_SPV_CFG_RULE_SWITCH_DUP_LIT  12u
 #define KIRA_SPV_CFG_RULE_DANGLING_TARGET 13u
 #define KIRA_SPV_CFG_RULE_DANGLING_ENTRY  14u
-#define KIRA_SPV_CFG_RULE_OVERFLOW        15u
-#define KIRA_SPV_CFG_RULE_SYNTAX          16u
-#define KIRA_SPV_CFG_RULE_TRUNCATED       17u
+#define KIRA_SPV_CFG_RULE_OVERFLOW         15u
+#define KIRA_SPV_CFG_RULE_SYNTAX           16u
+#define KIRA_SPV_CFG_RULE_TRUNCATED        17u
+#define KIRA_SPV_CFG_RULE_STORE_READONLY   18u
+#define KIRA_SPV_CFG_RULE_ACCESS_OOB       19u
+#define KIRA_SPV_CFG_RULE_PHI_PLACEMENT    20u
+#define KIRA_SPV_CFG_RULE_CALL_RECURSION   21u
+#define KIRA_SPV_CFG_RULE_VAR_ALIGN_STRIDE 22u
 
 /* 16-byte structured CFG construct frame (HugePage-backed, no 4 MiB cap) */
 typedef struct {
@@ -4066,21 +4132,360 @@ static kira_spv_status_t kira_spv_dyn_u64_set_insert_unique(
     return KIRA_SPV_ERR_OVERFLOW;
 }
 
+/* 8-byte key-value record and 12-byte triple record for HugePage-backed type/var/call tracking */
+typedef struct {
+    uint32_t key;
+    uint32_t val;
+} kira_spv_u32_pair_t;
+
+typedef struct {
+    kira_huge_buf_t      buf;
+    kira_spv_u32_pair_t *items;
+    size_t               cap;
+    size_t               count;
+} kira_spv_pair_vec_t;
+
+typedef struct {
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+} kira_spv_u32_triple_t;
+
+typedef struct {
+    kira_huge_buf_t        buf;
+    kira_spv_u32_triple_t *items;
+    size_t                 cap;
+    size_t                 count;
+} kira_spv_triple_vec_t;
+
+_Static_assert(sizeof(kira_spv_pair_vec_t) < 65536u,
+               "kira_spv_pair_vec_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_spv_triple_vec_t) < 65536u,
+               "kira_spv_triple_vec_t exceeds 64 KiB stack guard");
+
+/*
+ * Contract: kira_spv_pair_vec_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases backing HugePage/heap buffer and zeroes *v.
+ *   terminates: O(1).
+ *   effects:    calls kira_huge_free(&v->buf) and zeroes *v.
+ */
+static void kira_spv_pair_vec_free(kira_spv_pair_vec_t *v) {
+    if (v == NULL) {
+        return;
+    }
+    kira_huge_free(&v->buf);
+    memset(v, 0, sizeof(*v));
+}
+
+/*
+ * Contract: kira_spv_pair_vec_push
+ *   requires:   v != NULL.
+ *   ensures:    appends (key, val) to *v, doubling capacity via kira_huge_alloc
+ *               (no 4 MiB cap); returns false on overflow or OOM leaving *v intact.
+ *   terminates: O(1) amortized.
+ *   effects:    may allocate/copy/free backing buffer; mutates *v.
+ */
+static bool kira_spv_pair_vec_push(kira_spv_pair_vec_t *v, uint32_t key, uint32_t val) {
+    if (v->count == v->cap) {
+        size_t new_cap = (v->cap == 0u) ? 64u : v->cap;
+        if (v->cap > 0u) {
+            if (v->cap > (SIZE_MAX / 2u)) {
+                return false;
+            }
+            new_cap = v->cap * 2u;
+        }
+        if (new_cap > (SIZE_MAX / sizeof(kira_spv_u32_pair_t))) {
+            return false;
+        }
+        size_t new_bytes = new_cap * sizeof(kira_spv_u32_pair_t);
+        kira_huge_buf_t new_buf = { 0 };
+        if (!kira_huge_alloc(new_bytes, false, &new_buf) ||
+            !kira_huge_truss_buf_valid(&new_buf, new_bytes)) {
+            kira_huge_free(&new_buf);
+            return false;
+        }
+        kira_spv_u32_pair_t *new_items = (kira_spv_u32_pair_t *)new_buf.ptr;
+        if (v->count > 0u && v->items != NULL) {
+            memcpy(new_items, v->items, v->count * sizeof(kira_spv_u32_pair_t));
+        }
+        kira_huge_free(&v->buf);
+        v->buf = new_buf;
+        v->items = new_items;
+        v->cap = new_cap;
+    }
+    v->items[v->count].key = key;
+    v->items[v->count].val = val;
+    v->count += 1u;
+    return true;
+}
+
+/*
+ * Contract: kira_spv_pair_vec_find
+ *   requires:   v != NULL && out_val != NULL.
+ *   ensures:    returns true and writes *out_val for the latest entry matching key,
+ *               or false if key is not present.
+ *   terminates: O(v->count).
+ *   effects:    writes *out_val when found; pure otherwise.
+ */
+static bool kira_spv_pair_vec_find(const kira_spv_pair_vec_t *v,
+                                   uint32_t key,
+                                   uint32_t *out_val) {
+    for (size_t i = v->count; i > 0u; --i) {
+        if (v->items[i - 1u].key == key) {
+            *out_val = v->items[i - 1u].val;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_spv_triple_vec_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases backing HugePage/heap buffer and zeroes *v.
+ *   terminates: O(1).
+ *   effects:    calls kira_huge_free(&v->buf) and zeroes *v.
+ */
+static void kira_spv_triple_vec_free(kira_spv_triple_vec_t *v) {
+    if (v == NULL) {
+        return;
+    }
+    kira_huge_free(&v->buf);
+    memset(v, 0, sizeof(*v));
+}
+
+/*
+ * Contract: kira_spv_triple_vec_push
+ *   requires:   v != NULL.
+ *   ensures:    appends (a, b, c) to *v, doubling capacity via kira_huge_alloc
+ *               (no 4 MiB cap); returns false on overflow or OOM leaving *v intact.
+ *   terminates: O(1) amortized.
+ *   effects:    may allocate/copy/free backing buffer; mutates *v.
+ */
+static bool kira_spv_triple_vec_push(kira_spv_triple_vec_t *v,
+                                     uint32_t a,
+                                     uint32_t b,
+                                     uint32_t c) {
+    if (v->count == v->cap) {
+        size_t new_cap = (v->cap == 0u) ? 64u : v->cap;
+        if (v->cap > 0u) {
+            if (v->cap > (SIZE_MAX / 2u)) {
+                return false;
+            }
+            new_cap = v->cap * 2u;
+        }
+        if (new_cap > (SIZE_MAX / sizeof(kira_spv_u32_triple_t))) {
+            return false;
+        }
+        size_t new_bytes = new_cap * sizeof(kira_spv_u32_triple_t);
+        kira_huge_buf_t new_buf = { 0 };
+        if (!kira_huge_alloc(new_bytes, false, &new_buf) ||
+            !kira_huge_truss_buf_valid(&new_buf, new_bytes)) {
+            kira_huge_free(&new_buf);
+            return false;
+        }
+        kira_spv_u32_triple_t *new_items = (kira_spv_u32_triple_t *)new_buf.ptr;
+        if (v->count > 0u && v->items != NULL) {
+            memcpy(new_items, v->items, v->count * sizeof(kira_spv_u32_triple_t));
+        }
+        kira_huge_free(&v->buf);
+        v->buf = new_buf;
+        v->items = new_items;
+        v->cap = new_cap;
+    }
+    v->items[v->count].a = a;
+    v->items[v->count].b = b;
+    v->items[v->count].c = c;
+    v->count += 1u;
+    return true;
+}
+
+/*
+ * Contract: kira_spv_triple_vec_find
+ *   requires:   v != NULL.
+ *   ensures:    returns true and populates non-NULL out_b/out_c for the latest
+ *               entry with a == key, or false if absent.
+ *   terminates: O(v->count).
+ *   effects:    writes *out_b and *out_c when non-NULL and found.
+ */
+static bool kira_spv_triple_vec_find(const kira_spv_triple_vec_t *v,
+                                     uint32_t key,
+                                     uint32_t *out_b,
+                                     uint32_t *out_c) {
+    for (size_t i = v->count; i > 0u; --i) {
+        if (v->items[i - 1u].a == key) {
+            if (out_b != NULL) {
+                *out_b = v->items[i - 1u].b;
+            }
+            if (out_c != NULL) {
+                *out_c = v->items[i - 1u].c;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_spv_call_graph_has_cycle
+ *   requires:   edges != NULL.
+ *   ensures:    performs an iterative (zero-recursion) 3-color DFS over the
+ *               directed call graph edges (key = caller, val = callee) using
+ *               HugePage-backed arrays (no 4 MiB cap). Sets *out_has_cycle = true
+ *               iff a directed cycle (self or mutual recursion) is detected.
+ *               Returns false only on OOM/overflow (fail-closed caller).
+ *   terminates: O(|V| * |E|) bounded by edge count; zero C stack recursion.
+ *   effects:    allocates and frees temporary HugePage/heap buffers; writes *out_has_cycle.
+ */
+static bool kira_spv_call_graph_has_cycle(const kira_spv_pair_vec_t *edges,
+                                          bool *out_has_cycle) {
+    if (out_has_cycle == NULL) {
+        return false;
+    }
+    *out_has_cycle = false;
+    if (edges == NULL || edges->count == 0u) {
+        return true;
+    }
+
+    /* Collect unique node IDs from edges */
+    kira_spv_dyn_id_vec_t nodes = { 0 };
+    for (size_t i = 0u; i < edges->count; ++i) {
+        uint32_t u = edges->items[i].key;
+        uint32_t v = edges->items[i].val;
+        if (u == v) {
+            *out_has_cycle = true;
+            kira_spv_dyn_vec_free(&nodes);
+            return true;
+        }
+        bool seen_u = false;
+        bool seen_v = false;
+        for (size_t j = 0u; j < nodes.count; ++j) {
+            if (nodes.ids[j] == u) {
+                seen_u = true;
+            }
+            if (nodes.ids[j] == v) {
+                seen_v = true;
+            }
+        }
+        if (!seen_u && !kira_spv_dyn_vec_push(&nodes, u)) {
+            kira_spv_dyn_vec_free(&nodes);
+            return false;
+        }
+        if (!seen_v && !kira_spv_dyn_vec_push(&nodes, v)) {
+            kira_spv_dyn_vec_free(&nodes);
+            return false;
+        }
+    }
+
+    size_t n = nodes.count;
+    if (n == 0u) {
+        kira_spv_dyn_vec_free(&nodes);
+        return true;
+    }
+
+    kira_huge_buf_t color_buf = { 0 };
+    kira_huge_buf_t stack_buf = { 0 };
+    if (n > (SIZE_MAX / sizeof(size_t))) {
+        kira_spv_dyn_vec_free(&nodes);
+        return false;
+    }
+    if (!kira_huge_alloc(n, true, &color_buf) ||
+        !kira_huge_truss_buf_valid(&color_buf, n) ||
+        !kira_huge_alloc(n * sizeof(size_t), true, &stack_buf) ||
+        !kira_huge_truss_buf_valid(&stack_buf, n * sizeof(size_t))) {
+        kira_huge_free(&color_buf);
+        kira_huge_free(&stack_buf);
+        kira_spv_dyn_vec_free(&nodes);
+        return false;
+    }
+    kira_huge_buf_t edge_idx_buf = { 0 };
+    if (!kira_huge_alloc(n * sizeof(size_t), true, &edge_idx_buf) ||
+        !kira_huge_truss_buf_valid(&edge_idx_buf, n * sizeof(size_t))) {
+        kira_huge_free(&edge_idx_buf);
+        kira_huge_free(&color_buf);
+        kira_huge_free(&stack_buf);
+        kira_spv_dyn_vec_free(&nodes);
+        return false;
+    }
+
+    uint8_t *color = (uint8_t *)color_buf.ptr;       /* 0=white, 1=gray, 2=black */
+    size_t  *stack = (size_t *)stack_buf.ptr;
+    size_t  *edge_idx = (size_t *)edge_idx_buf.ptr;
+
+    for (size_t start = 0u; start < n && !(*out_has_cycle); ++start) {
+        if (color[start] != 0u) {
+            continue;
+        }
+        size_t sp = 0u;
+        color[start] = 1u;
+        edge_idx[start] = 0u;
+        stack[sp++] = start;
+
+        while (sp > 0u && !(*out_has_cycle)) {
+            size_t u_idx = stack[sp - 1u];
+            uint32_t u_id = nodes.ids[u_idx];
+            bool pushed = false;
+
+            while (edge_idx[u_idx] < edges->count) {
+                size_t ei = edge_idx[u_idx]++;
+                if (edges->items[ei].key != u_id) {
+                    continue;
+                }
+                uint32_t v_id = edges->items[ei].val;
+                size_t v_idx = n;
+                for (size_t k = 0u; k < n; ++k) {
+                    if (nodes.ids[k] == v_id) {
+                        v_idx = k;
+                        break;
+                    }
+                }
+                if (v_idx >= n) {
+                    continue;
+                }
+                if (color[v_idx] == 1u) {
+                    *out_has_cycle = true;
+                    break;
+                }
+                if (color[v_idx] == 0u) {
+                    color[v_idx] = 1u;
+                    edge_idx[v_idx] = 0u;
+                    stack[sp++] = v_idx;
+                    pushed = true;
+                    break;
+                }
+            }
+            if (!pushed && !(*out_has_cycle)) {
+                color[u_idx] = 2u;
+                sp -= 1u;
+            }
+        }
+    }
+
+    kira_huge_free(&edge_idx_buf);
+    kira_huge_free(&color_buf);
+    kira_huge_free(&stack_buf);
+    kira_spv_dyn_vec_free(&nodes);
+    return true;
+}
+
 /*
  * Contract: kira_spv_cfg_proof_gate
  *   requires:   out_report != NULL; words points to word_count uint32_t words
  *               when word_count > 0.
- *   ensures:    enforces Study 158 Layer-3 structured CFG proof rules using a
- *               16 B/frame HugePage-backed construct stack (no 4 MiB cap):
+ *   ensures:    enforces structured CFG proof rules using a 16 B/frame
+ *               HugePage-backed construct stack (no 4 MiB cap):
  *               strict OpLoopMerge/OpSelectionMerge before-terminator adjacency,
  *               LIFO construct nesting, OpFunctionParameter 64-bit selector width
  *               propagation, HugePage u64 hash-set duplicate-literal rejection in
- *               OpSwitch, and a 12 B failure witness (word_offset, opcode, rule_id)
- *               mixed into the canonical SHA-256 verdict trailer. Fails closed
- *               with risk_score_i8 == 127 and upload_allowed == false on any error,
+ *               OpSwitch, rules 18u-22u (STORE_READONLY, ACCESS_OOB, PHI_PLACEMENT,
+ *               CALL_RECURSION via iterative 3-color DFS, VAR_ALIGN_STRIDE), and a
+ *               12 B failure witness (word_offset, opcode, rule_id) mixed into the
+ *               canonical SHA-256 verdict trailer. Fails closed with
+ *               risk_score_i8 == 127 and upload_allowed == false on any error,
  *               when max_risk_i8 < 0, when risk_score_i8 == 127, or when
  *               risk_score_i8 > max_risk_i8 (allowed domain: [0, 126]).
- *   terminates: O(word_count) expected linear time; guaranteed cleanup on all paths.
+ *   terminates: O(word_count + |V|*|E|) with zero C stack recursion; guaranteed cleanup.
  *   effects:    allocates and frees temporary HugePage/heap arenas; writes *out_report.
  */
 static kira_spv_status_t kira_spv_cfg_proof_gate(
@@ -4179,10 +4584,17 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
     kira_spv_dyn_id_vec_t  entry_ids = { 0 };
     kira_spv_cfg_stack_t   cfg_stack = { 0 };
     kira_spv_dyn_u64_set_t switch_lits = { 0 };
+    kira_spv_triple_vec_t  ptr_types = { 0 };      /* (ptr_type_id, storage_class, pointee_type_id) */
+    kira_spv_triple_vec_t  var_meta = { 0 };       /* (var_or_chain_id, storage_class, pointee_type_id) */
+    kira_spv_pair_vec_t    struct_members = { 0 }; /* (struct_type_id, member_count) */
+    kira_spv_triple_vec_t  array_types = { 0 };    /* (array_type_id, elem_type_id, len_const_id) */
+    kira_spv_pair_vec_t    const_vals = { 0 };     /* (const_id, u32_value) */
+    kira_spv_pair_vec_t    call_edges = { 0 };     /* (caller_fn_id, callee_fn_id) */
 
     kira_spv_section_phase_t phase = KIRA_SPV_PHASE_CAP;
     bool in_function = false;
     bool in_block = false;
+    bool block_seen_non_phi = false;
     bool has_memory_model = false;
     bool has_float64 = false;
     bool has_int64 = false;
@@ -4191,6 +4603,7 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
     uint32_t pending_merge_label = 0u;
     uint32_t pending_continue_label = 0u;
     uint32_t current_label = 0u;
+    uint32_t current_func_id = 0u;
 
     uint32_t inst_count = 0u;
     uint32_t func_count = 0u;
@@ -4265,6 +4678,10 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
             pending_merge_kind = 0u;
             pending_merge_label = 0u;
             pending_continue_label = 0u;
+        }
+
+        if (in_block && op != KIRA_SPV_OP_PHI && op != KIRA_SPV_OP_LABEL) {
+            block_seen_non_phi = true;
         }
 
         switch (op) {
@@ -4399,6 +4816,14 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                     kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
                     break;
                 }
+                if (dec == KIRA_SPV_DEC_ARRAY_STRIDE) {
+                    uint32_t stride_val = kira_spv_fetch_word(&r, pos + 3u);
+                    if (stride_val == 0u) {
+                        st = KIRA_SPV_ERR_MALFORMED_INST;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_VAR_ALIGN_STRIDE);
+                        break;
+                    }
+                }
                 kira_spv_sat_inc_u32(&dec_count);
                 break;
             }
@@ -4430,6 +4855,152 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                 }
                 break;
             }
+            case KIRA_SPV_OP_TYPE_ARRAY: {
+                if (wc != 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t elem_id = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t len_id = kira_spv_fetch_word(&r, pos + 3u);
+                if (!kira_spv_id_valid(res_id, bound) ||
+                    !kira_spv_id_valid(elem_id, bound) ||
+                    !kira_spv_id_valid(len_id, bound) ||
+                    res_id == elem_id || res_id == len_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                if (!kira_spv_triple_vec_push(&array_types, res_id, elem_id, len_id)) {
+                    st = KIRA_SPV_ERR_OVERFLOW;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
+                }
+                break;
+            }
+            case KIRA_SPV_OP_TYPE_RUNTIME_ARRAY: {
+                if (wc != 3u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t elem_id = kira_spv_fetch_word(&r, pos + 2u);
+                if (!kira_spv_id_valid(res_id, bound) ||
+                    !kira_spv_id_valid(elem_id, bound) ||
+                    res_id == elem_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                }
+                break;
+            }
+            case KIRA_SPV_OP_TYPE_STRUCT: {
+                if (wc < 2u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
+                if (!kira_spv_id_valid(res_id, bound)) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                for (size_t mi = pos + 2u; mi < inst_end; ++mi) {
+                    uint32_t mem_ty = kira_spv_fetch_word(&r, mi);
+                    if (!kira_spv_id_valid(mem_ty, bound) || mem_ty == res_id) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                        break;
+                    }
+                }
+                if (st == KIRA_SPV_OK) {
+                    uint32_t mem_count = (uint32_t)(wc - 2u);
+                    if (!kira_spv_pair_vec_push(&struct_members, res_id, mem_count)) {
+                        st = KIRA_SPV_ERR_OVERFLOW;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
+                    }
+                }
+                break;
+            }
+            case KIRA_SPV_OP_TYPE_POINTER: {
+                if (wc != 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t sc = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t pointee_id = kira_spv_fetch_word(&r, pos + 3u);
+                if (!kira_spv_id_valid(res_id, bound) ||
+                    !kira_spv_id_valid(pointee_id, bound) ||
+                    res_id == pointee_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                if (!kira_spv_storage_class_valid(sc)) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                if (!kira_spv_triple_vec_push(&ptr_types, res_id, sc, pointee_id)) {
+                    st = KIRA_SPV_ERR_OVERFLOW;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
+                }
+                break;
+            }
+            case KIRA_SPV_OP_VARIABLE: {
+                if (wc != 4u && wc != 5u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_type = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t sc = kira_spv_fetch_word(&r, pos + 3u);
+                if (!kira_spv_id_valid(res_type, bound) ||
+                    !kira_spv_id_valid(res_id, bound) ||
+                    res_type == res_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                if (!kira_spv_storage_class_valid(sc)) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                if (wc == 5u) {
+                    uint32_t init_id = kira_spv_fetch_word(&r, pos + 4u);
+                    if (!kira_spv_id_valid(init_id, bound)) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                        break;
+                    }
+                }
+                /* Rule 22: Function vars must be inside a function; interface buffer vars must be module-scope */
+                if ((sc == KIRA_SPV_SC_FUNCTION && (!in_function || !in_block)) ||
+                    ((sc == KIRA_SPV_SC_STORAGE_BUFFER ||
+                      sc == KIRA_SPV_SC_UNIFORM ||
+                      sc == KIRA_SPV_SC_PUSH_CONSTANT) && in_function)) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_VAR_ALIGN_STRIDE);
+                    break;
+                }
+                uint32_t pointee_id = 0u;
+                (void)kira_spv_triple_vec_find(&ptr_types, res_type, NULL, &pointee_id);
+                if (!kira_spv_triple_vec_push(&var_meta, res_id, sc, pointee_id)) {
+                    st = KIRA_SPV_ERR_OVERFLOW;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
+                }
+                break;
+            }
             case KIRA_SPV_OP_CONSTANT:
             case KIRA_SPV_OP_LOAD: {
                 if (wc < 4u) {
@@ -4447,7 +5018,14 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                     kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
                     break;
                 }
-                if (op == KIRA_SPV_OP_LOAD) {
+                if (op == KIRA_SPV_OP_CONSTANT) {
+                    uint32_t cval = kira_spv_fetch_word(&r, pos + 3u);
+                    if (!kira_spv_pair_vec_push(&const_vals, res_id, cval)) {
+                        st = KIRA_SPV_ERR_OVERFLOW;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
+                        break;
+                    }
+                } else {
                     uint32_t ptr_id = kira_spv_fetch_word(&r, pos + 3u);
                     if (!kira_spv_id_valid(ptr_id, bound)) {
                         st = KIRA_SPV_ERR_BAD_ID;
@@ -4460,6 +5038,160 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                     if (st != KIRA_SPV_OK) {
                         kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
                     }
+                }
+                break;
+            }
+            case KIRA_SPV_OP_STORE: {
+                if (!in_function || !in_block || wc < 3u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                uint32_t ptr_id = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t obj_id = kira_spv_fetch_word(&r, pos + 2u);
+                if (!kira_spv_id_valid(ptr_id, bound) || !kira_spv_id_valid(obj_id, bound)) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                uint32_t sc = 0u;
+                if (kira_spv_triple_vec_find(&var_meta, ptr_id, &sc, NULL) &&
+                    kira_spv_storage_class_readonly(sc)) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_STORE_READONLY);
+                    break;
+                }
+                break;
+            }
+            case KIRA_SPV_OP_ACCESS_CHAIN: {
+                if (!in_function || !in_block || wc < 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                uint32_t res_type = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t base_id = kira_spv_fetch_word(&r, pos + 3u);
+                if (!kira_spv_id_valid(res_type, bound) ||
+                    !kira_spv_id_valid(res_id, bound) ||
+                    !kira_spv_id_valid(base_id, bound) ||
+                    res_type == res_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                for (size_t xi = pos + 4u; xi < inst_end; ++xi) {
+                    uint32_t idx_id = kira_spv_fetch_word(&r, xi);
+                    if (!kira_spv_id_valid(idx_id, bound)) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                        break;
+                    }
+                }
+                if (st != KIRA_SPV_OK) {
+                    break;
+                }
+                uint32_t base_sc = 0u;
+                uint32_t base_pointee = 0u;
+                if (kira_spv_triple_vec_find(&var_meta, base_id, &base_sc, &base_pointee)) {
+                    if (wc >= 5u) {
+                        uint32_t idx0_id = kira_spv_fetch_word(&r, pos + 4u);
+                        uint32_t idx0_val = 0u;
+                        if (kira_spv_pair_vec_find(&const_vals, idx0_id, &idx0_val)) {
+                            uint32_t mem_count = 0u;
+                            uint32_t arr_len_id = 0u;
+                            uint32_t arr_len_val = 0u;
+                            if (kira_spv_pair_vec_find(&struct_members, base_pointee, &mem_count) &&
+                                idx0_val >= mem_count) {
+                                st = KIRA_SPV_ERR_MALFORMED_INST;
+                                kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ACCESS_OOB);
+                                break;
+                            }
+                            if (kira_spv_triple_vec_find(&array_types, base_pointee, NULL, &arr_len_id) &&
+                                kira_spv_pair_vec_find(&const_vals, arr_len_id, &arr_len_val) &&
+                                idx0_val >= arr_len_val) {
+                                st = KIRA_SPV_ERR_MALFORMED_INST;
+                                kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ACCESS_OOB);
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t res_pointee = 0u;
+                    (void)kira_spv_triple_vec_find(&ptr_types, res_type, NULL, &res_pointee);
+                    if (!kira_spv_triple_vec_push(&var_meta, res_id, base_sc, res_pointee)) {
+                        st = KIRA_SPV_ERR_OVERFLOW;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
+                    }
+                }
+                break;
+            }
+            case KIRA_SPV_OP_PHI: {
+                if (!in_function || !in_block || block_seen_non_phi) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_PHI_PLACEMENT);
+                    break;
+                }
+                if (wc < 3u || ((wc - 3u) % 2u) != 0u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                uint32_t res_type = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 2u);
+                if (!kira_spv_id_valid(res_type, bound) ||
+                    !kira_spv_id_valid(res_id, bound) ||
+                    res_type == res_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                for (size_t pi = pos + 3u; pi < inst_end; pi += 2u) {
+                    uint32_t val_id = kira_spv_fetch_word(&r, pi);
+                    uint32_t pred_id = kira_spv_fetch_word(&r, pi + 1u);
+                    if (!kira_spv_id_valid(val_id, bound) || !kira_spv_id_valid(pred_id, bound)) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                        break;
+                    }
+                }
+                break;
+            }
+            case KIRA_SPV_OP_FUNCTION_CALL: {
+                if (!in_function || !in_block || wc < 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_SYNTAX);
+                    break;
+                }
+                uint32_t res_type = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t callee_id = kira_spv_fetch_word(&r, pos + 3u);
+                if (!kira_spv_id_valid(res_type, bound) ||
+                    !kira_spv_id_valid(res_id, bound) ||
+                    !kira_spv_id_valid(callee_id, bound) ||
+                    res_type == res_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                    break;
+                }
+                for (size_t ai = pos + 4u; ai < inst_end; ++ai) {
+                    uint32_t arg_id = kira_spv_fetch_word(&r, ai);
+                    if (!kira_spv_id_valid(arg_id, bound)) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_ID_BOUNDS);
+                        break;
+                    }
+                }
+                if (st != KIRA_SPV_OK) {
+                    break;
+                }
+                if (callee_id == current_func_id) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_CALL_RECURSION);
+                    break;
+                }
+                if (!kira_spv_pair_vec_push(&call_edges, current_func_id, callee_id)) {
+                    st = KIRA_SPV_ERR_OVERFLOW;
+                    kira_spv_set_witness(&witness, pos, op, KIRA_SPV_CFG_RULE_OVERFLOW);
                 }
                 break;
             }
@@ -4496,6 +5228,8 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                 pending_merge_label = 0u;
                 pending_continue_label = 0u;
                 current_label = 0u;
+                current_func_id = fn_id;
+                block_seen_non_phi = false;
                 in_function = true;
                 in_block = false;
                 kira_spv_sat_inc_u32(&func_count);
@@ -4558,6 +5292,7 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                     break;
                 }
                 current_label = lid;
+                block_seen_non_phi = false;
                 in_block = true;
                 kira_spv_sat_inc_u32(&label_count);
                 break;
@@ -4775,6 +5510,8 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                     }
                 }
                 current_label = 0u;
+                current_func_id = 0u;
+                block_seen_non_phi = false;
                 in_function = false;
                 in_block = false;
                 break;
@@ -4799,6 +5536,18 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
                                      KIRA_SPV_CFG_RULE_DANGLING_ENTRY);
                 break;
             }
+        }
+    }
+    if (st == KIRA_SPV_OK && call_edges.count > 0u) {
+        bool has_cycle = false;
+        if (!kira_spv_call_graph_has_cycle(&call_edges, &has_cycle)) {
+            st = KIRA_SPV_ERR_OVERFLOW;
+            kira_spv_set_witness(&witness, word_count, KIRA_SPV_OP_FUNCTION_CALL,
+                                 KIRA_SPV_CFG_RULE_OVERFLOW);
+        } else if (has_cycle) {
+            st = KIRA_SPV_ERR_MALFORMED_INST;
+            kira_spv_set_witness(&witness, word_count, KIRA_SPV_OP_FUNCTION_CALL,
+                                 KIRA_SPV_CFG_RULE_CALL_RECURSION);
         }
     }
     if (st == KIRA_SPV_OK && desc_fail_count != 0u) {
@@ -4860,6 +5609,12 @@ static kira_spv_status_t kira_spv_cfg_proof_gate(
     kira_spv_dyn_vec_free(&entry_ids);
     kira_spv_cfg_stack_free(&cfg_stack);
     kira_spv_dyn_u64_set_free(&switch_lits);
+    kira_spv_triple_vec_free(&ptr_types);
+    kira_spv_triple_vec_free(&var_meta);
+    kira_spv_pair_vec_free(&struct_members);
+    kira_spv_triple_vec_free(&array_types);
+    kira_spv_pair_vec_free(&const_vals);
+    kira_spv_pair_vec_free(&call_edges);
     return st;
 }
 
@@ -5952,6 +6707,109 @@ int kira_shader_spirv_layer3_selftest(void) {
             cfg_rep.witness.rule_id != KIRA_SPV_CFG_RULE_SWITCH_DUP_LIT) {
             kira_huge_free(&mod_buf);
             return -68;
+        }
+    }
+
+    /* Layer-3 type/storage/access/phi/call-graph rules 18u-22u */
+    {
+        kira_spv_cfg_proof_report_t cfg_rep;
+
+        /* Rule 18u: OpStore into Uniform (read-only) variable must fail closed */
+        uint32_t bad_store_ro[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 1u, 32u, 0u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_POINTER), 2u, KIRA_SPV_SC_UNIFORM, 1u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_VARIABLE), 2u, 3u, KIRA_SPV_SC_UNIFORM,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_CONSTANT), 1u, 4u, 7u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 5u, 0u, 6u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_STORE), 3u, 4u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_cfg_proof_gate(bad_store_ro, sizeof(bad_store_ro) / sizeof(bad_store_ro[0]), 64, &cfg_rep) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            cfg_rep.witness.rule_id != KIRA_SPV_CFG_RULE_STORE_READONLY) {
+            kira_huge_free(&mod_buf);
+            return -69;
+        }
+
+        /* Rule 19u: OpAccessChain constant index >= struct member count must fail closed */
+        uint32_t bad_access_oob[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 1u, 32u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_TYPE_STRUCT), 2u, 1u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_POINTER), 3u, KIRA_SPV_SC_STORAGE_BUFFER, 2u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_POINTER), 4u, KIRA_SPV_SC_STORAGE_BUFFER, 1u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_VARIABLE), 3u, 5u, KIRA_SPV_SC_STORAGE_BUFFER,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_CONSTANT), 1u, 6u, 1u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 7u, 0u, 8u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 9u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_ACCESS_CHAIN), 4u, 10u, 5u, 6u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_cfg_proof_gate(bad_access_oob, sizeof(bad_access_oob) / sizeof(bad_access_oob[0]), 64, &cfg_rep) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            cfg_rep.witness.rule_id != KIRA_SPV_CFG_RULE_ACCESS_OOB) {
+            kira_huge_free(&mod_buf);
+            return -70;
+        }
+
+        /* Rule 20u: OpPhi after OpNop inside a block must fail closed */
+        uint32_t bad_phi[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 3u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 4u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_NOP),
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_PHI), 1u, 5u, 6u, 4u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_cfg_proof_gate(bad_phi, sizeof(bad_phi) / sizeof(bad_phi[0]), 64, &cfg_rep) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            cfg_rep.witness.rule_id != KIRA_SPV_CFG_RULE_PHI_PLACEMENT) {
+            kira_huge_free(&mod_buf);
+            return -71;
+        }
+
+        /* Rule 21u: Mutual recursion A -> B -> A must fail closed */
+        uint32_t bad_rec[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 3u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 4u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_FUNCTION_CALL), 1u, 5u, 6u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END),
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 6u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_FUNCTION_CALL), 1u, 8u, 3u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_cfg_proof_gate(bad_rec, sizeof(bad_rec) / sizeof(bad_rec[0]), 64, &cfg_rep) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            cfg_rep.witness.rule_id != KIRA_SPV_CFG_RULE_CALL_RECURSION) {
+            kira_huge_free(&mod_buf);
+            return -72;
+        }
+
+        /* Rule 22u: Zero ArrayStride decoration must fail closed */
+        uint32_t bad_stride[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_DECORATE), 3u, KIRA_SPV_DEC_ARRAY_STRIDE, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_TYPE_RUNTIME_ARRAY), 3u, 1u
+        };
+        if (kira_spv_cfg_proof_gate(bad_stride, sizeof(bad_stride) / sizeof(bad_stride[0]), 64, &cfg_rep) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            cfg_rep.witness.rule_id != KIRA_SPV_CFG_RULE_VAR_ALIGN_STRIDE) {
+            kira_huge_free(&mod_buf);
+            return -73;
         }
     }
 

@@ -1355,9 +1355,21 @@ int kira_art_w28_selftest(void) {
 #define KIRA_ART_CAP_STAGE        (1U << 1)
 #define KIRA_ART_CAP_EXECUTE      (1U << 2)
 #define KIRA_ART_CAP_ALL_MASK     0x07U
-#define KIRA_ART_AUDIT_LOG_CAP    32U
-#define KIRA_ART_AUDIT_MAGIC      0x4B545252U
-#define KIRA_ART_AUDIT_SUBSYS_ID  4U
+#define KIRA_ART_AUDIT_LOG_CAP      32U
+#define KIRA_ART_AUDIT_MAGIC        0x4B545252U
+#define KIRA_ART_AUDIT_SUBSYS_ID    4U
+#define KIRA_ART_AUDIT_GENESIS_DIGEST 0x9E3779B97F4A7C15ULL
+#define KIRA_ART_AUDIT_OP_ADMIT     0xA010U
+#define KIRA_ART_ADMIT_FAIL_CLOSED  ((int8_t)127)
+
+typedef struct {
+    uint64_t rss_used_bytes;
+    uint64_t rss_budget_bytes;
+    int32_t  thermal_mc;
+    int32_t  thermal_cutoff_mc;
+    uint32_t flags;
+    uint32_t reserved;
+} kira_art_alloc_guard_t;
 
 typedef struct {
     uint64_t sid_hash;
@@ -1430,6 +1442,8 @@ _Static_assert(sizeof(kira_art_stride_arena_t) < 128U,
                "kira_art_stride_arena_t must remain < 128 B on stack");
 _Static_assert(sizeof(kira_art_audit_record_t) == 64U,
                "kira_art_audit_record_t must be 64 B");
+_Static_assert(sizeof(kira_art_alloc_guard_t) <= 32U,
+               "kira_art_alloc_guard_t must remain <= 32 B");
 _Static_assert(sizeof(kira_art_audit_log_t) < 4096U,
                "kira_art_audit_log_t must stay < 4 KiB on stack");
 
@@ -1775,7 +1789,7 @@ static void kira_art_audit_log_init(kira_art_audit_log_t *log) {
         return;
     }
     memset(log, 0, sizeof(*log));
-    log->last_digest = 0x9E3779B97F4A7C15ULL;
+    log->last_digest = KIRA_ART_AUDIT_GENESIS_DIGEST;
 }
 
 /*
@@ -1827,8 +1841,11 @@ static int kira_art_audit_log_append(kira_art_audit_log_t *log,
 /*
  * Contract: kira_art_audit_log_replay_verify
  *   requires:   log != NULL.
- *   ensures:    replays all retained ART audit records verifying magic, version, subsystem_id,
- *               monotonic seq, prev_chain linkage, FNV-1a chain_digest, and CRC32C.
+ *   ensures:    validates empty-log invariants (head == 0, next_seq == 0, last_digest == genesis),
+ *               ring consistency (count <= next_seq, head == next_seq % CAP), and replays all
+ *               retained ART audit records verifying magic, version, subsystem_id, CRC32C,
+ *               genesis prev_chain linkage at seq 0, strict monotonic seq continuity,
+ *               prev_chain linkage, FNV-1a chain_digest, and trailing last_digest equality.
  *   terminates: O(min(log->count, KIRA_ART_AUDIT_LOG_CAP)).
  *   effects:    none (pure).
  */
@@ -1840,11 +1857,21 @@ static int kira_art_audit_log_replay_verify(const kira_art_audit_log_t *log) {
         return KIRA_ART_ERR_CAPACITY;
     }
     if (log->count == 0U) {
+        if (log->head != 0U || log->next_seq != 0ULL ||
+            log->last_digest != KIRA_ART_AUDIT_GENESIS_DIGEST) {
+            return KIRA_ART_ERR_BAD_CHECKSUM;
+        }
         return KIRA_ART_OK;
     }
+    if ((uint64_t)log->count > log->next_seq) {
+        return KIRA_ART_ERR_BAD_CHECKSUM;
+    }
+    if (log->head != (uint32_t)(log->next_seq % (uint64_t)KIRA_ART_AUDIT_LOG_CAP)) {
+        return KIRA_ART_ERR_BAD_CHECKSUM;
+    }
     uint32_t start = (log->head + KIRA_ART_AUDIT_LOG_CAP - log->count) % KIRA_ART_AUDIT_LOG_CAP;
-    uint64_t expected_prev = 0ULL;
-    uint64_t expected_seq = 0ULL;
+    uint64_t expected_prev = KIRA_ART_AUDIT_GENESIS_DIGEST;
+    uint64_t expected_seq = log->next_seq - (uint64_t)log->count;
     for (uint32_t i = 0U; i < log->count; ++i) {
         uint32_t idx = (start + i) % KIRA_ART_AUDIT_LOG_CAP;
         const kira_art_audit_record_t *rec = &log->records[idx];
@@ -1856,7 +1883,10 @@ static int kira_art_audit_log_replay_verify(const kira_art_audit_log_t *log) {
         if (kira_art_crc32c(rec, 48U) != rec->crc32c) {
             return KIRA_ART_ERR_BAD_CHECKSUM;
         }
-        if (i > 0U && (rec->seq != expected_seq || rec->prev_chain != expected_prev)) {
+        if (rec->seq != expected_seq) {
+            return KIRA_ART_ERR_BAD_CHECKSUM;
+        }
+        if ((i > 0U || expected_seq == 0ULL) && rec->prev_chain != expected_prev) {
             return KIRA_ART_ERR_BAD_CHECKSUM;
         }
         uint64_t recomputed = (rec->prev_chain * 1099511628211ULL) ^
@@ -1868,16 +1898,90 @@ static int kira_art_audit_log_replay_verify(const kira_art_audit_log_t *log) {
             return KIRA_ART_ERR_BAD_CHECKSUM;
         }
         expected_prev = rec->chain_digest;
-        expected_seq = rec->seq + 1ULL;
+        expected_seq++;
     }
-    return (expected_prev == log->last_digest) ? KIRA_ART_OK : KIRA_ART_ERR_BAD_CHECKSUM;
+    return (expected_prev == log->last_digest && expected_seq == log->next_seq)
+               ? KIRA_ART_OK
+               : KIRA_ART_ERR_BAD_CHECKSUM;
+}
+
+/*
+ * Contract: kira_art_huge_admit_i8
+ *   requires:   guard != NULL (NULL fails closed); audit == NULL or valid writable pointer.
+ *   ensures:    gates HugePage staging against RSS budget (no 4 MiB cap) and thermal cutoff
+ *               using pure integer math (0 float); returns admission pressure score in [0..126]
+ *               on allow or 127 (KIRA_ART_ADMIT_FAIL_CLOSED) on deny/invalid args/audit error.
+ *               When audit != NULL, appends a KIRA_ART_AUDIT_OP_ADMIT record for both allow and deny.
+ *   terminates: O(1).
+ *   effects:    may append one record to *audit when audit != NULL (0 float, 0 B .bss).
+ */
+static int8_t kira_art_huge_admit_i8(const kira_art_alloc_guard_t *guard,
+                                     size_t req_bytes,
+                                     kira_art_audit_log_t *audit,
+                                     uint64_t subject_hash) {
+    if (guard == NULL || req_bytes == 0U || guard->rss_budget_bytes == 0ULL) {
+        if (audit != NULL) {
+            (void)kira_art_audit_log_append(audit, KIRA_ART_AUDIT_OP_ADMIT,
+                                            (uint32_t)KIRA_ART_ERR_ARGS,
+                                            subject_hash,
+                                            (uint32_t)KIRA_ART_ADMIT_FAIL_CLOSED);
+        }
+        return KIRA_ART_ADMIT_FAIL_CLOSED;
+    }
+    if (guard->thermal_cutoff_mc > 0 && guard->thermal_mc >= guard->thermal_cutoff_mc) {
+        if (audit != NULL) {
+            (void)kira_art_audit_log_append(audit, KIRA_ART_AUDIT_OP_ADMIT,
+                                            (uint32_t)KIRA_ART_ERR_CAPACITY,
+                                            subject_hash,
+                                            (uint32_t)KIRA_ART_ADMIT_FAIL_CLOSED);
+        }
+        return KIRA_ART_ADMIT_FAIL_CLOSED;
+    }
+    if ((uint64_t)req_bytes > guard->rss_budget_bytes ||
+        guard->rss_used_bytes > guard->rss_budget_bytes - (uint64_t)req_bytes) {
+        if (audit != NULL) {
+            (void)kira_art_audit_log_append(audit, KIRA_ART_AUDIT_OP_ADMIT,
+                                            (uint32_t)KIRA_ART_ERR_CAPACITY,
+                                            subject_hash,
+                                            (uint32_t)KIRA_ART_ADMIT_FAIL_CLOSED);
+        }
+        return KIRA_ART_ADMIT_FAIL_CLOSED;
+    }
+
+    uint64_t projected = guard->rss_used_bytes + (uint64_t)req_bytes;
+    uint64_t div = guard->rss_budget_bytes / 100ULL;
+    uint64_t util = (div > 0ULL) ? (projected / div) : 100ULL;
+    if (util > 100ULL) {
+        util = 100ULL;
+    }
+    uint32_t therm_pen = 0U;
+    if (guard->thermal_cutoff_mc > 0 && guard->thermal_mc > 0) {
+        uint64_t t_num = (uint64_t)(uint32_t)guard->thermal_mc * 26ULL;
+        therm_pen = (uint32_t)(t_num / (uint64_t)(uint32_t)guard->thermal_cutoff_mc);
+        if (therm_pen > 26U) {
+            therm_pen = 26U;
+        }
+    }
+    uint32_t score = (uint32_t)util + therm_pen;
+    if (score > 126U) {
+        score = 126U;
+    }
+    if (audit != NULL) {
+        if (kira_art_audit_log_append(audit, KIRA_ART_AUDIT_OP_ADMIT,
+                                      (uint32_t)KIRA_ART_OK,
+                                      subject_hash, score) != KIRA_ART_OK) {
+            return KIRA_ART_ADMIT_FAIL_CLOSED;
+        }
+    }
+    return (int8_t)score;
 }
 
 /*
  * Contract: kira_art_layer3_selftest
  *   requires:   none.
  *   ensures:    verifies >4 MiB inspect cap, 2 MiB & 6 MiB 16 KiB-strided gated arenas,
- *               16 KiB OAT exec alignment, 0-float INT8 guard, and replayable audit log.
+ *               16 KiB OAT exec alignment, 0-float INT8 guard, genesis/wraparound replayable
+ *               audit log, and 0-float INT8 HugePage admission guard.
  *   terminates: O(1).
  *   effects:    allocates/frees temporary HugePage test buffers.
  */
@@ -1994,17 +2098,94 @@ int kira_art_layer3_selftest(void) {
         return -14;
     }
 
-    /* 5. Replayable CRC32C/FNV-1a audit log & tamper detection */
+    /* 5. Replayable CRC32C/FNV-1a audit log, empty-log invariants & genesis/seq tamper checks */
     kira_art_audit_log_t audit;
+    kira_art_audit_log_init(&audit);
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_OK) {
+        return -15;
+    }
+    audit.last_digest ^= 0x1ULL;
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
+        return -16;
+    }
+    kira_art_audit_log_init(&audit);
+    audit.head = 1U;
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
+        return -17;
+    }
+    kira_art_audit_log_init(&audit);
+    audit.next_seq = 1ULL;
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
+        return -18;
+    }
+
     kira_art_audit_log_init(&audit);
     if (kira_art_audit_log_append(&audit, 0xA001U, KIRA_ART_OK, sid_a, 0x1U) != KIRA_ART_OK ||
         kira_art_audit_log_append(&audit, 0xA002U, gscore.threat_flags, sid_b, 0x2U) != KIRA_ART_OK ||
         kira_art_audit_log_replay_verify(&audit) != KIRA_ART_OK) {
-        return -15;
+        return -19;
     }
     audit.records[0].subject_hash ^= 0x1ULL;
     if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
-        return -16;
+        return -20;
+    }
+    /* Restore and forge genesis prev_chain with valid CRC32C + chain_digest */
+    kira_art_audit_log_init(&audit);
+    (void)kira_art_audit_log_append(&audit, 0xA001U, KIRA_ART_OK, sid_a, 0x1U);
+    audit.records[0].prev_chain = 0ULL;
+    audit.records[0].chain_digest = (audit.records[0].prev_chain * 1099511628211ULL) ^
+                                    audit.records[0].subject_hash ^
+                                    ((uint64_t)audit.records[0].op_code << 16U) ^
+                                    (uint64_t)audit.records[0].status_code ^
+                                    audit.records[0].seq;
+    audit.records[0].crc32c = kira_art_crc32c(&audit.records[0], 48U);
+    audit.last_digest = audit.records[0].chain_digest;
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
+        return -21;
+    }
+    /* Trailing last_digest mismatch and seq continuity tamper */
+    kira_art_audit_log_init(&audit);
+    (void)kira_art_audit_log_append(&audit, 0xA001U, KIRA_ART_OK, sid_a, 0x1U);
+    audit.last_digest ^= 0xFFULL;
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
+        return -22;
+    }
+    /* Ring-buffer wraparound replay verification */
+    kira_art_audit_log_init(&audit);
+    for (uint32_t i = 0U; i < KIRA_ART_AUDIT_LOG_CAP + 4U; ++i) {
+        if (kira_art_audit_log_append(&audit, 0xA003U, i, sid_a ^ (uint64_t)i, i) != KIRA_ART_OK) {
+            return -23;
+        }
+    }
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_OK) {
+        return -24;
+    }
+
+    /* 6. 0-float INT8 HugePage admission guard (allow [0..126], fail-closed 127) */
+    kira_art_audit_log_init(&audit);
+    kira_art_alloc_guard_t agu;
+    memset(&agu, 0, sizeof(agu));
+    agu.rss_used_bytes = (uint64_t)2U * 1024U * 1024U;
+    agu.rss_budget_bytes = (uint64_t)16U * 1024U * 1024U;
+    agu.thermal_mc = 42000;
+    agu.thermal_cutoff_mc = 85000;
+    int8_t s_ok = kira_art_huge_admit_i8(&agu, (size_t)6U * 1024U * 1024U, &audit, sid_a);
+    if (s_ok < 0 || s_ok >= KIRA_ART_ADMIT_FAIL_CLOSED) {
+        return -25;
+    }
+    if (kira_art_huge_admit_i8(&agu, (size_t)20U * 1024U * 1024U, &audit, sid_a) != KIRA_ART_ADMIT_FAIL_CLOSED) {
+        return -26;
+    }
+    agu.thermal_mc = 90000;
+    if (kira_art_huge_admit_i8(&agu, (size_t)2U * 1024U * 1024U, &audit, sid_b) != KIRA_ART_ADMIT_FAIL_CLOSED) {
+        return -27;
+    }
+    if (kira_art_huge_admit_i8(NULL, (size_t)2U * 1024U * 1024U, &audit, sid_b) != KIRA_ART_ADMIT_FAIL_CLOSED ||
+        kira_art_huge_admit_i8(&agu, 0U, &audit, sid_b) != KIRA_ART_ADMIT_FAIL_CLOSED) {
+        return -28;
+    }
+    if (audit.count != 5U || kira_art_audit_log_replay_verify(&audit) != KIRA_ART_OK) {
+        return -29;
     }
 
     return 0;

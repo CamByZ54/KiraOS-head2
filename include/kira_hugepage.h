@@ -1,6 +1,7 @@
 #ifndef KIRA_HUGEPAGE_H
 #define KIRA_HUGEPAGE_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,11 +27,22 @@ typedef enum {
     KIRA_HUGE_TIER_2M   = 3  /* 2 MiB PMD THP (order 9) */
 } kira_huge_tier_t;
 
+typedef enum {
+    KIRA_HUGE_FORK_BEST_EFFORT = 0, /* Proceed if MADV_DONTFORK fails; record dontfork_ok = false */
+    KIRA_HUGE_FORK_STRICT      = 1  /* Fail closed (munmap + zero *out) if MADV_DONTFORK fails */
+} kira_huge_fork_policy_t;
+
 typedef struct kira_huge_buf {
     void            *ptr;
     size_t           mapped_len;    /* > 0 iff allocated via mmap; 0 iff heap malloc/calloc */
     bool             hugepage_hint; /* true iff MADV_HUGEPAGE advisory succeeded */
 } kira_huge_buf_t;
+
+typedef struct kira_huge_alloc_meta {
+    bool             dontfork_ok;     /* true iff MADV_DONTFORK succeeded on mapped region */
+    bool             trim_verified;   /* true iff prefix/suffix munmap trims succeeded */
+    int              last_advise_err; /* 0 on success, else errno from trim/madvise */
+} kira_huge_alloc_meta_t;
 
 /*
  * Truss contract helper: power-of-two predicate.
@@ -216,22 +228,50 @@ static inline bool kira_huge_dontneed(void *addr, size_t len)
 }
 
 /*
- * Allocate `size` bytes aligned to an mTHP tier (>= min_tier when size >= 64 KiB).
- * On POSIX, obtains a tier-aligned anonymous mapping and issues MADV_HUGEPAGE +
- * MADV_DONTFORK. Falls back cleanly to calloc/malloc if < 64 KiB, non-POSIX, or mmap fails.
+ * Zero a kira_huge_buf_t descriptor safely.
+ * requires:   none
+ * ensures:    if out != NULL, all fields are reset to zero/false.
+ * terminates: O(1)
+ * effects:    writes *out if non-NULL.
  */
-static inline bool kira_huge_alloc_tier(
-    size_t size,
-    kira_huge_tier_t min_tier,
-    bool zero_init,
-    kira_huge_buf_t *out)
+static inline void kira_huge_buf_zero(kira_huge_buf_t *out)
 {
-    if (out == NULL || size == 0U) {
-        return false;
+    if (out == NULL) {
+        return;
     }
     out->ptr = NULL;
     out->mapped_len = 0U;
     out->hugepage_hint = false;
+}
+
+/*
+ * Allocate `size` bytes aligned to an mTHP tier (>= min_tier when size >= 64 KiB)
+ * with explicit MADV_DONTFORK failure policy and checked prefix/suffix munmap trims.
+ * requires:   out != NULL, size > 0.
+ * ensures:    on false return, *out is zeroed (if out != NULL); on true return,
+ *             *out satisfies kira_huge_truss_buf_valid(out, size). Under
+ *             KIRA_HUGE_FORK_STRICT, mapped regions also ensure out->dontfork_ok.
+ * terminates: O(1) syscalls
+ * effects:    mmap/munmap/madvise or calloc/malloc; writes *out.
+ */
+static inline bool kira_huge_alloc_tier_policy(
+    size_t size,
+    kira_huge_tier_t min_tier,
+    bool zero_init,
+    kira_huge_fork_policy_t fork_policy,
+    kira_huge_buf_t *out,
+    kira_huge_alloc_meta_t *out_meta)
+{
+    if (out_meta != NULL) {
+        out_meta->dontfork_ok = false;
+        out_meta->trim_verified = false;
+        out_meta->last_advise_err = 0;
+    }
+    if (out == NULL || size == 0U) {
+        kira_huge_buf_zero(out);
+        return false;
+    }
+    kira_huge_buf_zero(out);
 
     kira_huge_tier_t auto_tier = kira_huge_select_tier(size);
     kira_huge_tier_t chosen_tier = (min_tier > auto_tier) ? min_tier : auto_tier;
@@ -251,35 +291,92 @@ static inline bool kira_huge_alloc_tier(
                 uintptr_t aligned_addr = (raw_addr + mask) & ~mask;
                 size_t prefix = (size_t)(aligned_addr - raw_addr);
                 size_t suffix = reserve_len - prefix - aligned_len;
+                bool trim_ok = true;
+                int advise_err = 0;
 
-                if (prefix > 0U) {
-                    (void)munmap(raw, prefix);
+                if (prefix > 0U && munmap(raw, prefix) != 0) {
+                    trim_ok = false;
+                    advise_err = (errno != 0) ? errno : EIO;
                 }
-                if (suffix > 0U) {
-                    (void)munmap((void *)(aligned_addr + aligned_len), suffix);
+                if (suffix > 0U && munmap((void *)(aligned_addr + aligned_len), suffix) != 0) {
+                    trim_ok = false;
+                    if (advise_err == 0) {
+                        advise_err = (errno != 0) ? errno : EIO;
+                    }
                 }
 
                 void *base = (void *)aligned_addr;
+                bool dontfork_ok = false;
 #ifdef MADV_DONTFORK
-                (void)madvise(base, aligned_len, MADV_DONTFORK);
+                if (madvise(base, aligned_len, MADV_DONTFORK) == 0) {
+                    dontfork_ok = true;
+                } else {
+                    int df_err = (errno != 0) ? errno : EIO;
+                    if (advise_err == 0) {
+                        advise_err = df_err;
+                    }
+                    if (fork_policy == KIRA_HUGE_FORK_STRICT) {
+                        (void)munmap(base, aligned_len);
+                        kira_huge_buf_zero(out);
+                        if (out_meta != NULL) {
+                            out_meta->last_advise_err = df_err;
+                        }
+                        return false;
+                    }
+                }
+#else
+                if (fork_policy == KIRA_HUGE_FORK_STRICT) {
+                    (void)munmap(base, aligned_len);
+                    kira_huge_buf_zero(out);
+                    if (out_meta != NULL) {
+                        out_meta->last_advise_err = ENOTSUP;
+                    }
+                    return false;
+                }
 #endif
                 out->ptr = base;
                 out->mapped_len = aligned_len;
                 out->hugepage_hint = kira_huge_advise_tier(base, aligned_len, chosen_tier);
+                if (out_meta != NULL) {
+                    out_meta->dontfork_ok = dontfork_ok;
+                    out_meta->trim_verified = trim_ok;
+                    out_meta->last_advise_err = advise_err;
+                }
                 return true;
             }
         }
     }
+#else
+    (void)fork_policy;
 #endif
 
     void *heap = zero_init ? calloc(1U, size) : malloc(size);
     if (heap == NULL) {
+        kira_huge_buf_zero(out);
         return false;
     }
     out->ptr = heap;
     out->mapped_len = 0U;
     out->hugepage_hint = false;
     return true;
+}
+
+/*
+ * Allocate `size` bytes aligned to an mTHP tier (>= min_tier when size >= 64 KiB).
+ * Uses KIRA_HUGE_FORK_BEST_EFFORT while recording dontfork_ok, trim_verified, and last_advise_err.
+ * requires:   out != NULL, size > 0.
+ * ensures:    on false return, *out is zeroed; on true return, *out is valid.
+ * terminates: O(1) syscalls
+ * effects:    mmap/munmap/madvise or calloc/malloc; writes *out.
+ */
+static inline bool kira_huge_alloc_tier(
+    size_t size,
+    kira_huge_tier_t min_tier,
+    bool zero_init,
+    kira_huge_buf_t *out)
+{
+    return kira_huge_alloc_tier_policy(
+        size, min_tier, zero_init, KIRA_HUGE_FORK_BEST_EFFORT, out, NULL);
 }
 
 /*
@@ -295,9 +392,7 @@ static inline bool kira_huge_alloc(size_t size, bool zero_init, kira_huge_buf_t 
     if (size >= KIRA_HUGEPAGE_SIZE) {
         return kira_huge_alloc_tier(size, KIRA_HUGE_TIER_2M, zero_init, out);
     }
-    out->ptr = NULL;
-    out->mapped_len = 0U;
-    out->hugepage_hint = false;
+    kira_huge_buf_zero(out);
 
     void *heap = zero_init ? calloc(1U, size) : malloc(size);
     if (heap == NULL) {
@@ -321,9 +416,7 @@ static inline void kira_huge_free(kira_huge_buf_t *buf)
 #else
     free(buf->ptr);
 #endif
-    buf->ptr = NULL;
-    buf->mapped_len = 0U;
-    buf->hugepage_hint = false;
+    kira_huge_buf_zero(buf);
 }
 
 /* Self-test for mTHP tiers, MADV_DONTNEED/MADV_COLLAPSE, and truss contracts. */
@@ -351,7 +444,22 @@ static inline bool kira_huge_selftest(void)
         ok = kira_huge_dontneed(buf64.ptr, buf64.mapped_len);
     }
     kira_huge_free(&buf64);
-    return ok && (buf64.ptr == NULL);
+    if (!ok || buf64.ptr != NULL) {
+        return false;
+    }
+
+    kira_huge_buf_t strict_buf;
+    kira_huge_alloc_meta_t meta;
+    if (kira_huge_alloc_tier_policy(KIRA_MTHP_64K_SIZE, KIRA_HUGE_TIER_64K, true,
+                                    KIRA_HUGE_FORK_STRICT, &strict_buf, &meta)) {
+        bool sok = kira_huge_truss_buf_valid(&strict_buf, KIRA_MTHP_64K_SIZE);
+        if (strict_buf.mapped_len > 0U) {
+            sok = sok && meta.dontfork_ok && meta.trim_verified;
+        }
+        kira_huge_free(&strict_buf);
+        ok = sok && (strict_buf.ptr == NULL);
+    }
+    return ok;
 }
 
 #endif /* KIRA_HUGEPAGE_H */

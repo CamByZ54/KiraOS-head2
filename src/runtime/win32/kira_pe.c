@@ -813,7 +813,8 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff DIR_LOAD_CONFIG (10) is absent or its
  *               Size, GuardFlags, GuardCFFunctionTable/Count, and
- *               GuardXFGCheckFunctionPointer lie strictly within bounds;
+ *               GuardXFGCheckFunctionPointer (when non-zero) map to valid file
+ *               offsets strictly within [0, len); fails closed otherwise;
  *               populates info->guard_* fields on presence.
  *   terminates: constant time.
  *   effects:    mutates info->has_load_config and guard_* fields.
@@ -926,7 +927,7 @@ static int parse_load_config_directory(const uint8_t *buf, size_t len, kira_pe_i
             return KIRA_PE_ERR_OPT_HEADER;
         }
         size_t xfg_off = 0U;
-        if (kira_pe_rva_to_offset(info, xfg_rva, &xfg_off) &&
+        if (!kira_pe_rva_to_offset(info, xfg_rva, &xfg_off) ||
             !range_ok(len, xfg_off, ptr_sz)) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
@@ -2632,6 +2633,27 @@ static bool pe_truss_plan_valid(const kira_pe_map_plan_t *plan) {
 }
 
 /*
+ * Contract: kira_pe_effective_page_floor
+ *   requires:   true.
+ *   ensures:    returns max(page_size, 16384U) when strict_16k is true and
+ *               page_size is 0U or a power of two >= 4096U; returns page_size
+ *               (defaulting 0U to 4096U) when strict_16k is false; returns 0U
+ *               when page_size is non-zero and not a power of two >= 4096U.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static uint32_t kira_pe_effective_page_floor(uint32_t page_size, bool strict_16k) {
+    uint32_t eff = (page_size == 0U) ? 4096U : page_size;
+    if (!kira_huge_truss_is_pow2((size_t)eff) || eff < 4096U) {
+        return 0U;
+    }
+    if (strict_16k && eff < 16384U) {
+        eff = 16384U;
+    }
+    return eff;
+}
+
+/*
  * Contract: kira_pe_build_map_plan
  *   requires:   info != NULL && plan != NULL.
  *   ensures:    constructs a deterministic strict-W^X mapping plan in *plan
@@ -2648,10 +2670,8 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
     }
     memset(plan, 0, sizeof(*plan));
 
+    page_size = kira_pe_effective_page_floor(page_size, false);
     if (page_size == 0U) {
-        page_size = 4096U;
-    }
-    if (!kira_huge_truss_is_pow2((size_t)page_size) || page_size < 4096U) {
         return KIRA_PE_ERR_ARGS;
     }
     if (info->has_iat_dir && !info->iat_isolated) {
@@ -7829,6 +7849,47 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
                 dres.cfg_verified_count != 0U) {
                 return -88;
             }
+        }
+    }
+
+    /* 16 KiB portable alignment floor helper checks */
+    if (kira_pe_effective_page_floor(0U, false) != 4096U ||
+        kira_pe_effective_page_floor(0U, true) != 16384U ||
+        kira_pe_effective_page_floor(4096U, true) != 16384U ||
+        kira_pe_effective_page_floor(65536U, true) != 65536U ||
+        kira_pe_effective_page_floor(3000U, true) != 0U) {
+        return -89;
+    }
+
+    /* Unmapped non-zero GuardXFGCheckFunctionPointer must fail closed */
+    {
+        uint8_t lc_buf[0x120U];
+        memset(lc_buf, 0, sizeof(lc_buf));
+        wr_u32_le(lc_buf, 0x00U, 0x120U); /* Size */
+        wr_u64_le(lc_buf, 0x118U, 0x140002500ULL); /* unmapped gap RVA 0x2500 */
+
+        kira_pe_info_t xfg_info;
+        memset(&xfg_info, 0, sizeof(xfg_info));
+        xfg_info.format = KIRA_PE_FMT_PE32_PLUS;
+        xfg_info.image_base = 0x140000000ULL;
+        xfg_info.size_of_image = 0x4000U;
+        xfg_info.num_data_dirs = KIRA_PE_DIR_LOAD_CONFIG + 1U;
+        xfg_info.data_dirs[KIRA_PE_DIR_LOAD_CONFIG].rva = 0x1000U;
+        xfg_info.data_dirs[KIRA_PE_DIR_LOAD_CONFIG].size = 0x120U;
+        xfg_info.section_count = 1U;
+        xfg_info.sections[0].virtual_address = 0x1000U;
+        xfg_info.sections[0].virtual_size = 0x120U;
+        xfg_info.sections[0].raw_offset = 0x0U;
+        xfg_info.sections[0].raw_size = 0x120U;
+
+        if (parse_load_config_directory(lc_buf, sizeof(lc_buf), &xfg_info) != KIRA_PE_ERR_OPT_HEADER) {
+            return -90;
+        }
+        /* Mapped RVA within section must succeed */
+        wr_u64_le(lc_buf, 0x118U, 0x140001010ULL);
+        if (parse_load_config_directory(lc_buf, sizeof(lc_buf), &xfg_info) != KIRA_PE_OK ||
+            xfg_info.guard_xfg_check_rva != 0x1010U) {
+            return -91;
         }
     }
 

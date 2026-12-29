@@ -2306,13 +2306,128 @@ static kira_acl_decision_t kira_l3_srm_evaluate_policy(
     return final_dec;
 }
 
+/* --------------------------------------------------------------------------
+ * Layer-3 DENY_ONLY / LPAC / QUIET Flag Helpers & Landlock ABI v6 IPC Scope
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_L3_TOK_FLAG_LPAC          (1U << 0) /* Opt-out of ALL_APP_PKGS (S-1-15-2-1) */
+#define KIRA_L3_TOK_FLAG_DEBUG_ALLOWED (1U << 1) /* TCC-style debug attachment guard */
+#define KIRA_L3_TOK_FLAG_VALID         (KIRA_L3_TOK_FLAG_LPAC | KIRA_L3_TOK_FLAG_DEBUG_ALLOWED)
+#define KIRA_L3_TOK_SID_ALL_APP_PKGS   0x11500001U /* Sentinel for S-1-15-2-1 */
+
+#define KIRA_ACL_RULE_QUIET            (1U << 0) /* Suppress repetitive deny audit logs */
+#define KIRA_ACL_RULE_VALID_FLAGS      (KIRA_ACL_RULE_QUIET)
+
+#define KIRA_L3_SCOPE_ABSTRACT_UNIX    (1U << 0) /* Landlock ABI v6 abstract AF_UNIX scope */
+#define KIRA_L3_SCOPE_SIGNAL           (1U << 1) /* Landlock ABI v6 signal scope */
+#define KIRA_L3_SCOPE_VALID_MASK       (KIRA_L3_SCOPE_ABSTRACT_UNIX | KIRA_L3_SCOPE_SIGNAL)
+
+/*
+ * Truss contract: kira_l3_grp_is_deny_only
+ *   requires:   true (any 32-bit group attribute bitmask).
+ *   ensures:    returns true iff KIRA_L3_GRP_DENY_ONLY is set in attrs.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static inline bool kira_l3_grp_is_deny_only(uint32_t attrs) {
+    return (attrs & KIRA_L3_GRP_DENY_ONLY) != 0U;
+}
+
+/*
+ * Truss contract: kira_l3_token_is_lpac
+ *   requires:   true (any 32-bit token flag bitmask).
+ *   ensures:    returns true iff KIRA_L3_TOK_FLAG_LPAC is set in tok_flags.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static inline bool kira_l3_token_is_lpac(uint32_t tok_flags) {
+    return (tok_flags & KIRA_L3_TOK_FLAG_LPAC) != 0U;
+}
+
+/*
+ * Truss contract: kira_l3_token_allows_all_app_pkgs
+ *   requires:   true (any tok_flags and SID sentinel).
+ *   ensures:    fails closed (returns false) if unknown tok_flags bits are set or if
+ *               KIRA_L3_TOK_FLAG_LPAC is set and sid == KIRA_L3_TOK_SID_ALL_APP_PKGS;
+ *               returns true otherwise.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static bool kira_l3_token_allows_all_app_pkgs(uint32_t tok_flags, uint32_t sid) {
+    if ((tok_flags & ~KIRA_L3_TOK_FLAG_VALID) != 0U) {
+        return false;
+    }
+    if ((tok_flags & KIRA_L3_TOK_FLAG_LPAC) != 0U &&
+        sid == KIRA_L3_TOK_SID_ALL_APP_PKGS) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Truss contract: kira_l3_rule_should_log_deny
+ *   requires:   true (any rule_flags and decision enum).
+ *   ensures:    returns false on KIRA_ACL_DECISION_ALLOW or when KIRA_ACL_RULE_QUIET
+ *               is set (anti-log-flood); returns true for unmuted deny decisions.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static bool kira_l3_rule_should_log_deny(uint32_t rule_flags, kira_acl_decision_t dec) {
+    if (dec == KIRA_ACL_DECISION_ALLOW) {
+        return false;
+    }
+    if ((rule_flags & KIRA_ACL_RULE_QUIET) != 0U) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Truss contract: kira_l3_ipc_scope_check
+ *   requires:   caller_pid != 0, target_pid != 0,
+ *               scope_kind is a single valid bit in KIRA_L3_SCOPE_VALID_MASK,
+ *               (caller_scope_flags & ~KIRA_L3_SCOPE_VALID_MASK) == 0.
+ *   ensures:    fails closed with DENY_INVALID on malformed arguments;
+ *               grants same-PID thread exemption (ALLOW iff caller_pid == target_pid);
+ *               for cross-PID IPC when (caller_scope_flags & scope_kind) != 0, enforces
+ *               strict one-way Landlock-ABI-v6 containment (ALLOW iff caller_domain_id != 0
+ *               and caller_domain_id == target_domain_id, else DENY_EXPLICIT).
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_acl_decision_t kira_l3_ipc_scope_check(uint32_t caller_pid,
+                                                   uint32_t target_pid,
+                                                   uint64_t caller_domain_id,
+                                                   uint64_t target_domain_id,
+                                                   uint32_t caller_scope_flags,
+                                                   uint32_t scope_kind) {
+    if (caller_pid == 0U || target_pid == 0U ||
+        (caller_scope_flags & ~KIRA_L3_SCOPE_VALID_MASK) != 0U ||
+        (scope_kind != KIRA_L3_SCOPE_ABSTRACT_UNIX &&
+         scope_kind != KIRA_L3_SCOPE_SIGNAL)) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    /* Same-PID thread exemption */
+    if (caller_pid == target_pid) {
+        return KIRA_ACL_DECISION_ALLOW;
+    }
+    if ((caller_scope_flags & scope_kind) == 0U) {
+        return KIRA_ACL_DECISION_ALLOW;
+    }
+    if (caller_domain_id != 0ULL && caller_domain_id == target_domain_id) {
+        return KIRA_ACL_DECISION_ALLOW;
+    }
+    return KIRA_ACL_DECISION_DENY_EXPLICIT;
+}
+
 /*
  * Truss contract: kira_fast_acl_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain,
  *               bitmask, 0-float INT8 anomaly scorer, Layer-3 SRM impersonation,
  *               DENY_ONLY group, restricted_sids, privilege, proof-chain, MIC,
- *               handle namespace / silo directory, and unified policy (P1-P5) checks pass.
+ *               handle namespace / silo directory, unified policy (P1-P5),
+ *               LPAC/QUIET flag helpers, and Landlock ABI v6 IPC scope checks pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    none outside stack frame and temporary SRM/handle hugepage arenas.
  */
@@ -2753,6 +2868,38 @@ int kira_fast_acl_selftest(void) {
         kira_l3_hns_destroy(&hns);
         kira_l3_srm_arena_destroy(&srm);
         return -42;
+    }
+
+    /* P6: DENY_ONLY / LPAC / QUIET flag helpers & Landlock ABI v6 one-way IPC scope */
+    if (!kira_l3_grp_is_deny_only(KIRA_L3_GRP_DENY_ONLY) ||
+        kira_l3_grp_is_deny_only(KIRA_L3_GRP_ENABLED) ||
+        !kira_l3_token_is_lpac(KIRA_L3_TOK_FLAG_LPAC) ||
+        kira_l3_token_is_lpac(0U) ||
+        kira_l3_token_allows_all_app_pkgs(KIRA_L3_TOK_FLAG_LPAC, KIRA_L3_TOK_SID_ALL_APP_PKGS) ||
+        !kira_l3_token_allows_all_app_pkgs(0U, KIRA_L3_TOK_SID_ALL_APP_PKGS) ||
+        kira_l3_token_allows_all_app_pkgs((1U << 3), KIRA_L3_TOK_SID_ALL_APP_PKGS) ||
+        kira_l3_rule_should_log_deny(KIRA_ACL_RULE_QUIET, KIRA_ACL_DECISION_DENY_EXPLICIT) ||
+        kira_l3_rule_should_log_deny(0U, KIRA_ACL_DECISION_ALLOW) ||
+        !kira_l3_rule_should_log_deny(0U, KIRA_ACL_DECISION_DENY_EXPLICIT)) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -43;
+    }
+    if (kira_l3_ipc_scope_check(100U, 100U, 1ULL, 2ULL,
+                                KIRA_L3_SCOPE_SIGNAL, KIRA_L3_SCOPE_SIGNAL) != KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_ipc_scope_check(100U, 200U, 1ULL, 1ULL,
+                                KIRA_L3_SCOPE_ABSTRACT_UNIX, KIRA_L3_SCOPE_ABSTRACT_UNIX) != KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_ipc_scope_check(100U, 200U, 1ULL, 2ULL,
+                                KIRA_L3_SCOPE_ABSTRACT_UNIX, KIRA_L3_SCOPE_ABSTRACT_UNIX) != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        kira_l3_ipc_scope_check(100U, 200U, 0ULL, 0ULL,
+                                KIRA_L3_SCOPE_SIGNAL, KIRA_L3_SCOPE_SIGNAL) != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        kira_l3_ipc_scope_check(100U, 200U, 1ULL, 2ULL,
+                                0U, KIRA_L3_SCOPE_SIGNAL) != KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_ipc_scope_check(0U, 200U, 1ULL, 1ULL,
+                                KIRA_L3_SCOPE_SIGNAL, KIRA_L3_SCOPE_SIGNAL) != KIRA_ACL_DECISION_DENY_INVALID) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -44;
     }
 
     kira_l3_hns_destroy(&hns);
