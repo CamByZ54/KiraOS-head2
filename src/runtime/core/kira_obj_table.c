@@ -998,6 +998,14 @@ static kira_obj_err_t l3_resolve_and_verify_snap(kira_l3_obj_mgr_t *mgr,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Truss contract: l3_resolve_and_verify
+ *   requires:   mgr != NULL, out_global_idx != NULL, out_slot != NULL.
+ *   ensures:    delegates to l3_resolve_and_verify_snap with snap == NULL; returns
+ *               KIRA_OBJ_OK with resolved slot/index or error status without OOB access.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_global_idx and *out_slot on success.
+ */
 static kira_obj_err_t l3_resolve_and_verify(kira_l3_obj_mgr_t *mgr,
                                             kira_handle_t handle,
                                             uint64_t *out_global_idx,
@@ -2195,11 +2203,25 @@ typedef struct {
     size_t       cap;
 } kira_otab_t;
 
+/*
+ * Truss contract: kira_hent_pack_ptr_gen
+ *   requires:   true.
+ *   ensures:    packs generation tag and masked pointer value into a 64-bit atomic slot word.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline uint64_t kira_hent_pack_ptr_gen(const void *ptr, uint64_t gen) {
     return ((gen & KIRA_HENT_GEN_MASK) << KIRA_HENT_GEN_SHIFT) |
            ((uint64_t)(uintptr_t)ptr & KIRA_HENT_PTR_MASK);
 }
 
+/*
+ * Truss contract: kira_hent_pack_handle
+ *   requires:   true.
+ *   ensures:    packs generation tag and masked table index into a 64-bit handle word.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline uint64_t kira_hent_pack_handle(size_t idx, uint64_t gen) {
     return ((gen & KIRA_HENT_GEN_MASK) << KIRA_HENT_GEN_SHIFT) |
            ((uint64_t)idx & KIRA_HENT_PTR_MASK);

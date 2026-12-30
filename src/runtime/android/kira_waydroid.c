@@ -228,7 +228,7 @@ static bool wd_is_shell_metachar(char c) {
 /*
  * Contract: wd_is_safe_path
  *   requires:   path may be NULL or NUL-terminated string
- *   ensures:    returns true iff path is canonical absolute, < PATH_MAX, no '..'/'.'/'//'/metachars
+ *   ensures:    returns true iff path is canonical absolute, < PATH_MAX, no '..'/'.'/'//'/metachars/encoded traversal
  *   terminates: O(min(strlen(path), KIRA_WAYDROID_PATH_MAX))
  *   effects:    none (read-only)
  */
@@ -260,6 +260,16 @@ static bool wd_is_safe_path(const char *path) {
             }
             if (i + 1U < len && path[i + 1U] == '.' &&
                 (i + 2U == len || path[i + 2U] == '/')) {
+                return false;
+            }
+        }
+        /* Reject percent-encoded NUL (%00), dots (%2e), and path separators (%2f, %5c) */
+        if (c == '%' && i + 2U < len) {
+            unsigned char h1 = (unsigned char)wd_ascii_tolower((unsigned char)path[i + 1U]);
+            unsigned char h2 = (unsigned char)wd_ascii_tolower((unsigned char)path[i + 2U]);
+            if ((h1 == '0' && h2 == '0') ||
+                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c')) {
                 return false;
             }
         }

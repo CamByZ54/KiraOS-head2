@@ -1166,6 +1166,14 @@ static kira_vpn_err_t vpn_parse_config_into(const char *conf_text,
     return kira_vpn_validate_config(cfg);
 }
 
+/*
+ * Contract: kira_vpn_parse_config
+ *   requires:   conf_text != NULL (NUL-terminated config text); out_cfg != NULL.
+ *   ensures:    parses and validates conf_text into a heap-allocated temporary config;
+ *               copies into *out_cfg iff KIRA_VPN_OK, wipes temporary config before free.
+ *   terminates: always (bounded by conf_text length and section/peer limits).
+ *   effects:    allocates/frees temporary heap buffer; writes *out_cfg on success.
+ */
 kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
                                      kira_vpn_config_t *out_cfg) {
     if (!conf_text || !out_cfg) {

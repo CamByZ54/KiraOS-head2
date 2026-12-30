@@ -562,8 +562,17 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
     if (tx->fd_count > KIRA_BBOX_MAX_OBJECTS || tx->seg_count > KIRA_BBOX_MAX_SG_IOVS) {
         return KIRA_BBOX_ERR_SG_BOUNDS;
     }
-    if (tx->seg_count > 0U && tx->segs == NULL) {
-        return KIRA_BBOX_ERR_ARG;
+    if (tx->seg_count > 0U) {
+        uint64_t segs_bytes = 0ULL;
+        if (!kira_bbox_mul_u64((uint64_t)tx->seg_count,
+                               (uint64_t)sizeof(kira_bbox_sg_seg_t), &segs_bytes) ||
+            segs_bytes > (uint64_t)SIZE_MAX) {
+            return KIRA_BBOX_ERR_OVERFLOW;
+        }
+        if (tx->segs == NULL ||
+            !kira_huge_truss_range_valid(tx->segs, (size_t)segs_bytes)) {
+            return KIRA_BBOX_ERR_ARG;
+        }
     }
 
     uint64_t total_sg = 0ULL;

@@ -766,7 +766,7 @@ static int scan_local_headers(FILE *fp, uint64_t file_size, kira_apk_info_t *inf
 
 /*
  * Contract: kira_apk_inspect
- *   requires:   apk_path != NULL, non-empty, no control chars; out_info != NULL.
+ *   requires:   apk_path != NULL, non-empty, no control chars or '..' segments; out_info != NULL.
  *   ensures:    opens regular file (O_NOFOLLOW), scans Central Directory or LFH with
  *               Zip-Slip/symlink/overflow guards, and populates *out_info (zeroed on error).
  *   terminates: bounded by entry count / file size.
@@ -777,7 +777,8 @@ int kira_apk_inspect(const char *apk_path, kira_apk_info_t *out_info) {
         return KIRA_APK_ERR_ARGS;
     }
     memset(out_info, 0, sizeof(*out_info));
-    if (!apk_path || apk_path[0] == '\0' || has_control_chars(apk_path)) {
+    if (!apk_path || apk_path[0] == '\0' || has_control_chars(apk_path) ||
+        has_dotdot_segment(apk_path)) {
         return KIRA_APK_ERR_ARGS;
     }
     if (strlen(apk_path) >= sizeof(out_info->apk_path)) {

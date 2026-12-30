@@ -1512,7 +1512,7 @@ int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
         goto cleanup;
     }
 
-    plist_fd = openat(contents_fd, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    plist_fd = openat(contents_fd, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (plist_fd < 0) {
         rc = map_open_err(errno);
         goto cleanup;
@@ -1578,7 +1578,7 @@ int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
         goto cleanup;
     }
 
-    exec_fd = openat(macos_fd, out->plist.executable, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    exec_fd = openat(macos_fd, out->plist.executable, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (exec_fd < 0) {
         rc = map_open_err(errno);
         goto cleanup;
@@ -1617,7 +1617,7 @@ int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
         }
     } else {
         cs_quarantined = fd_has_quarantine_xattr(cs_dir);
-        int cr_fd = openat(cs_dir, "CodeResources", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int cr_fd = openat(cs_dir, "CodeResources", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (cr_fd < 0) {
             int cr_err = errno;
             close(cs_dir);

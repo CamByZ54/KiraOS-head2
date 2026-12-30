@@ -2486,6 +2486,10 @@ kira_mvm_err_t kira_mvm_rdt_alloc_2m(kira_mvm_rdt_t *rdt,
 
     for (uint32_t i = 0u; i < rdt->ext_count; ++i) {
         kira_mvm_rdt_ext_t *e = &rdt->exts[i];
+        if (e->offset > rdt->total_bytes ||
+            (uint64_t)e->length > rdt->total_bytes - e->offset) {
+            return KIRA_MVM_ERR_INVALID;
+        }
         if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) != 0u || e->length < alloc_len) {
             continue;
         }
@@ -2576,12 +2580,17 @@ kira_mvm_err_t kira_mvm_rdt_free_coalesce(kira_mvm_rdt_t *rdt,
     }
 
     const uint32_t freed_len = e->length;
-    if ((uint64_t)freed_len > rdt->used_bytes) {
+    if (freed_len == 0u ||
+        (freed_len & (uint32_t)(KIRA_MVM_PAGE_SIZE - 1ULL)) != 0u ||
+        e->offset > rdt->total_bytes ||
+        (uint64_t)freed_len > rdt->total_bytes - e->offset ||
+        (uint64_t)freed_len > rdt->used_bytes) {
         return KIRA_MVM_ERR_INVALID;
     }
 
     if (dontneed && backing != NULL && backing->ptr != NULL &&
-        backing->mapped_len > 0u) {
+        backing->mapped_len > 0u &&
+        offset <= (uint64_t)SIZE_MAX) {
         (void)mvm_reclaim_guest_ram_2m(backing, (size_t)offset, (size_t)freed_len);
     }
 

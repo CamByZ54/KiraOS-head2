@@ -1528,18 +1528,46 @@ _Static_assert(sizeof(kira_l3_dir_entry_t) == 32U,
 _Static_assert(sizeof(kira_l3_handle_ns_t) < 65536U,
                "kira_l3_handle_ns_t must fit under 64 KiB");
 
+/*
+ * Truss contract: kira_l3_handle_make
+ *   requires:   true.
+ *   ensures:    packs 32-bit gen (high) and 32-bit slot (low) into a 64-bit handle.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline kira_l3_handle_t kira_l3_handle_make(uint32_t slot, uint32_t gen) {
     return ((uint64_t)gen << 32) | (uint64_t)slot;
 }
 
+/*
+ * Truss contract: kira_l3_handle_slot
+ *   requires:   true.
+ *   ensures:    extracts lower 32-bit slot index from 64-bit handle h.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_l3_handle_slot(kira_l3_handle_t h) {
     return (uint32_t)(h & 0xFFFFFFFFULL);
 }
 
+/*
+ * Truss contract: kira_l3_handle_gen
+ *   requires:   true.
+ *   ensures:    extracts upper 32-bit generation counter from 64-bit handle h.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_l3_handle_gen(kira_l3_handle_t h) {
     return (uint32_t)(h >> 32);
 }
 
+/*
+ * Truss contract: kira_l3_next_gen
+ *   requires:   true.
+ *   ensures:    returns (gen + 1) mod 2^32, skipping 0 so valid generations are non-zero.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_l3_next_gen(uint32_t gen) {
     uint32_t next = gen + 1U;
     return (next == 0U) ? 1U : next;
@@ -1604,6 +1632,13 @@ static bool kira_l3_hns_grow_slab(kira_l3_handle_ns_t *ns) {
     return true;
 }
 
+/*
+ * Truss contract: kira_l3_hns_entry_ptr
+ *   requires:   ns != NULL.
+ *   ensures:    returns pointer to entry at slot if its slab is allocated, else NULL.
+ *   terminates: always (O(1)).
+ *   effects:    none (read-only slab index calculation).
+ */
 static kira_l3_handle_entry_t *kira_l3_hns_entry_ptr(const kira_l3_handle_ns_t *ns,
                                                      uint32_t slot) {
     uint32_t slab_idx = slot / KIRA_L3_HNS_ENTRIES_PER_SLAB;
@@ -1615,6 +1650,14 @@ static kira_l3_handle_entry_t *kira_l3_hns_entry_ptr(const kira_l3_handle_ns_t *
     return &base[entry_idx];
 }
 
+/*
+ * Truss contract: kira_l3_hns_init
+ *   requires:   ns != NULL.
+ *   ensures:    zeroes *ns, initializes bucket heads, allocates initial handle and dir slabs,
+ *               sets magic/token_epoch/audit_digest; returns KIRA_ACL_OK or error.
+ *   terminates: always (bounded by KIRA_L3_HNS_DIR_BUCKETS).
+ *   effects:    mutates *ns and allocates 2 MiB slabs via kira_huge_alloc.
+ */
 static kira_acl_err_t kira_l3_hns_init(kira_l3_handle_ns_t *ns) {
     if (ns == NULL) {
         return KIRA_ACL_ERR_ARGS;
@@ -1639,6 +1682,13 @@ static kira_acl_err_t kira_l3_hns_init(kira_l3_handle_ns_t *ns) {
     return KIRA_ACL_OK;
 }
 
+/*
+ * Truss contract: kira_l3_hns_destroy
+ *   requires:   ns == NULL or initialized kira_l3_handle_ns_t.
+ *   ensures:    frees all allocated slabs and zeroes *ns (no-op if ns == NULL).
+ *   terminates: always (bounded by KIRA_L3_HNS_MAX_SLABS).
+ *   effects:    releases slab mappings and zeroes *ns.
+ */
 static void kira_l3_hns_destroy(kira_l3_handle_ns_t *ns) {
     if (ns == NULL) {
         return;
@@ -1650,14 +1700,28 @@ static void kira_l3_hns_destroy(kira_l3_handle_ns_t *ns) {
     memset(ns, 0, sizeof(*ns));
 }
 
+/*
+ * Truss contract: kira_l3_hns_alloc_slot
+ *   requires:   ns != NULL, out_slot != NULL.
+ *   ensures:    assigns a reusable or freshly bumped slot index to *out_slot without
+ *               integer overflow; returns KIRA_ACL_OK, KIRA_ACL_ERR_ARGS, or KIRA_ACL_ERR_FULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates reuse FIFO or bump_next, and may append one slab.
+ */
 static kira_acl_err_t kira_l3_hns_alloc_slot(kira_l3_handle_ns_t *ns,
                                              uint32_t *out_slot) {
+    if (ns == NULL || out_slot == NULL) {
+        return KIRA_ACL_ERR_ARGS;
+    }
     if (ns->reuse_count >= KIRA_L3_HNS_REUSE_FIFO_CAP) {
         uint32_t slot = ns->reuse_fifo[ns->reuse_head];
         ns->reuse_head = (ns->reuse_head + 1U) % KIRA_L3_HNS_REUSE_FIFO_CAP;
         ns->reuse_count--;
         *out_slot = slot;
         return KIRA_ACL_OK;
+    }
+    if (ns->slab_count > (UINT32_MAX / KIRA_L3_HNS_ENTRIES_PER_SLAB)) {
+        return KIRA_ACL_ERR_FULL;
     }
     uint32_t capacity = ns->slab_count * KIRA_L3_HNS_ENTRIES_PER_SLAB;
     if (ns->bump_next >= capacity) {
@@ -1676,6 +1740,15 @@ static kira_acl_err_t kira_l3_hns_alloc_slot(kira_l3_handle_ns_t *ns,
     return KIRA_ACL_OK;
 }
 
+/*
+ * Truss contract: kira_l3_hns_open
+ *   requires:   ns initialized, out_handle != NULL, flags within KIRA_L3_HFLAG_VALID_MASK,
+ *               granted_caps valid capability mask.
+ *   ensures:    allocates a slot with bumped non-zero generation, stores metadata,
+ *               writes packed handle to *out_handle, and records an audit step.
+ *   terminates: always (O(1)).
+ *   effects:    mutates handle entry table, live_count, audit_digest, and *out_handle.
+ */
 static kira_acl_err_t kira_l3_hns_open(kira_l3_handle_ns_t *ns,
                                        uint32_t obj_id,
                                        uint32_t granted_caps,
@@ -1775,6 +1848,15 @@ static kira_acl_decision_t kira_l3_hns_check(kira_l3_handle_ns_t *ns,
     return KIRA_ACL_DECISION_ALLOW;
 }
 
+/*
+ * Truss contract: kira_l3_hns_dup
+ *   requires:   ns initialized, out_handle != NULL, req_caps valid capability mask,
+ *               extra_flags within KIRA_L3_HFLAG_VALID_MASK.
+ *   ensures:    checks src_handle for req_caps, monotonically attenuates capabilities,
+ *               preserves KIRA_L3_HFLAG_PROTECT_CLOSE, opens new handle, and audits.
+ *   terminates: always (O(1)).
+ *   effects:    allocates new handle slot, updates audit_digest, writes *out_handle.
+ */
 static kira_acl_decision_t kira_l3_hns_dup(kira_l3_handle_ns_t *ns,
                                            kira_l3_handle_t src_handle,
                                            uint32_t req_caps,
@@ -1810,6 +1892,14 @@ static kira_acl_decision_t kira_l3_hns_dup(kira_l3_handle_ns_t *ns,
     return KIRA_ACL_DECISION_ALLOW;
 }
 
+/*
+ * Truss contract: kira_l3_hns_close
+ *   requires:   ns initialized.
+ *   ensures:    validates handle slot/generation and rejects handles with PROTECT_CLOSE;
+ *               otherwise clears entry, bumps generation, queues slot for FIFO reuse, and audits.
+ *   terminates: always (O(1)).
+ *   effects:    mutates entry metadata, live_count, reuse FIFO, and audit_digest.
+ */
 static kira_acl_decision_t kira_l3_hns_close(kira_l3_handle_ns_t *ns,
                                              kira_l3_handle_t handle) {
     if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC) {

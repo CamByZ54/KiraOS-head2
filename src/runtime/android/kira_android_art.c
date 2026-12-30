@@ -801,7 +801,7 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
             seg = p + 1;
             continue;
         }
-        if (c < 0x20U || c == 0x7FU) {
+        if (c < 0x20U || c == 0x7FU || c == '\\') {
             return KIRA_ART_ERR_ARGS;
         }
     }

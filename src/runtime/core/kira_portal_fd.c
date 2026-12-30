@@ -2150,15 +2150,47 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
 }
 
 /*
+ * Truss contract: picker_default_leases_ptr
+ *   requires:   true.
+ *   ensures:    returns typed default lease array pointer iff g_picker_state magic is valid,
+ *               initialized, arena.ptr is properly aligned, and KIRA_PICKER_MAX_LEASES fits
+ *               within a non-wrapping mapped_len when mmap-backed; else returns NULL.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_picker_lease_t *picker_default_leases_ptr(void) {
+    if (g_picker_state.magic != KIRA_PICKER_STATE_MAGIC ||
+        g_picker_state.initialized == 0U ||
+        g_picker_state.arena.ptr == NULL) {
+        return NULL;
+    }
+    if (!kira_huge_truss_is_aligned(g_picker_state.arena.ptr,
+                                    _Alignof(kira_picker_lease_t))) {
+        return NULL;
+    }
+    if (g_picker_state.arena.mapped_len > 0U &&
+        (!kira_huge_truss_range_valid(g_picker_state.arena.ptr,
+                                      g_picker_state.arena.mapped_len) ||
+         (size_t)KIRA_PICKER_MAX_LEASES >
+             g_picker_state.arena.mapped_len / sizeof(kira_picker_lease_t))) {
+        return NULL;
+    }
+    return (kira_picker_lease_t *)g_picker_state.arena.ptr;
+}
+
+/*
  * Truss contract: picker_ensure_default_arena
  *   requires:   true.
- *   ensures:    returns pointer to KIRA_PICKER_MAX_LEASES lease slots in g_picker_state.arena, or NULL on OOM.
+ *   ensures:    returns validated pointer to KIRA_PICKER_MAX_LEASES lease slots in g_picker_state.arena, or NULL on OOM/invalid state.
  *   terminates: always (O(1)).
  *   effects:    may allocate g_picker_state.arena via kira_huge_alloc.
  */
 static kira_picker_lease_t *picker_ensure_default_arena(void) {
+    if (g_picker_state.magic != KIRA_PICKER_STATE_MAGIC) {
+        return NULL;
+    }
     if (g_picker_state.initialized != 0U && g_picker_state.arena.ptr != NULL) {
-        return (kira_picker_lease_t *)g_picker_state.arena.ptr;
+        return picker_default_leases_ptr();
     }
     size_t bytes = (size_t)KIRA_PICKER_MAX_LEASES * sizeof(kira_picker_lease_t);
     if (!kira_huge_alloc(bytes, true, &g_picker_state.arena)) {
@@ -2169,7 +2201,7 @@ static kira_picker_lease_t *picker_ensure_default_arena(void) {
         return NULL;
     }
     g_picker_state.initialized = 1U;
-    return (kira_picker_lease_t *)g_picker_state.arena.ptr;
+    return picker_default_leases_ptr();
 }
 
 /*
@@ -2332,13 +2364,15 @@ int kira_portal_broker_redeem_fd(kira_portal_broker_t *broker, int sock_seqpacke
  *   effects:    closes open lease FDs and frees g_picker_state.arena.
  */
 void kira_picker_reset_all(void) {
-    if (g_picker_state.initialized != 0U && g_picker_state.arena.ptr != NULL) {
-        kira_picker_lease_t *leases = (kira_picker_lease_t *)g_picker_state.arena.ptr;
+    kira_picker_lease_t *leases = picker_default_leases_ptr();
+    if (leases != NULL) {
         for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
             if (leases[i].in_use != 0U && leases[i].ro_fd >= 0) {
                 close(leases[i].ro_fd);
             }
         }
+    }
+    if (g_picker_state.arena.ptr != NULL) {
         kira_huge_free(&g_picker_state.arena);
     }
     g_picker_state.initialized = 0U;
@@ -2360,11 +2394,11 @@ void kira_picker_reset_all(void) {
  *   effects:    closes expired lease FDs and mutates default picker arena.
  */
 void kira_picker_sweep_expired(uint64_t now_ns) {
-    if (g_picker_state.initialized == 0U || g_picker_state.arena.ptr == NULL) {
+    kira_picker_lease_t *leases = picker_default_leases_ptr();
+    if (leases == NULL) {
         return;
     }
-    broker_sweep_impl((kira_picker_lease_t *)g_picker_state.arena.ptr,
-                      KIRA_PICKER_MAX_LEASES, NULL, now_ns);
+    broker_sweep_impl(leases, KIRA_PICKER_MAX_LEASES, NULL, now_ns);
 }
 
 /*
@@ -2408,11 +2442,11 @@ int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
     if (parse_rc < 0) {
         return parse_rc;
     }
-    if (g_picker_state.initialized == 0U || g_picker_state.arena.ptr == NULL) {
+    kira_picker_lease_t *leases = picker_default_leases_ptr();
+    if (leases == NULL) {
         return -ENOENT;
     }
-    return broker_redeem_impl((kira_picker_lease_t *)g_picker_state.arena.ptr,
-                              KIRA_PICKER_MAX_LEASES, NULL, sock_seqpacket, uri);
+    return broker_redeem_impl(leases, KIRA_PICKER_MAX_LEASES, NULL, sock_seqpacket, uri);
 }
 
 #define KIRA_PORTAL_AUDIT_RING_MAGIC 0x4B504152U /* "KPAR" */

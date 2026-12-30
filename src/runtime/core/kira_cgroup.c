@@ -64,7 +64,9 @@ static int open_cgroup_dir(const char *path) {
  *   effects:    reads file beneath dirfd and writes buf.
  */
 static int read_small_file_at(int dirfd, const char *leaf, char *buf, size_t buf_size) {
-    if (dirfd < 0 || !leaf || !buf || buf_size < 2) {
+    if (dirfd < 0 || !leaf || leaf[0] == '\0' ||
+        strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0 ||
+        strchr(leaf, '/') != NULL || !buf || buf_size < 2) {
         return -1;
     }
     int fd = openat(dirfd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -108,7 +110,9 @@ static int read_small_file_at(int dirfd, const char *leaf, char *buf, size_t buf
  *   effects:    creates/truncates/writes file beneath dirfd.
  */
 static int write_small_file_at(int dirfd, const char *leaf, const char *content) {
-    if (dirfd < 0 || !leaf || !content) {
+    if (dirfd < 0 || !leaf || leaf[0] == '\0' ||
+        strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0 ||
+        strchr(leaf, '/') != NULL || !content) {
         return -1;
     }
     int fd = openat(dirfd, leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);

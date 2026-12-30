@@ -1995,7 +1995,7 @@ __attribute__((noinline)) static int build_profile_app_ruleset(kira_sec_profile_
             size_t slen = (size_t)(sp - seg);
             if (slen == 1U && seg[0] == '.') continue;
             if (slen == 2U && seg[0] == '.' && seg[1] == '.') return -1;
-            if (ni + 1U + slen >= sizeof(norm_sb)) return -1;
+            if (slen >= sizeof(norm_sb) || ni >= sizeof(norm_sb) - 1U - slen) return -1;
             norm_sb[ni++] = '/';
             memcpy(norm_sb + ni, seg, slen);
             ni += slen;

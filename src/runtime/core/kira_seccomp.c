@@ -2412,7 +2412,10 @@ int kira_seccomp_build_profile_bpf(const char *profile,
 /*
  * Contract: kira_seccomp_filter_flags_valid
  *   requires:   Any 32-bit seccomp(2) filter flags bitmask.
- *   ensures:    returns true iff only known SECCOMP_FILTER_FLAG_* bits are set.
+ *   ensures:    returns true iff only known SECCOMP_FILTER_FLAG_* bits are set
+ *               and Linux seccomp(2) mutual-exclusion/dependency invariants hold
+ *               (TSYNC excludes NEW_LISTENER; TSYNC_ESRCH requires TSYNC;
+ *               WAIT_KILLABLE_RECV requires NEW_LISTENER).
  *   terminates: always (O(1)).
  *   effects:    none (pure).
  */
@@ -2423,7 +2426,22 @@ bool kira_seccomp_filter_flags_valid(uint32_t flags) {
                                 SECCOMP_FILTER_FLAG_NEW_LISTENER |
                                 SECCOMP_FILTER_FLAG_TSYNC_ESRCH |
                                 SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
-    return (flags & ~known_mask) == 0U;
+    if ((flags & ~known_mask) != 0U) {
+        return false;
+    }
+    if ((flags & SECCOMP_FILTER_FLAG_TSYNC) != 0U &&
+        (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0U) {
+        return false;
+    }
+    if ((flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0U &&
+        (flags & SECCOMP_FILTER_FLAG_TSYNC) == 0U) {
+        return false;
+    }
+    if ((flags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0U &&
+        (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) == 0U) {
+        return false;
+    }
+    return true;
 }
 
 /*

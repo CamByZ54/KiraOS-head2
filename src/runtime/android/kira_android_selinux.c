@@ -1111,11 +1111,21 @@ static bool match_escaped_prefix(const char *pat, size_t base_len,
 /*
  * Contract: rule_matches_path
  *   requires:   rule != NULL, norm_path != NULL.
- *   ensures:    returns true iff normalized path matches compiled rule pattern.
- *   terminates: bounded by KIRA_SELINUX_MAX_MATCH_STEPS.
+ *   ensures:    validates rule->pattern is non-empty and NUL-terminated within
+ *               sizeof(rule->pattern) (failing closed with false otherwise), and
+ *               returns true iff normalized path matches compiled rule pattern.
+ *   terminates: bounded by sizeof(rule->pattern) + KIRA_SELINUX_MAX_MATCH_STEPS.
  *   effects:    none (pure).
  */
 static bool rule_matches_path(const kira_selinux_fc_rule_t *rule, const char *norm_path) {
+    if (!rule || !norm_path) {
+        return false;
+    }
+    size_t plen = bounded_strnlen(rule->pattern, sizeof(rule->pattern));
+    if (plen == 0U || plen >= sizeof(rule->pattern)) {
+        return false;
+    }
+
     if (rule->kind == KIRA_SELINUX_MATCH_EXACT) {
         /* Unescape pattern if it contains escaped literals */
         const char *p = rule->pattern;
@@ -1134,7 +1144,6 @@ static bool rule_matches_path(const kira_selinux_fc_rule_t *rule, const char *no
     }
 
     if (rule->kind == KIRA_SELINUX_MATCH_PREFIX) {
-        size_t plen = strlen(rule->pattern);
         if (strcmp(rule->pattern, "/.*") == 0 || strcmp(rule->pattern, "/*") == 0) {
             return norm_path[0] == '/';
         }

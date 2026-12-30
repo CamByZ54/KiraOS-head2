@@ -826,8 +826,9 @@ int kira_ll_validate_ruleset(const kira_ll_ruleset_t *rs) {
  *   requires:   path != NULL if len > 0.
  *   ensures:    returns true iff path[0..len) is NUL-terminated at path[len],
  *               starts with '/', has no trailing slash (except "/"), no repeated
- *               slashes, no embedded NUL/control/DEL/backslash bytes, and no '..'
- *               parent-traversal path segment.
+ *               slashes, no embedded NUL/control/DEL/backslash bytes, no
+ *               percent-encoded "%00"/"%2e"/"%2f"/"%5c" bytes (case-insensitive),
+ *               and no '.' or '..' path segments.
  *   terminates: always (linear scan of len bytes).
  *   effects:    none (pure).
  */
@@ -849,8 +850,22 @@ static bool kira_ll_path_is_canonical_rule(const char *path, size_t len) {
         if (uc < 0x20U || uc == 0x7FU || uc == (unsigned char)'\\') {
             return false;
         }
+        if (uc == (unsigned char)'%' && (i + 2U) < len) {
+            unsigned char h1 = kira_ll_ascii_tolower((unsigned char)path[i + 1U]);
+            unsigned char h2 = kira_ll_ascii_tolower((unsigned char)path[i + 2U]);
+            if ((h1 == '0' && h2 == '0') ||
+                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c')) {
+                return false;
+            }
+        }
         if (uc == (unsigned char)'/') {
             if ((i + 1U) < len && path[i + 1U] == '/') {
+                return false;
+            }
+            if ((i + 1U) < len &&
+                path[i + 1U] == '.' &&
+                ((i + 2U) == len || path[i + 2U] == '/')) {
                 return false;
             }
             if ((i + 2U) < len &&

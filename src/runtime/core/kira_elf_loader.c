@@ -2150,11 +2150,15 @@ int kira_elr_build_stack(uint8_t *stack_buf,
     /* Place envp strings top-down so memory order matches envp[0..envc-1] */
     for (size_t i = envc; i > 0U; --i) {
         const char *s = envp[i - 1U];
-        size_t slen = strlen(s);
-        if ((uint64_t)slen >= (cursor - stack_base_vaddr)) {
+        size_t rem = (size_t)(cursor - stack_base_vaddr);
+        if (rem == 0U) {
             return KIRA_ELR_ERR_STACK_OVERFLOW;
         }
-        size_t len = slen + 1U;
+        const char *nul = (const char *)memchr(s, '\0', rem);
+        if (nul == NULL) {
+            return KIRA_ELR_ERR_STACK_OVERFLOW;
+        }
+        size_t len = (size_t)(nul - s) + 1U;
         cursor -= (uint64_t)len;
         memcpy(stack_buf + (size_t)(cursor - stack_base_vaddr), s, len);
         envp_vaddrs[i - 1U] = cursor;
@@ -2163,11 +2167,15 @@ int kira_elr_build_stack(uint8_t *stack_buf,
     /* Place argv strings top-down so memory order matches argv[0..argc-1] */
     for (size_t i = argc; i > 0U; --i) {
         const char *s = argv[i - 1U];
-        size_t slen = strlen(s);
-        if ((uint64_t)slen >= (cursor - stack_base_vaddr)) {
+        size_t rem = (size_t)(cursor - stack_base_vaddr);
+        if (rem == 0U) {
             return KIRA_ELR_ERR_STACK_OVERFLOW;
         }
-        size_t len = slen + 1U;
+        const char *nul = (const char *)memchr(s, '\0', rem);
+        if (nul == NULL) {
+            return KIRA_ELR_ERR_STACK_OVERFLOW;
+        }
+        size_t len = (size_t)(nul - s) + 1U;
         cursor -= (uint64_t)len;
         memcpy(stack_buf + (size_t)(cursor - stack_base_vaddr), s, len);
         argv_vaddrs[i - 1U] = cursor;

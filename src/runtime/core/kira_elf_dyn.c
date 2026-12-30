@@ -591,7 +591,7 @@ static bool has_dotdot_segment(const char *path) {
  *
  * Contract:
  *   requires:   path == NULL || path is NUL-terminated; out == NULL || *out is writable.
- *   ensures:    Rejects '..' traversal segments; opens with O_NOFOLLOW (except "/proc/self/exe"),
+ *   ensures:    Rejects '..' traversal segments; opens with O_NOFOLLOW | O_NONBLOCK (except "/proc/self/exe"),
  *               verifies S_ISREG via fstat and bounds read to KIRA_ELFDYN_MAX_FILE_BYTES;
  *               returns KIRA_ELFDYN_OK and populates *out on success, or KIRA_ELFDYN_ERR_*.
  *   terminates: Always terminates bounded by KIRA_ELFDYN_MAX_FILE_BYTES.
@@ -606,7 +606,7 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
         return KIRA_ELFDYN_ERR_ARGS;
     }
 
-    int flags = O_RDONLY | O_CLOEXEC;
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
     if (strcmp(path, "/proc/self/exe") != 0) {
         flags |= O_NOFOLLOW;
     }

@@ -3004,7 +3004,7 @@ static int parse_u32_decimal(const char **cursor, uint32_t max_val, uint32_t *ou
     uint32_t val = 0U;
     while (isdigit((unsigned char)*p)) {
         uint32_t d = (uint32_t)(*p - '0');
-        if (val > (max_val - d) / 10U) {
+        if (d > max_val || val > (max_val - d) / 10U) {
             return -1;
         }
         val = val * 10U + d;

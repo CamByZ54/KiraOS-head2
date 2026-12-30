@@ -190,7 +190,7 @@ static bool wart_node_matches_under_root(const char *root,
         return false;
     }
     size_t leaf_len = strlen(expected_leaf);
-    if (node_len != root_len + 1u + leaf_len) {
+    if (leaf_len >= KIRA_WART_MAX_PATH_LEN || node_len != root_len + 1u + leaf_len) {
         return false;
     }
     if (memcmp(node, root, root_len) != 0) {

@@ -1441,20 +1441,21 @@ kira_binder_status_t kira_binder_sm_add_pinned(kira_binder_sm_t *sm,
  * effects:    uses stack-local channel/buffer (< 16 KiB) and temporary SM pin entries.
  */
 bool kira_binder_view_selftest(void) {
+    bool ok = false;
     /* Case 1: UID pin mismatch on service registration */
     kira_binder_sm_t sm;
     kira_binder_sm_init(&sm);
     if (kira_binder_sm_add_pinned(&sm, "kira.test.svc", 11U, 1000U, 2000U) !=
         KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_sm_add_pinned(&sm, "kira.test.svc", 11U, 1000U, 1000U) !=
         KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_sm_add_pinned(&sm, "kira.test.svc", 11U, 2000U, 2000U) !=
         KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
 
     /* Case 2: Zero-copy publish / acquire_ro / release */
@@ -1468,26 +1469,26 @@ bool kira_binder_view_selftest(void) {
     kira_binder_view_channel_t ch;
     if (kira_binder_view_channel_init(&ch, backing, sizeof(backing), 1000U, 2000U) !=
         KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
 
     uint32_t slot = 0U;
     uint32_t gen = 0U;
     if (kira_binder_view_publish(&ch, 0x101ULL, 0x202ULL, 0ULL, 16U,
                                  1000U, 2000U, 10, &slot, &gen) != KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
 
     kira_binder_parcel_t ro;
     if (kira_binder_view_acquire_ro(&ch, slot, 0x101ULL, 0x202ULL, gen, 2000U, &ro) !=
         KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
     if (!ro.read_only || ro.data != ch.ro_base || ro.size != 16U) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_view_release(&ch, slot, gen, 2000U) != KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
 
     /* Case 3: Stale generation reject */
@@ -1495,28 +1496,28 @@ bool kira_binder_view_selftest(void) {
     uint32_t gen2 = 0U;
     if (kira_binder_view_publish(&ch, 0x303ULL, 0x404ULL, 0ULL, 16U,
                                  1000U, 2000U, 12, &slot2, &gen2) != KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_view_acquire_ro(&ch, slot2, 0x303ULL, 0x404ULL, gen, 2000U, &ro) !=
         KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
 
     /* Case 4: Correlation mismatch reject (msg_id & callback_id) */
     if (kira_binder_view_acquire_ro(&ch, slot2, 0x999ULL, 0x404ULL, gen2, 2000U, &ro) !=
         KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_view_acquire_ro(&ch, slot2, 0x303ULL, 0x888ULL, gen2, 2000U, &ro) !=
         KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_view_acquire_ro(&ch, slot2, 0x303ULL, 0x404ULL, gen2, 2000U, &ro) !=
         KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_view_release(&ch, slot2, gen2, 2000U) != KIRA_BINDER_OK) {
-        return false;
+        goto cleanup;
     }
 
     /* Case 5: INT8 guard fail-closed (127 and negative) */
@@ -1525,20 +1526,25 @@ bool kira_binder_view_selftest(void) {
     if (kira_binder_view_publish(&ch, 0x505ULL, 0x606ULL, 32ULL, 16U,
                                  1000U, 2000U, (int8_t)KIRA_BINDER_VIEW_GUARD_FAIL,
                                  &bad_slot, &bad_gen) != KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
     if (kira_binder_view_publish(&ch, 0x505ULL, 0x606ULL, 32ULL, 16U,
                                  1000U, 2000U, (int8_t)-1,
                                  &bad_slot, &bad_gen) != KIRA_BINDER_ERR_CONFLICT) {
-        return false;
+        goto cleanup;
     }
 
+    ok = true;
+
+cleanup:
     /* Cleanup temporary pin entries created for stack-local sm */
-    uintptr_t sm_id = (uintptr_t)&sm;
-    for (size_t i = 0U; i < KIRA_BINDER_SM_MAX_SERVICES; ++i) {
-        if (g_sm_pins[i].in_use && g_sm_pins[i].sm_id == sm_id) {
-            memset(&g_sm_pins[i], 0, sizeof(g_sm_pins[i]));
+    {
+        uintptr_t sm_id = (uintptr_t)&sm;
+        for (size_t i = 0U; i < KIRA_BINDER_SM_MAX_SERVICES; ++i) {
+            if (g_sm_pins[i].in_use && g_sm_pins[i].sm_id == sm_id) {
+                memset(&g_sm_pins[i], 0, sizeof(g_sm_pins[i]));
+            }
         }
     }
-    return true;
+    return ok;
 }

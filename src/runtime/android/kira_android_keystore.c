@@ -2602,7 +2602,7 @@ void kira_aks_set_device_locked(kira_aks_store_t *store, bool locked) {
 /*
  * Simulate reboot: increment boot_generation and restore per-boot usage counters.
  * requires:   none (safe no-op if store == NULL).
- * ensures:    boot_generation incremented and remaining_uses_this_boot reset for active slots.
+ * ensures:    boot_generation incremented (saturating at UINT32_MAX) and remaining_uses_this_boot reset for active slots.
  * terminates: O(KIRA_AKS_MAX_KEYS)
  * effects:    updates boot_generation and key slot counters in *store.
  */
@@ -2610,7 +2610,9 @@ void kira_aks_on_boot_reset(kira_aks_store_t *store) {
     if (store == NULL) {
         return;
     }
-    store->boot_generation++;
+    if (store->boot_generation < UINT32_MAX) {
+        store->boot_generation++;
+    }
     for (size_t i = 0U; i < KIRA_AKS_MAX_KEYS; ++i) {
         if (store->keys[i].in_use) {
             store->keys[i].remaining_uses_this_boot = store->keys[i].attrs.max_uses_per_boot;
@@ -3162,7 +3164,7 @@ void kira_aks_vault_set_device_locked(kira_aks_vault_t *vault, bool locked) {
 /*
  * Simulate reboot on a vault: increment boot_generation and restore per-boot uses.
  * requires:   none (safe no-op if vault == NULL).
- * ensures:    boot_generation incremented and remaining_uses_this_boot reset.
+ * ensures:    boot_generation incremented (saturating at UINT32_MAX) and remaining_uses_this_boot reset.
  * terminates: O(vault->key_capacity)
  * effects:    updates *vault.
  */
@@ -3170,7 +3172,9 @@ void kira_aks_vault_on_boot_reset(kira_aks_vault_t *vault) {
     if (vault == NULL || vault->keys == NULL) {
         return;
     }
-    vault->boot_generation++;
+    if (vault->boot_generation < UINT32_MAX) {
+        vault->boot_generation++;
+    }
     for (size_t i = 0U; i < vault->key_capacity; ++i) {
         if (vault->keys[i].in_use) {
             vault->keys[i].remaining_uses_this_boot = vault->keys[i].attrs.max_uses_per_boot;
