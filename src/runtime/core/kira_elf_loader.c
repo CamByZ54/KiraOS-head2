@@ -3084,6 +3084,233 @@ void kira_elr_unmap_arena(kira_elr_arena_t *arena) {
 }
 
 /*
+ * Non-mutating AVL Virtual Address Descriptor (VAD) tree for ELF segment mapping.
+ * Replaces splay-tree lookup mutation and fixed 64 KiB granularity with strict
+ * AVL balance and selectable 16 KiB or 2 MiB alignment.
+ */
+#define KIRA_VAD_ALIGN_16K (16ULL * 1024ULL)
+#define KIRA_VAD_ALIGN_2M  ((uint64_t)KIRA_HUGEPAGE_SIZE)
+
+_Static_assert(KIRA_VAD_ALIGN_16K == 16384ULL &&
+               KIRA_VAD_ALIGN_2M == 2097152ULL,
+               "VAD alignment tiers must be 16 KiB and 2 MiB");
+
+typedef struct KiraVadNode {
+    uint64_t start;
+    uint64_t end;
+    uint32_t prot;
+    uint32_t height;
+    struct KiraVadNode *left;
+    struct KiraVadNode *right;
+} KiraVadNode;
+
+typedef struct KiraElfCtx {
+    KiraVadNode *vad_root;
+    uint64_t     node_count;
+} KiraElfCtx;
+
+static uint32_t vad_height(const KiraVadNode *n) {
+    return (n != NULL) ? n->height : 0U;
+}
+
+static void vad_update_height(KiraVadNode *n) {
+    uint32_t hl = vad_height(n->left);
+    uint32_t hr = vad_height(n->right);
+    n->height = ((hl > hr) ? hl : hr) + 1U;
+}
+
+static int vad_balance_factor(const KiraVadNode *n) {
+    if (n == NULL) {
+        return 0;
+    }
+    return (int)vad_height(n->left) - (int)vad_height(n->right);
+}
+
+static KiraVadNode *vad_rotate_right(KiraVadNode *y) {
+    KiraVadNode *x = y->left;
+    KiraVadNode *t2 = x->right;
+    x->right = y;
+    y->left = t2;
+    vad_update_height(y);
+    vad_update_height(x);
+    return x;
+}
+
+static KiraVadNode *vad_rotate_left(KiraVadNode *x) {
+    KiraVadNode *y = x->right;
+    KiraVadNode *t2 = y->left;
+    y->left = x;
+    x->right = t2;
+    vad_update_height(x);
+    vad_update_height(y);
+    return y;
+}
+
+/*
+ * Non-mutating O(log n) overlap probe against [start, end).
+ *
+ * Contract:
+ *   requires:   start < end; root may be NULL or a valid BST of disjoint VADs.
+ *   ensures:    Returns true iff some node satisfies start < node->end &&
+ *               node->start < end; never mutates the tree.
+ *   terminates: Always terminates in O(height) = O(log n) time.
+ *   effects:    Pure read-only traversal.
+ */
+static bool vad_has_overlap(const KiraVadNode *root, uint64_t start, uint64_t end) {
+    const KiraVadNode *cur = root;
+    while (cur != NULL) {
+        if (start < cur->end && cur->start < end) {
+            return true;
+        }
+        if (end <= cur->start) {
+            cur = cur->left;
+        } else {
+            cur = cur->right;
+        }
+    }
+    return false;
+}
+
+/*
+ * Non-mutating O(log n) point lookup for a virtual address.
+ *
+ * Contract:
+ *   requires:   ctx may be NULL or hold a valid BST of disjoint VADs.
+ *   ensures:    Returns the unique node with start <= addr < end, or NULL.
+ *   terminates: Always terminates in O(height) = O(log n) time.
+ *   effects:    Pure read-only traversal.
+ */
+static const KiraVadNode *kira_elf_vad_find(const KiraElfCtx *ctx, uint64_t addr) {
+    if (ctx == NULL) {
+        return NULL;
+    }
+    const KiraVadNode *cur = ctx->vad_root;
+    while (cur != NULL) {
+        if (addr < cur->start) {
+            cur = cur->left;
+        } else if (addr >= cur->end) {
+            cur = cur->right;
+        } else {
+            return cur;
+        }
+    }
+    return NULL;
+}
+
+static KiraVadNode *vad_insert_avl(KiraVadNode *node, KiraVadNode *fresh) {
+    if (node == NULL) {
+        return fresh;
+    }
+    if (fresh->start < node->start) {
+        node->left = vad_insert_avl(node->left, fresh);
+    } else {
+        node->right = vad_insert_avl(node->right, fresh);
+    }
+    vad_update_height(node);
+
+    int bf = vad_balance_factor(node);
+    if (bf > 1) {
+        if (fresh->start < node->left->start) {
+            return vad_rotate_right(node);
+        }
+        node->left = vad_rotate_left(node->left);
+        return vad_rotate_right(node);
+    }
+    if (bf < -1) {
+        if (fresh->start > node->right->start) {
+            return vad_rotate_left(node);
+        }
+        node->right = vad_rotate_right(node->right);
+        return vad_rotate_left(node);
+    }
+    return node;
+}
+
+static void vad_free_nodes(KiraVadNode *node) {
+    if (node == NULL) {
+        return;
+    }
+    vad_free_nodes(node->left);
+    vad_free_nodes(node->right);
+    free(node);
+}
+
+static void kira_elf_vad_free(KiraElfCtx *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    vad_free_nodes(ctx->vad_root);
+    ctx->vad_root = NULL;
+    ctx->node_count = 0ULL;
+}
+
+/*
+ * Map a virtual address segment into the context's strict AVL VAD tree.
+ *
+ * Contract:
+ *   requires:   ctx != NULL; seg_sz > 0; align is KIRA_VAD_ALIGN_16K or
+ *               KIRA_VAD_ALIGN_2M; prot uses only KIRA_ELR_PROT_{READ,WRITE,EXEC}
+ *               and does not set both WRITE and EXEC.
+ *   ensures:    Computes aligned [start, end) without uint64_t overflow (no
+ *               artificial 4 MiB ceiling), rejects overlap via non-mutating
+ *               search, inserts a balanced AVL node, and increments node_count.
+ *               On any error, the tree is left unmodified.
+ *   terminates: Always terminates in O(log n) time.
+ *   effects:    Allocates one KiraVadNode on success and updates ctx->vad_root.
+ */
+int kira_elf_vad_map_segment(KiraElfCtx *ctx, uint64_t vaddr, uint64_t seg_sz,
+                             uint32_t prot, uint64_t align) {
+    const uint32_t valid_prot =
+        KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC;
+
+    if (ctx == NULL || seg_sz == 0ULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if ((prot & ~valid_prot) != 0U) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if ((prot & (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) ==
+        (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) {
+        return KIRA_ELR_ERR_WX;
+    }
+    if (align != KIRA_VAD_ALIGN_16K && align != KIRA_VAD_ALIGN_2M) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
+
+    uint64_t mask = align - 1ULL;
+    uint64_t start = vaddr & ~mask;
+    if (vaddr > UINT64_MAX - seg_sz) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    uint64_t raw_end = vaddr + seg_sz;
+    if (raw_end > UINT64_MAX - mask) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    uint64_t end = (raw_end + mask) & ~mask;
+    if (end <= start) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+
+    if (vad_has_overlap(ctx->vad_root, start, end)) {
+        return KIRA_ELR_ERR_OVERLAP;
+    }
+
+    KiraVadNode *fresh = (KiraVadNode *)calloc(1U, sizeof(*fresh));
+    if (fresh == NULL) {
+        return KIRA_ELR_ERR_NOMEM;
+    }
+    fresh->start = start;
+    fresh->end = end;
+    fresh->prot = prot;
+    fresh->height = 1U;
+
+    ctx->vad_root = vad_insert_avl(ctx->vad_root, fresh);
+    ctx->node_count += 1ULL;
+    return KIRA_ELR_OK;
+}
+
+
+/*
  * Populate a minimal little-endian ELF64 header and phdr table for selftests.
  *
  * Contract:
@@ -3717,6 +3944,60 @@ int kira_elf_wx_selftest(void) {
         return -62;
     }
     kira_elr_unmap_arena(&relro_arena);
+
+    /* Strict AVL VAD tree checks: 16 KiB / 2 MiB align, >4 MiB span, W^X, overlap, overflow */
+    KiraElfCtx vad_ctx;
+    memset(&vad_ctx, 0, sizeof(vad_ctx));
+    if (kira_elf_vad_map_segment(&vad_ctx, 0x400000ULL, 0x1000ULL,
+                                 KIRA_ELR_PROT_READ | KIRA_ELR_PROT_EXEC,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_OK ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x800000ULL, 0x800000ULL, /* 8 MiB, no 4 MiB cap */
+                                 KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE,
+                                 KIRA_VAD_ALIGN_2M) != KIRA_ELR_OK ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x200000ULL, 0x1000ULL,
+                                 KIRA_ELR_PROT_READ,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_OK ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x100000ULL, 0x1000ULL,
+                                 KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_OK ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x180000ULL, 0x1000ULL,
+                                 KIRA_ELR_PROT_READ,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_OK) {
+        kira_elf_vad_free(&vad_ctx);
+        return -63;
+    }
+    /* Reject W^X, overlap, bad alignment, and uint64_t overflow without mutating tree */
+    if (kira_elf_vad_map_segment(&vad_ctx, 0x2000000ULL, 0x4000ULL,
+                                 KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_ERR_WX ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x402000ULL, 0x1000ULL,
+                                 KIRA_ELR_PROT_READ,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_ERR_OVERLAP ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x3000000ULL, 0x1000ULL,
+                                 KIRA_ELR_PROT_READ,
+                                 4096ULL) != KIRA_ELR_ERR_ALIGN ||
+        kira_elf_vad_map_segment(&vad_ctx, UINT64_MAX - 0x100ULL, 0x2000ULL,
+                                 KIRA_ELR_PROT_READ,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_ERR_OVERFLOW ||
+        kira_elf_vad_map_segment(&vad_ctx, 0x3000000ULL, 0ULL,
+                                 KIRA_ELR_PROT_READ,
+                                 KIRA_VAD_ALIGN_16K) != KIRA_ELR_ERR_ARGS) {
+        kira_elf_vad_free(&vad_ctx);
+        return -64;
+    }
+    const KiraVadNode *found_rx = kira_elf_vad_find(&vad_ctx, 0x401234ULL);
+    const KiraVadNode *found_big = kira_elf_vad_find(&vad_ctx, 0xF00000ULL);
+    const KiraVadNode *found_miss = kira_elf_vad_find(&vad_ctx, 0x5000000ULL);
+    if (vad_ctx.node_count != 5ULL ||
+        found_rx == NULL || found_rx->start != 0x400000ULL || found_rx->end != 0x404000ULL ||
+        found_big == NULL || found_big->start != 0x800000ULL || found_big->end != 0x1000000ULL ||
+        found_miss != NULL ||
+        vad_balance_factor(vad_ctx.vad_root) < -1 ||
+        vad_balance_factor(vad_ctx.vad_root) > 1) {
+        kira_elf_vad_free(&vad_ctx);
+        return -65;
+    }
+    kira_elf_vad_free(&vad_ctx);
 
     return 0;
 }

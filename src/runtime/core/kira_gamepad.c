@@ -504,14 +504,14 @@ kira_gp_stick_t kira_gp_process_stick(float raw_x, float raw_y,
     out.raw_y = cy;
 
     double r_sq = (double)cx * (double)cx + (double)cy * (double)cy;
-    double r = gp_sqrt_d(r_sq);
-
-    if (r <= (double)inner || r <= 1e-7) {
+    double inner_d = (double)inner;
+    if (r_sq <= inner_d * inner_d || r_sq <= 1e-14) {
         out.x = 0.0f;
         out.y = 0.0f;
         out.magnitude = 0.0f;
         return out;
     }
+    double r = gp_sqrt_d(r_sq);
 
     /* Rescale radial magnitude from [inner, outer] to [0.0, 1.0] with outer-ring clamp. */
     double norm_mag;

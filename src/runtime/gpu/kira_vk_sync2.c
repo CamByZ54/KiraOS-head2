@@ -10,8 +10,10 @@
 #include "kira_vk_sync2.h"
 #include "kira_hugepage.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sched.h>
@@ -7743,6 +7745,191 @@ static kira_vksync_status_t kira_vksync_surf_coord_poison(
     return KIRA_VKSYNC_ERR_POISONED;
 }
 
+/* =========================================================================
+ * Study 161 Lane 8: Deadline-Bounded Timeline Wait & Proof Hash
+ * ========================================================================= */
+
+#define KIRA_SYNC2_FLAG_ABANDONED    (1u << 0)
+#define KIRA_SYNC2_WAIT_MAX_POLLS    256u
+#define KIRA_SYNC2_WAIT_SPIN_POLLS   16u
+
+typedef enum {
+    KIRA_SYNC2_STATE_PENDING   = 0u,
+    KIRA_SYNC2_STATE_SIGNALED  = 1u,
+    KIRA_SYNC2_STATE_ABANDONED = 2u,
+    KIRA_SYNC2_STATE_TIMED_OUT = 3u
+} kira_sync2_state_t;
+
+typedef struct KiraSync2Node {
+    uint64_t fence_id;      /* 64-bit timeline semaphore / fence identifier */
+    uint64_t target_value;  /* 64-bit monotonic target value to reach */
+    uint64_t current_value; /* 64-bit observed monotonic timeline value */
+    uint64_t sampled_ns;    /* 64-bit monotonic timestamp (ns) of last poll */
+    uint32_t state;         /* kira_sync2_state_t */
+    uint32_t flags;         /* KIRA_SYNC2_FLAG_* */
+} KiraSync2Node;
+
+/*
+ * Contract: vksync_sync2_now_ns
+ *   requires:   none.
+ *   ensures:    returns current monotonic time in nanoseconds (or 0 if unavailable)
+ *               without signed overflow.
+ *   terminates: always (single clock_gettime syscall on POSIX).
+ *   effects:    none.
+ */
+static uint64_t vksync_sync2_now_ns(void) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        uint64_t sec = (uint64_t)ts.tv_sec;
+        uint64_t nsec = (uint64_t)ts.tv_nsec;
+        if (sec <= (UINT64_MAX - nsec) / 1000000000ULL) {
+            return (sec * 1000000000ULL) + nsec;
+        }
+        return UINT64_MAX;
+    }
+#endif
+    return 0ULL;
+}
+
+/*
+ * Contract: vksync_sync2_fnv1a_mix_u64
+ *   requires:   h != NULL.
+ *   ensures:    absorbs 8 little-endian bytes of val into 64-bit FNV-1a state.
+ *   terminates: always (8 fixed iterations).
+ *   effects:    mutates *h.
+ */
+static void vksync_sync2_fnv1a_mix_u64(uint64_t *h, uint64_t val) {
+    uint64_t acc = *h;
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        acc ^= (val >> (b * 8u)) & 0xFFULL;
+        acc *= 1099511628211ULL;
+    }
+    *h = acc;
+}
+
+/*
+ * Contract: vksync_sync2_compute_proof_hash
+ *   requires:   n != NULL when count > 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over wait parameters,
+ *               terminal status, and every node's resolved state.
+ *   terminates: always, O(count).
+ *   effects:    none (pure).
+ */
+static uint64_t vksync_sync2_compute_proof_hash(const KiraSync2Node *n,
+                                                uint32_t count,
+                                                uint64_t deadline_ns,
+                                                int status) {
+    uint64_t h = 14695981039346656037ULL;
+    vksync_sync2_fnv1a_mix_u64(&h, 0x4B53594E43325631ULL); /* 'KSYNC2V1' */
+    vksync_sync2_fnv1a_mix_u64(&h, (uint64_t)count);
+    vksync_sync2_fnv1a_mix_u64(&h, deadline_ns);
+    vksync_sync2_fnv1a_mix_u64(&h, (uint64_t)(int64_t)status);
+    for (uint32_t i = 0u; i < count; ++i) {
+        vksync_sync2_fnv1a_mix_u64(&h, n[i].fence_id);
+        vksync_sync2_fnv1a_mix_u64(&h, n[i].target_value);
+        vksync_sync2_fnv1a_mix_u64(&h, n[i].current_value);
+        vksync_sync2_fnv1a_mix_u64(&h, n[i].sampled_ns);
+        vksync_sync2_fnv1a_mix_u64(&h, (uint64_t)n[i].state);
+        vksync_sync2_fnv1a_mix_u64(&h, (uint64_t)n[i].flags);
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_vk_sync2_wait
+ *   requires:   n != NULL, count > 0, proof_hash may be NULL.
+ *   ensures:    validates inputs and monotonic clock progression; performs a
+ *               bounded poll loop (never unbounded spin) until every node
+ *               reaches current_value >= target_value, any node is abandoned,
+ *               or deadline_ns expires. Writes deterministic 64-bit proof_hash
+ *               whenever proof_hash != NULL.
+ *   terminates: always, bounded by KIRA_SYNC2_WAIT_MAX_POLLS * count.
+ *   effects:    updates n[0..count-1].state/sampled_ns and *proof_hash.
+ */
+int kira_vk_sync2_wait(KiraSync2Node *n, uint32_t count,
+                       uint64_t deadline_ns, uint64_t *proof_hash) {
+    if (proof_hash != NULL) {
+        *proof_hash = 0ULL;
+    }
+    if (n == NULL || count == 0u) {
+        return -EINVAL;
+    }
+
+    int status = 0;
+    uint64_t prev_now = vksync_sync2_now_ns();
+
+    for (uint32_t poll = 0u; poll < KIRA_SYNC2_WAIT_MAX_POLLS; ++poll) {
+        uint64_t now_ns = (poll == 0u) ? prev_now : vksync_sync2_now_ns();
+        if (now_ns < prev_now) {
+            /* Monotonic clock regression: fail closed without spinning. */
+            status = -EIO;
+            break;
+        }
+        prev_now = now_ns;
+
+        uint32_t pending_count = 0u;
+        bool saw_abandoned = false;
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            KiraSync2Node *node = &n[i];
+            if ((node->flags & KIRA_SYNC2_FLAG_ABANDONED) != 0u ||
+                node->state == (uint32_t)KIRA_SYNC2_STATE_ABANDONED) {
+                node->state = (uint32_t)KIRA_SYNC2_STATE_ABANDONED;
+                node->sampled_ns = now_ns;
+                saw_abandoned = true;
+                continue;
+            }
+            if (node->current_value >= node->target_value) {
+                node->state = (uint32_t)KIRA_SYNC2_STATE_SIGNALED;
+                node->sampled_ns = now_ns;
+            } else {
+                node->state = (uint32_t)KIRA_SYNC2_STATE_PENDING;
+                node->sampled_ns = now_ns;
+                pending_count++;
+            }
+        }
+
+        if (saw_abandoned) {
+            status = -ECANCELED;
+            break;
+        }
+        if (pending_count == 0u) {
+            status = 0;
+            break;
+        }
+        if (deadline_ns == 0ULL || now_ns >= deadline_ns) {
+            status = -ETIMEDOUT;
+            break;
+        }
+        if (poll + 1u == KIRA_SYNC2_WAIT_MAX_POLLS) {
+            status = -ETIMEDOUT;
+            break;
+        }
+
+        if (poll < KIRA_SYNC2_WAIT_SPIN_POLLS) {
+            vksync_cpu_relax();
+        } else {
+#if defined(__unix__) || defined(__APPLE__)
+            (void)sched_yield();
+#endif
+        }
+    }
+
+    if (status == -ETIMEDOUT) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (n[i].state == (uint32_t)KIRA_SYNC2_STATE_PENDING) {
+                n[i].state = (uint32_t)KIRA_SYNC2_STATE_TIMED_OUT;
+            }
+        }
+    }
+
+    if (proof_hash != NULL) {
+        *proof_hash = vksync_sync2_compute_proof_hash(n, count, deadline_ns, status);
+    }
+    return status;
+}
+
 /*
  * Contract: kira_vksync_selftest_layer3
  *   requires:   none.
@@ -9006,6 +9193,60 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
         kira_vksync_surf_coord_destroy(&sc);
         if (sc.slots_buf.ptr != NULL || sc.magic != 0u) {
             ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+    }
+
+    /* 15. Study 161 Lane 8: Deadline-bounded KiraSync2Node wait, abandonment,
+     * timeout handling, and deterministic 64-bit proof hash. */
+    {
+        uint64_t ph1 = 0ULL;
+        uint64_t ph2 = 0ULL;
+        if (kira_vk_sync2_wait(NULL, 1u, 0ULL, &ph1) != -EINVAL || ph1 != 0ULL) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        KiraSync2Node ok_nodes[2] = {
+            { 101ULL, 10ULL, 12ULL, 0ULL, (uint32_t)KIRA_SYNC2_STATE_PENDING, 0u },
+            { 102ULL, 20ULL, 20ULL, 0ULL, (uint32_t)KIRA_SYNC2_STATE_PENDING, 0u }
+        };
+        if (kira_vk_sync2_wait(ok_nodes, 0u, 0ULL, &ph1) != -EINVAL || ph1 != 0ULL ||
+            kira_vk_sync2_wait(ok_nodes, 2u, 0ULL, &ph1) != 0 ||
+            ok_nodes[0].state != (uint32_t)KIRA_SYNC2_STATE_SIGNALED ||
+            ok_nodes[1].state != (uint32_t)KIRA_SYNC2_STATE_SIGNALED ||
+            ph1 == 0ULL) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Replaying the same resolved timestamps produces an identical proof hash. */
+        ph2 = vksync_sync2_compute_proof_hash(ok_nodes, 2u, 0ULL, 0);
+        if (ph1 != ph2) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* Explicit timeout when deadline_ns == 0 and a node is still pending. */
+        KiraSync2Node to_nodes[1] = {
+            { 201ULL, 50ULL, 49ULL, 0ULL, (uint32_t)KIRA_SYNC2_STATE_PENDING, 0u }
+        };
+        if (kira_vk_sync2_wait(to_nodes, 1u, 0ULL, &ph1) != -ETIMEDOUT ||
+            to_nodes[0].state != (uint32_t)KIRA_SYNC2_STATE_TIMED_OUT ||
+            ph1 == 0ULL) {
+            ret = KIRA_VKSYNC_ERR_TIMEOUT;
+            goto out;
+        }
+
+        /* Explicit abandonment handling fails closed with -ECANCELED. */
+        KiraSync2Node ab_nodes[2] = {
+            { 301ULL, 5ULL, 5ULL, 0ULL, (uint32_t)KIRA_SYNC2_STATE_PENDING, 0u },
+            { 302ULL, 9ULL, 1ULL, 0ULL, (uint32_t)KIRA_SYNC2_STATE_PENDING, KIRA_SYNC2_FLAG_ABANDONED }
+        };
+        if (kira_vk_sync2_wait(ab_nodes, 2u, UINT64_MAX, &ph1) != -ECANCELED ||
+            ab_nodes[0].state != (uint32_t)KIRA_SYNC2_STATE_SIGNALED ||
+            ab_nodes[1].state != (uint32_t)KIRA_SYNC2_STATE_ABANDONED ||
+            ph1 == 0ULL) {
+            ret = KIRA_VKSYNC_ERR_POISONED;
             goto out;
         }
     }

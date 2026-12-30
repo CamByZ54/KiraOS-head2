@@ -4995,6 +4995,285 @@ int kira_prefix_devmap_gate_l3(const char *prefix_path,
     return (int)KIRA_PREFIX_DEVMAP_OK;
 }
 
+/* -------------------------------------------------------------------------
+ * Dynamic MS-DOS environment slab & path canonicalizer with proof hash
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint8_t *buf;
+    size_t   len;
+    size_t   cap;
+} kira_env_slab_t;
+
+/*
+ * Contract: kira_dos_buf_grow
+ *   requires:   buf_io != NULL && cap_io != NULL.
+ *   ensures:    grows *buf_io with checked size_t arithmetic (no 128 B / 32 KiB
+ *               / 4 MiB ceiling) so that *cap_io >= need.
+ *   terminates: O(1) doubling iterations bounded by SIZE_MAX.
+ *   effects:    heap allocation via realloc; updates *buf_io and *cap_io on success.
+ */
+static int kira_dos_buf_grow(char **buf_io, size_t *cap_io, size_t need) {
+    if (buf_io == NULL || cap_io == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    if (need <= *cap_io) {
+        return KIRA_STEAM_OK;
+    }
+    size_t new_cap = (*cap_io > 0U) ? *cap_io : 256U;
+    while (new_cap < need) {
+        if (new_cap > SIZE_MAX / 2U) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2U;
+    }
+    char *nb = (char *)realloc(*buf_io, new_cap);
+    if (nb == NULL) {
+        return -ENOMEM;
+    }
+    *buf_io = nb;
+    *cap_io = new_cap;
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_dos_buf_append
+ *   requires:   buf_io != NULL, len_io != NULL, cap_io != NULL;
+ *               if data_len > 0 then data != NULL.
+ *   ensures:    appends data[0..data_len) plus trailing NUL with checked growth.
+ *   terminates: O(data_len).
+ *   effects:    may reallocate *buf_io; mutates *len_io, *cap_io.
+ */
+static int kira_dos_buf_append(char **buf_io,
+                               size_t *len_io,
+                               size_t *cap_io,
+                               const char *data,
+                               size_t data_len) {
+    size_t next_len = 0U;
+    size_t need = 0U;
+    if (!kira_env_checked_add(*len_io, data_len, &next_len) ||
+        !kira_env_checked_add(next_len, 1U, &need)) {
+        return -ENOMEM;
+    }
+    int grc = kira_dos_buf_grow(buf_io, cap_io, need);
+    if (grc != KIRA_STEAM_OK) {
+        return grc;
+    }
+    if (data_len > 0U) {
+        memcpy(*buf_io + *len_io, data, data_len);
+    }
+    *len_io = next_len;
+    (*buf_io)[next_len] = '\0';
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_dos_resolve_path
+ *   requires:   in != NULL, out != NULL, out_len != NULL, proof_hash != NULL;
+ *               if env != NULL then env->len <= env->cap and
+ *               (env->len == 0 || env->buf != NULL).
+ *   ensures:    canonicalizes MS-DOS/NT paths using dynamic checked heap growth
+ *               (no fixed 128 B / 32 KiB / 4 MiB ceiling), fails closed on
+ *               embedded NUL framing corruption in env, raw 0x05/0xE5 byte
+ *               smuggling in env or path, control bytes, ADS colons, reserved
+ *               DOS device names, and '..' traversal escapes past root depth;
+ *               stores caller-owned NUL-terminated result in *out, byte length
+ *               in *out_len, and a deterministic 0-float FNV-1a 64-bit proof
+ *               binding the canonicalized output to the environment snapshot
+ *               in *proof_hash.
+ *   terminates: O((env ? env->len : 0) + strlen(in)).
+ *   effects:    heap allocates *out on success; zeroes outputs on failure.
+ */
+int kira_dos_resolve_path(const kira_env_slab_t *env,
+                          const char *in,
+                          char **out,
+                          size_t *out_len,
+                          uint64_t *proof_hash) {
+    if (in == NULL || out == NULL || out_len == NULL || proof_hash == NULL) {
+        if (out != NULL) {
+            *out = NULL;
+        }
+        if (out_len != NULL) {
+            *out_len = 0U;
+        }
+        if (proof_hash != NULL) {
+            *proof_hash = 0ULL;
+        }
+        return KIRA_STEAM_ERR_ARGS;
+    }
+
+    *out = NULL;
+    *out_len = 0U;
+    *proof_hash = 0ULL;
+
+    if (in[0] == '\0') {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    /* Validate environment slab without artificial 32 KiB / 4 MiB ceilings */
+    size_t env_len = 0U;
+    if (env != NULL) {
+        if (env->len > env->cap || (env->len > 0U && env->buf == NULL)) {
+            return KIRA_STEAM_ERR_ARGS;
+        }
+        env_len = env->len;
+        bool prev_nul = false;
+        for (size_t i = 0U; i < env_len; i++) {
+            uint8_t b = env->buf[i];
+            if (b == 0x05U || b == 0xE5U) {
+                return KIRA_STEAM_ERR_UNSAFE;
+            }
+            if (b == 0x00U) {
+                /* Embedded NUL / trailing data after double-NUL terminator */
+                if (prev_nul && (i + 1U) < env_len) {
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+                prev_nul = true;
+            } else {
+                if (b < 0x20U || b == 0x7FU) {
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+                prev_nul = false;
+            }
+        }
+    }
+
+    const char *p = in;
+    bool has_drive = false;
+    char drive_ch = '\0';
+    bool is_abs = false;
+
+    /* Strip at most one leading \??\ or \\?\ prefix */
+    if (strncmp(p, "\\??\\", 4U) == 0 || strncmp(p, "\\\\?\\", 4U) == 0) {
+        p += 4U;
+        is_abs = true;
+    }
+
+    /* Optional DOS drive letter prefix (e.g. C:\ or c:/) */
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
+        has_drive = true;
+        drive_ch = (char)toupper((unsigned char)p[0]);
+        p += 2U;
+        if (*p == '/' || *p == '\\') {
+            is_abs = true;
+            while (*p == '/' || *p == '\\') {
+                p++;
+            }
+        }
+    } else if (*p == '/' || *p == '\\') {
+        is_abs = true;
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+    }
+
+    char *res = NULL;
+    size_t res_len = 0U;
+    size_t res_cap = 0U;
+    size_t root_len = 0U;
+
+    if (has_drive) {
+        char prefix[3] = { drive_ch, ':', '/' };
+        int rc = kira_dos_buf_append(&res, &res_len, &res_cap, prefix, is_abs ? 3U : 2U);
+        if (rc != KIRA_STEAM_OK) {
+            free(res);
+            return rc;
+        }
+        root_len = res_len;
+    } else if (is_abs) {
+        int rc = kira_dos_buf_append(&res, &res_len, &res_cap, "/", 1U);
+        if (rc != KIRA_STEAM_OK) {
+            free(res);
+            return rc;
+        }
+        root_len = res_len;
+    }
+
+    size_t depth = 0U;
+    while (*p != '\0') {
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20U || c == 0x7FU || c == 0xE5U || c == ':') {
+                free(res);
+                return KIRA_STEAM_ERR_UNSAFE;
+            }
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg_start);
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+        if (seg_len == 0U) {
+            continue;
+        }
+        if (seg_len == 1U && seg_start[0] == '.') {
+            continue;
+        }
+        if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+            if (depth == 0U) {
+                free(res);
+                return KIRA_STEAM_ERR_UNSAFE;
+            }
+            depth--;
+            while (res_len > root_len && res[res_len - 1U] != '/') {
+                res_len--;
+            }
+            if (res_len > root_len && res[res_len - 1U] == '/') {
+                res_len--;
+            }
+            res[res_len] = '\0';
+            continue;
+        }
+        if (seg_start[seg_len - 1U] == ' ' || seg_start[seg_len - 1U] == '.' ||
+            kira_steam_is_reserved_dos_name(seg_start, seg_len)) {
+            free(res);
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+        if (res_len > root_len) {
+            int rc = kira_dos_buf_append(&res, &res_len, &res_cap, "/", 1U);
+            if (rc != KIRA_STEAM_OK) {
+                free(res);
+                return rc;
+            }
+        }
+        int rc = kira_dos_buf_append(&res, &res_len, &res_cap, seg_start, seg_len);
+        if (rc != KIRA_STEAM_OK) {
+            free(res);
+            return rc;
+        }
+        depth++;
+    }
+
+    if (res == NULL) {
+        int rc = kira_dos_buf_append(&res, &res_len, &res_cap, is_abs ? "/" : ".", 1U);
+        if (rc != KIRA_STEAM_OK) {
+            free(res);
+            return rc;
+        }
+    }
+
+    /* Compute deterministic FNV-1a 64-bit proof binding output to env snapshot */
+    uint64_t h = 14695981039346656037ULL;
+    h = kira_prefix_devmap_fnv1a_bytes(h, "DOSPATH", 7U);
+    uint64_t env_len_u64 = (uint64_t)env_len;
+    h = kira_prefix_devmap_fnv1a_bytes(h, &env_len_u64, sizeof(env_len_u64));
+    if (env != NULL && env_len > 0U) {
+        h = kira_prefix_devmap_fnv1a_bytes(h, env->buf, env_len);
+    }
+    uint8_t sep = 0xFFU;
+    h = kira_prefix_devmap_fnv1a_bytes(h, &sep, 1U);
+    uint64_t out_len_u64 = (uint64_t)res_len;
+    h = kira_prefix_devmap_fnv1a_bytes(h, &out_len_u64, sizeof(out_len_u64));
+    h = kira_prefix_devmap_fnv1a_bytes(h, res, res_len);
+
+    *out = res;
+    *out_len = res_len;
+    *proof_hash = h;
+    return KIRA_STEAM_OK;
+}
+
 /*
  * Contract: kira_steam_l3_guard_selftest
  *   requires:   none.
@@ -5443,6 +5722,82 @@ int kira_steam_l3_guard_selftest(void) {
         if (s158_rc != 0) {
             return s158_rc;
         }
+    }
+
+    /* Dynamic MS-DOS environment slab & path canonicalizer checks */
+    {
+        uint8_t env_a_bytes[] = "COMSPEC=C:\\COMMAND.COM\0PATH=C:\\DOS\0";
+        uint8_t env_b_bytes[] = "COMSPEC=C:\\ALT.COM\0PATH=C:\\DOS\0";
+        uint8_t env_nul_bytes[] = "PATH=C:\\DOS\0\0EXTRA=1\0";
+        uint8_t env_05_bytes[] = "BAD=\x05" "NAME\0";
+        uint8_t env_e5_bytes[] = { 'B', 'A', 'D', '=', 0xE5U, 0x00U, 0x00U };
+
+        kira_env_slab_t env_a = { env_a_bytes, sizeof(env_a_bytes), sizeof(env_a_bytes) };
+        kira_env_slab_t env_b = { env_b_bytes, sizeof(env_b_bytes), sizeof(env_b_bytes) };
+        kira_env_slab_t env_nul = { env_nul_bytes, sizeof(env_nul_bytes), sizeof(env_nul_bytes) };
+        kira_env_slab_t env_05 = { env_05_bytes, sizeof(env_05_bytes), sizeof(env_05_bytes) };
+        kira_env_slab_t env_e5 = { env_e5_bytes, sizeof(env_e5_bytes), sizeof(env_e5_bytes) };
+
+        char *out_a = NULL;
+        char *out_b = NULL;
+        size_t len_a = 0U;
+        size_t len_b = 0U;
+        uint64_t hash_a = 0ULL;
+        uint64_t hash_a2 = 0ULL;
+        uint64_t hash_b = 0ULL;
+
+        if (kira_dos_resolve_path(&env_a, "c:\\games\\foo\\..\\bar\\./baz.exe",
+                                  &out_a, &len_a, &hash_a) != KIRA_STEAM_OK ||
+            out_a == NULL || strcmp(out_a, "C:/games/bar/baz.exe") != 0 ||
+            len_a != strlen("C:/games/bar/baz.exe") || hash_a == 0ULL) {
+            free(out_a);
+            return -56;
+        }
+        /* Determinism and environment snapshot binding */
+        if (kira_dos_resolve_path(&env_a, "C:/games/bar/baz.exe",
+                                  &out_b, &len_b, &hash_a2) != KIRA_STEAM_OK ||
+            hash_a2 != hash_a) {
+            free(out_a);
+            free(out_b);
+            return -57;
+        }
+        free(out_b);
+        out_b = NULL;
+        if (kira_dos_resolve_path(&env_b, "C:/games/bar/baz.exe",
+                                  &out_b, &len_b, &hash_b) != KIRA_STEAM_OK ||
+            hash_b == hash_a) {
+            free(out_a);
+            free(out_b);
+            return -58;
+        }
+        free(out_a);
+        free(out_b);
+        out_a = NULL;
+        out_b = NULL;
+
+        /* Fail-closed rejections: traversal escape, raw 0x05/0xE5, embedded NUL */
+        if (kira_dos_resolve_path(&env_a, "C:\\..\\escape", &out_a, &len_a, &hash_a) >= 0 ||
+            kira_dos_resolve_path(&env_a, "C:\\dir\\\x05" "bad", &out_a, &len_a, &hash_a) >= 0 ||
+            kira_dos_resolve_path(&env_a, "C:\\dir\\\xe5" "bad", &out_a, &len_a, &hash_a) >= 0 ||
+            kira_dos_resolve_path(&env_nul, "C:\\ok", &out_a, &len_a, &hash_a) >= 0 ||
+            kira_dos_resolve_path(&env_05, "C:\\ok", &out_a, &len_a, &hash_a) >= 0 ||
+            kira_dos_resolve_path(&env_e5, "C:\\ok", &out_a, &len_a, &hash_a) >= 0 ||
+            out_a != NULL || len_a != 0U || hash_a != 0ULL) {
+            free(out_a);
+            return -59;
+        }
+
+        /* Dynamic growth beyond legacy 128-byte OpenBuf ceiling */
+        char long_in[320];
+        memcpy(long_in, "c:/", 3U);
+        memset(long_in + 3U, 'a', 240U);
+        long_in[243U] = '\0';
+        if (kira_dos_resolve_path(&env_a, long_in, &out_a, &len_a, &hash_a) != KIRA_STEAM_OK ||
+            out_a == NULL || len_a != 243U || hash_a == 0ULL) {
+            free(out_a);
+            return -60;
+        }
+        free(out_a);
     }
 
     return 0;

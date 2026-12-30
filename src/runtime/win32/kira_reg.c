@@ -1890,11 +1890,6 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
             return KIRA_REG_ERR_IO;
         }
 #endif
-#ifdef MADV_HUGEPAGE
-        if (expected >= (2ULL * 1024ULL * 1024ULL)) {
-            (void)madvise(mapped, expected, MADV_HUGEPAGE);
-        }
-#endif
         (void)kira_huge_advise_region(mapped, expected);
         int8_t lsm_score = reg_lsm_score_untrusted_hive_i8((const uint8_t *)mapped, expected);
         if (lsm_score < 0 || lsm_score == 127) {
@@ -8714,6 +8709,92 @@ static bool reg_hive_verify_proof(const kira_hive_proof_t *proof) {
     return proof->proof_crc32c == expected;
 }
 
+typedef struct {
+    const uint8_t *arena;
+    uint64_t       arena_len;
+    uint64_t       bin_offset;
+    uint64_t       bin_size;
+    uint64_t       epoch;
+} kira_reg_hive_view_t;
+
+static uint64_t reg_hive_hash_u64(uint64_t h, uint64_t val) {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (val >> (i * 8u)) & 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_reg_cell_resolve
+ *   requires:   h, out, and proof_hash non-NULL; h->arena non-NULL.
+ *   ensures:    validates 64-bit cell offset and bin containment in production builds
+ *               (never assert-only), converts negative allocated cell sizes via unsigned
+ *               arithmetic (0u - (uint32_t)raw) while rejecting zero and INT32_MIN,
+ *               enforces idx + mag <= arena_len and bin bounds without 32-bit wrap or
+ *               artificial 4 MiB cap, sets *out to the cell payload pointer, and emits
+ *               a deterministic 64-bit proof_hash.
+ *   terminates: O(1).
+ *   effects:    writes *out and *proof_hash.
+ */
+int kira_reg_cell_resolve(const kira_reg_hive_view_t *h, uint64_t idx,
+                          const uint8_t **out, uint64_t *proof_hash) {
+    if (out) {
+        *out = NULL;
+    }
+    if (proof_hash) {
+        *proof_hash = 0u;
+    }
+    if (!h || !out || !proof_hash || !h->arena || h->arena_len < 4u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (idx > h->arena_len - 4u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    uint64_t bound_end = h->arena_len;
+    if (h->bin_size > 0u) {
+        if (h->bin_size < 4u ||
+            h->bin_offset > h->arena_len ||
+            h->bin_size > h->arena_len - h->bin_offset) {
+            return KIRA_REG_ERR_ARGS;
+        }
+        bound_end = h->bin_offset + h->bin_size;
+        if (idx < h->bin_offset || idx > bound_end - 4u) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+    }
+
+    uint32_t raw_u = reg_read_le32(h->arena + (size_t)idx);
+    int32_t raw;
+    memcpy(&raw, &raw_u, sizeof(raw));
+
+    if (raw == 0) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (raw == INT32_MIN) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    uint32_t mag = (raw < 0) ? (0u - (uint32_t)raw) : (uint32_t)raw;
+    if (mag < 4u || (uint64_t)mag > bound_end - idx) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    uint64_t ph = 14695981039346656037ULL;
+    ph = reg_hive_hash_u64(ph, h->epoch);
+    ph = reg_hive_hash_u64(ph, idx);
+    ph = reg_hive_hash_u64(ph, (uint64_t)raw_u);
+    ph = reg_hive_hash_u64(ph, (uint64_t)mag);
+    ph = reg_hive_hash_u64(ph, h->bin_offset);
+    ph = reg_hive_hash_u64(ph, h->bin_size);
+    ph = reg_hive_hash_u64(ph, h->arena_len);
+
+    *out = h->arena + (size_t)idx + 4u;
+    *proof_hash = (ph == 0u) ? 1u : ph;
+    return KIRA_REG_OK;
+}
+
 /*
  * Contract: kira_hive_v2_selftest
  *   requires:   none.
@@ -9799,6 +9880,57 @@ int kira_hive_v2_selftest(void) {
         reg_nt_lh_index_free(&lh_idx);
         reg_nt_arena_free(&nt_arena);
         return -75;
+    }
+
+    /* 64-bit cell resolution, unsigned magnitude & runtime bounds selftest */
+    uint8_t cell_arena[128];
+    memset(cell_arena, 0, sizeof(cell_arena));
+    kira_reg_hive_view_t hv = {
+        cell_arena, (uint64_t)sizeof(cell_arena), 16u, 80u, 7u
+    };
+    const uint8_t *cell_out = NULL;
+    uint64_t cell_ph = 0u;
+    uint64_t cell_ph2 = 0u;
+    reg_write_le32(cell_arena + 16u, 0xFFFFFFE0u); /* allocated cell: -32 -> mag 32 */
+    if (kira_reg_cell_resolve(&hv, 16u, &cell_out, &cell_ph) != KIRA_REG_OK ||
+        cell_out != cell_arena + 20u ||
+        cell_ph == 0u ||
+        kira_reg_cell_resolve(&hv, 16u, &cell_out, &cell_ph2) != KIRA_REG_OK ||
+        cell_ph2 != cell_ph) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -76;
+    }
+    /* Reject INT32_MIN (must never trigger signed negation UB) */
+    reg_write_le32(cell_arena + 16u, 0x80000000u);
+    if (kira_reg_cell_resolve(&hv, 16u, &cell_out, &cell_ph) != KIRA_REG_ERR_OVERFLOW ||
+        cell_out != NULL || cell_ph != 0u) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -76;
+    }
+    /* Reject zero-size cell, bin/arena OOB cell, OOB offset, and NULL args */
+    reg_write_le32(cell_arena + 16u, 0u);
+    if (kira_reg_cell_resolve(&hv, 16u, &cell_out, &cell_ph) != KIRA_REG_ERR_SYNTAX ||
+        cell_out != NULL || cell_ph != 0u) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -76;
+    }
+    reg_write_le32(cell_arena + 16u, 0xFFFFFFA0u); /* -96 -> mag 96 > bin_size 80 */
+    if (kira_reg_cell_resolve(&hv, 16u, &cell_out, &cell_ph) != KIRA_REG_ERR_OVERFLOW ||
+        kira_reg_cell_resolve(&hv, 12u, &cell_out, &cell_ph) != KIRA_REG_ERR_OVERFLOW ||
+        kira_reg_cell_resolve(&hv, 128u, &cell_out, &cell_ph) != KIRA_REG_ERR_OVERFLOW ||
+        kira_reg_cell_resolve(NULL, 16u, &cell_out, &cell_ph) != KIRA_REG_ERR_ARGS ||
+        kira_reg_cell_resolve(&hv, 16u, NULL, &cell_ph) != KIRA_REG_ERR_ARGS ||
+        kira_reg_cell_resolve(&hv, 16u, &cell_out, NULL) != KIRA_REG_ERR_ARGS) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -76;
     }
 
     reg_nt_mutlog_free(&mlog);

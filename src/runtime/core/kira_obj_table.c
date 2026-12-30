@@ -2165,6 +2165,141 @@ kira_obj_err_t kira_l3_ns_remove(kira_l3_obj_mgr_t *mgr,
     return KIRA_OBJ_OK;
 }
 
+/* ============================================================================
+ * Atomic Generation-Tagged Handle Lookup & Replayable Proof
+ * ============================================================================ */
+
+#define KIRA_HENT_GEN_SHIFT  48u
+#define KIRA_HENT_GEN_MASK   ((uint64_t)0xFFFFULL)
+#define KIRA_HENT_PTR_MASK   ((uint64_t)0x0000FFFFFFFFFFFFULL)
+#define KIRA_HENT_LSM_MAX_OK 126u
+#define KIRA_HENT_LSM_DENY   127u
+
+typedef struct {
+    _Atomic uint64_t ptr_gen;
+    uint32_t         rights;
+    uint32_t         type_id;
+    uint8_t          lsm_i8;
+} kira_hent_t;
+
+typedef struct {
+    uint64_t handle;
+    uint64_t gen;
+    uint32_t type_id;
+    uint32_t granted;
+    uint64_t digest;
+} kira_ob_proof_t;
+
+typedef struct {
+    kira_hent_t *entries;
+    size_t       cap;
+} kira_otab_t;
+
+static inline uint64_t kira_hent_pack_ptr_gen(const void *ptr, uint64_t gen) {
+    return ((gen & KIRA_HENT_GEN_MASK) << KIRA_HENT_GEN_SHIFT) |
+           ((uint64_t)(uintptr_t)ptr & KIRA_HENT_PTR_MASK);
+}
+
+static inline uint64_t kira_hent_pack_handle(size_t idx, uint64_t gen) {
+    return ((gen & KIRA_HENT_GEN_MASK) << KIRA_HENT_GEN_SHIFT) |
+           ((uint64_t)idx & KIRA_HENT_PTR_MASK);
+}
+
+/*
+ * Truss contract (deterministic 64-bit proof digest):
+ *   requires:   none.
+ *   ensures:    returns deterministic FNV-1a 64-bit digest over handle reference inputs.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_ob_proof_digest(uint64_t handle,
+                                     uint64_t gen,
+                                     uint32_t type_id,
+                                     uint32_t granted,
+                                     uint32_t req,
+                                     uint8_t eff_lsm_i8) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    const uint64_t words[4] = {
+        handle,
+        gen,
+        ((uint64_t)type_id << 32) | (uint64_t)granted,
+        ((uint64_t)req << 8) | (uint64_t)eff_lsm_i8
+    };
+    for (size_t i = 0u; i < 4u; ++i) {
+        h ^= words[i];
+        h *= 0x100000001B3ULL;
+        h ^= (h >> 29);
+    }
+    return h;
+}
+
+/*
+ * Truss contract (atomic generation-tagged checked handle reference):
+ *   requires:   t != NULL, t->entries != NULL, out != NULL, pf != NULL.
+ *   ensures:    enforces strict ABA generation match (non-zero 16-bit tag),
+ *               type_id equality, (req & rights) == req, and 0-float INT8 LSM guard
+ *               ([0..126] allow, >= 127 fail-closed). Writes *out and *pf with
+ *               deterministic digest only on KIRA_OBJ_OK; zeroes outputs on failure.
+ *   terminates: always (O(1), lock-free acquire load).
+ *   effects:    writes *out and *pf.
+ */
+int kira_obj_ref_checked(kira_otab_t *t, uint64_t h, uint32_t type,
+                         uint32_t req, const int8_t *ctx_i8,
+                         void **out, kira_ob_proof_t *pf) {
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (pf != NULL) {
+        memset(pf, 0, sizeof(*pf));
+    }
+    if (t == NULL || t->entries == NULL || out == NULL || pf == NULL || type == 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+
+    const uint64_t h_gen = (h >> KIRA_HENT_GEN_SHIFT) & KIRA_HENT_GEN_MASK;
+    const size_t   h_idx = (size_t)(h & KIRA_HENT_PTR_MASK);
+    if (h_gen == 0u || h_idx >= t->cap) {
+        return KIRA_OBJ_ERR_STALE_HANDLE;
+    }
+
+    const kira_hent_t *e = &t->entries[h_idx];
+    const uint64_t pg = atomic_load_explicit(&e->ptr_gen, memory_order_acquire);
+    const uint64_t e_gen = (pg >> KIRA_HENT_GEN_SHIFT) & KIRA_HENT_GEN_MASK;
+    const uintptr_t e_ptr_raw = (uintptr_t)(pg & KIRA_HENT_PTR_MASK);
+    if (e_gen == 0u || e_gen != h_gen || e_ptr_raw == 0u) {
+        return KIRA_OBJ_ERR_STALE_HANDLE;
+    }
+    if (e->type_id != type) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    if ((req & e->rights) != req) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+
+    int32_t lsm_ctx = 0;
+    if (ctx_i8 != NULL) {
+        if (*ctx_i8 < 0 || (uint32_t)*ctx_i8 >= KIRA_HENT_LSM_DENY) {
+            return KIRA_OBJ_ERR_ACCESS_DENIED;
+        }
+        lsm_ctx = (int32_t)*ctx_i8;
+    }
+    if (e->lsm_i8 > KIRA_HENT_LSM_MAX_OK) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    int32_t eff_lsm = (int32_t)e->lsm_i8 + lsm_ctx;
+    if (eff_lsm > (int32_t)KIRA_HENT_LSM_MAX_OK) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+
+    pf->handle  = h;
+    pf->gen     = e_gen;
+    pf->type_id = e->type_id;
+    pf->granted = e->rights;
+    pf->digest  = kira_ob_proof_digest(h, e_gen, e->type_id, e->rights, req, (uint8_t)eff_lsm);
+    *out = (void *)e_ptr_raw;
+    return KIRA_OBJ_OK;
+}
+
 /*
  * Truss contract:
  *   requires:   true.
@@ -2432,6 +2567,61 @@ int kira_obj_table_selftest(void) {
                                    &mapped_rights) != KIRA_OBJ_ERR_INVALID) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -29;
+    }
+
+    /* Atomic generation-tagged handle lookup, ABA/type/rights/LSM guard, deterministic proof */
+    {
+        uint32_t target = 0x5A5Au;
+        kira_hent_t ents[2];
+        memset(ents, 0, sizeof(ents));
+        atomic_init(&ents[1].ptr_gen, kira_hent_pack_ptr_gen(&target, 7u));
+        ents[1].rights  = KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_QUERY_INFO;
+        ents[1].type_id = (uint32_t)KIRA_OBJ_NT_HANDLE;
+        ents[1].lsm_i8  = 64u;
+
+        kira_otab_t otab = { .entries = ents, .cap = 2u };
+        uint64_t h_ok  = kira_hent_pack_handle(1u, 7u);
+        uint64_t h_aba = kira_hent_pack_handle(1u, 6u);
+        int8_t ctx_ok   = 62;  /* 64 + 62 = 126 -> allow */
+        int8_t ctx_sum  = 63;  /* 64 + 63 = 127 -> deny */
+        int8_t ctx_deny = 127; /* fail-closed */
+        void *ref_out = NULL;
+        kira_ob_proof_t pf1, pf2;
+
+        if (kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_READ, &ctx_ok, &ref_out, &pf1) != KIRA_OBJ_OK ||
+            ref_out != (void *)&target || pf1.handle != h_ok || pf1.gen != 7u ||
+            pf1.type_id != (uint32_t)KIRA_OBJ_NT_HANDLE || pf1.granted != ents[1].rights ||
+            pf1.digest == 0u) {
+            kira_l3_obj_mgr_destroy(&mgr);
+            return -30;
+        }
+        if (kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_READ, &ctx_ok, &ref_out, &pf2) != KIRA_OBJ_OK ||
+            pf2.digest != pf1.digest) {
+            kira_l3_obj_mgr_destroy(&mgr);
+            return -31;
+        }
+        if (kira_obj_ref_checked(&otab, h_aba, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_READ, &ctx_ok, &ref_out, &pf2) != KIRA_OBJ_ERR_STALE_HANDLE ||
+            ref_out != NULL || pf2.digest != 0u ||
+            kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_MACH_PORT,
+                                 KIRA_OBJ_RIGHT_READ, &ctx_ok, &ref_out, &pf2) != KIRA_OBJ_ERR_INVALID ||
+            kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_WRITE, &ctx_ok, &ref_out, &pf2) != KIRA_OBJ_ERR_ACCESS_DENIED ||
+            kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_READ, &ctx_sum, &ref_out, &pf2) != KIRA_OBJ_ERR_ACCESS_DENIED ||
+            kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_READ, &ctx_deny, &ref_out, &pf2) != KIRA_OBJ_ERR_ACCESS_DENIED) {
+            kira_l3_obj_mgr_destroy(&mgr);
+            return -32;
+        }
+        ents[1].lsm_i8 = 127u;
+        if (kira_obj_ref_checked(&otab, h_ok, (uint32_t)KIRA_OBJ_NT_HANDLE,
+                                 KIRA_OBJ_RIGHT_READ, NULL, &ref_out, &pf2) != KIRA_OBJ_ERR_ACCESS_DENIED) {
+            kira_l3_obj_mgr_destroy(&mgr);
+            return -33;
+        }
     }
 
     kira_l3_obj_mgr_destroy(&mgr);

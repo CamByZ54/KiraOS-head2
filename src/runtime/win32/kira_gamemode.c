@@ -3830,6 +3830,209 @@ int kira_gm_thermal_hyst_step_l3(kira_gm_thermal_hyst_state_t *st,
     return KIRA_GM_OK;
 }
 
+/*
+ * Study 161 Lane 9: Job-class boost admission gate with integer quota,
+ * monotonic cooldown windows, anti-starvation denial, and replayable proof.
+ */
+#define KIRA_GM_SCHED_CLASS_MAX          9u
+#define KIRA_GM_ADMIT_PRIO_MAX           31u
+#define KIRA_GM_ADMIT_REASON_OK          0u
+#define KIRA_GM_ADMIT_REASON_INVALID     1u
+#define KIRA_GM_ADMIT_REASON_CLASS_QUOTA 2u
+#define KIRA_GM_ADMIT_REASON_COOLDOWN    3u
+#define KIRA_GM_ADMIT_REASON_STARVATION  4u
+#define KIRA_GM_ADMIT_REASON_CLOCK_REGR  5u
+#define KIRA_GM_ADMIT_REASON_LSM_GUARD   6u
+
+typedef struct {
+    uint64_t job_id;
+    uint64_t window_start_ns;
+    uint64_t window_ns;
+    uint64_t cooldown_ns;
+    uint64_t last_boost_ns;
+    uint64_t last_now_ns;
+    uint64_t seq;
+    uint64_t proof_digest;
+    uint32_t boosts_in_window;
+    uint32_t boost_quota;
+    uint32_t peer_waiting_count;
+    uint32_t peer_starve_limit;
+    uint8_t  sched_class;
+    uint8_t  has_boosted;
+    uint8_t  has_clock;
+    int8_t   lsm_guard_i8;
+} KiraGmJob;
+
+typedef struct {
+    uint64_t thread_id;
+    uint64_t last_boost_ns;
+    uint64_t cooldown_ns;
+    uint64_t wait_time_ns;
+    uint8_t  base_prio;
+    uint8_t  cur_prio;
+    uint8_t  requested_boost;
+    uint8_t  has_boosted;
+    uint8_t  is_interactive;
+    int8_t   starve_risk_i8;
+} KiraGmThread;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t job_id;
+    uint64_t thread_id;
+    uint64_t now_ns;
+    uint64_t proof_digest;
+    uint32_t boosts_in_window;
+    uint32_t boost_quota;
+    uint8_t  sched_class;
+    uint8_t  granted_boost;
+    uint8_t  admitted;
+    uint8_t  reason;
+    int8_t   lsm_guard_i8;
+} KiraGmProof;
+
+_Static_assert(sizeof(KiraGmJob) < 65536u,
+               "KiraGmJob must stay below 64 KiB stack guard");
+_Static_assert(sizeof(KiraGmThread) < 65536u,
+               "KiraGmThread must stay below 64 KiB stack guard");
+_Static_assert(sizeof(KiraGmProof) < 65536u,
+               "KiraGmProof must stay below 64 KiB stack guard");
+
+/*
+ * Contract: kira_gm_admit_boost
+ *   requires:   job != NULL, t != NULL, out != NULL, job->window_ns > 0,
+ *               job->sched_class <= KIRA_GM_SCHED_CLASS_MAX,
+ *               t->base_prio <= KIRA_GM_ADMIT_PRIO_MAX,
+ *               t->cur_prio <= KIRA_GM_ADMIT_PRIO_MAX, job->seq < UINT64_MAX.
+ *   ensures:    enforces integer job-class boost ceiling, per-window quota,
+ *               job/thread cooldown windows via uint64_t now_ns, fail-closed
+ *               INT8 LSM guard, and peer-starvation denial; records the
+ *               deterministic decision and FNV-1a64 proof digest in *out.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *job and *out only; zero heap, zero float.
+ */
+int kira_gm_admit_boost(KiraGmJob *job,
+                        const KiraGmThread *t,
+                        uint64_t now_ns,
+                        KiraGmProof *out) {
+    static const uint8_t k_class_boost_cap[KIRA_GM_SCHED_CLASS_MAX + 1u] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 7u, 9u, 12u, 15u
+    };
+
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        out->reason = KIRA_GM_ADMIT_REASON_INVALID;
+    }
+    if (job == NULL || t == NULL || out == NULL ||
+        job->window_ns == 0ULL ||
+        job->sched_class > KIRA_GM_SCHED_CLASS_MAX ||
+        t->base_prio > KIRA_GM_ADMIT_PRIO_MAX ||
+        t->cur_prio > KIRA_GM_ADMIT_PRIO_MAX ||
+        job->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (job->has_clock != 0u && now_ns < job->last_now_ns) {
+        out->seq = job->seq;
+        out->job_id = job->job_id;
+        out->thread_id = t->thread_id;
+        out->now_ns = now_ns;
+        out->proof_digest = job->proof_digest;
+        out->boosts_in_window = job->boosts_in_window;
+        out->boost_quota = job->boost_quota;
+        out->sched_class = job->sched_class;
+        out->reason = KIRA_GM_ADMIT_REASON_CLOCK_REGR;
+        out->lsm_guard_i8 = job->lsm_guard_i8;
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    if (job->has_clock == 0u) {
+        job->window_start_ns = now_ns;
+        job->has_clock = 1u;
+    } else if (now_ns >= job->window_start_ns &&
+               (now_ns - job->window_start_ns) >= job->window_ns) {
+        job->window_start_ns = now_ns;
+        job->boosts_in_window = 0u;
+    }
+
+    uint8_t class_cap = k_class_boost_cap[job->sched_class];
+    uint8_t granted = 0u;
+    uint8_t admitted = 0u;
+    uint8_t reason = KIRA_GM_ADMIT_REASON_OK;
+
+    int8_t eff_lsm = job->lsm_guard_i8;
+    if (t->starve_risk_i8 > eff_lsm) {
+        eff_lsm = t->starve_risk_i8;
+    }
+
+    if (eff_lsm < 0 || eff_lsm >= 127) {
+        reason = KIRA_GM_ADMIT_REASON_LSM_GUARD;
+    } else if (class_cap == 0u ||
+               (job->peer_starve_limit > 0u &&
+                job->peer_waiting_count > job->peer_starve_limit)) {
+        reason = KIRA_GM_ADMIT_REASON_STARVATION;
+    } else if (job->has_boosted != 0u && job->cooldown_ns > 0ULL &&
+               (now_ns - job->last_boost_ns) < job->cooldown_ns) {
+        reason = KIRA_GM_ADMIT_REASON_COOLDOWN;
+    } else if (t->has_boosted != 0u && t->cooldown_ns > 0ULL &&
+               now_ns >= t->last_boost_ns &&
+               (now_ns - t->last_boost_ns) < t->cooldown_ns) {
+        reason = KIRA_GM_ADMIT_REASON_COOLDOWN;
+    } else if (job->boosts_in_window >= job->boost_quota) {
+        reason = KIRA_GM_ADMIT_REASON_CLASS_QUOTA;
+    } else {
+        uint8_t req = t->requested_boost;
+        if (req > class_cap) {
+            req = class_cap;
+        }
+        if (req > KIRA_GM_BOOST_CEIL) {
+            req = KIRA_GM_BOOST_CEIL;
+        }
+        if (req == 0u) {
+            reason = KIRA_GM_ADMIT_REASON_STARVATION;
+        } else {
+            admitted = 1u;
+            granted = req;
+            job->boosts_in_window += 1u;
+            job->last_boost_ns = now_ns;
+            job->has_boosted = 1u;
+        }
+    }
+
+    uint64_t next_seq = job->seq + 1ULL;
+    uint64_t h = (job->seq == 0ULL && job->proof_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : job->proof_digest;
+    h = kira_gm_fnv1a64_u64(h, next_seq);
+    h = kira_gm_fnv1a64_u64(h, job->job_id);
+    h = kira_gm_fnv1a64_u64(h, t->thread_id);
+    h = kira_gm_fnv1a64_u64(h, now_ns);
+    h = kira_gm_fnv1a64_u32(h, job->boosts_in_window);
+    h = kira_gm_fnv1a64_u32(h, job->boost_quota);
+    h = kira_gm_fnv1a64_byte(h, job->sched_class);
+    h = kira_gm_fnv1a64_byte(h, granted);
+    h = kira_gm_fnv1a64_byte(h, admitted);
+    h = kira_gm_fnv1a64_byte(h, reason);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)eff_lsm);
+
+    job->last_now_ns = now_ns;
+    job->seq = next_seq;
+    job->proof_digest = h;
+
+    out->seq = next_seq;
+    out->job_id = job->job_id;
+    out->thread_id = t->thread_id;
+    out->now_ns = now_ns;
+    out->proof_digest = h;
+    out->boosts_in_window = job->boosts_in_window;
+    out->boost_quota = job->boost_quota;
+    out->sched_class = job->sched_class;
+    out->granted_boost = granted;
+    out->admitted = admitted;
+    out->reason = reason;
+    out->lsm_guard_i8 = eff_lsm;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -4448,6 +4651,92 @@ int main(void) {
         GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 87000, 3000ULL, false) == KIRA_GM_OK);
         GM_ST_ASSERT(th.sensor_fault == 0u && th.tripped == 0u &&
                      th.uclamp_max == KIRA_GM_THYST_UCLAMP_FLOOR + KIRA_GM_THYST_SLEW_STEP);
+    }
+
+    /* 14. Job-class boost admission gate, cooldowns, quota & proof */
+    {
+        KiraGmJob job = {
+            .job_id = 77ULL,
+            .window_ns = 10000000ULL,
+            .cooldown_ns = 2000000ULL,
+            .boost_quota = 2u,
+            .peer_waiting_count = 1u,
+            .peer_starve_limit = 4u,
+            .sched_class = 5u, /* cap = 5 */
+            .lsm_guard_i8 = 10
+        };
+        KiraGmThread thr = {
+            .thread_id = 901ULL,
+            .cooldown_ns = 3000000ULL,
+            .base_prio = 8u,
+            .cur_prio = 8u,
+            .requested_boost = 12u,
+            .is_interactive = 1u,
+            .starve_risk_i8 = 8
+        };
+        KiraGmProof pf;
+
+        /* Fail-closed argument validation */
+        GM_ST_ASSERT(kira_gm_admit_boost(NULL, &thr, 1000ULL, &pf) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, NULL, 1000ULL, &pf) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 1000ULL, NULL) == KIRA_GM_ERR_INVALID);
+        job.sched_class = KIRA_GM_SCHED_CLASS_MAX + 1u;
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 1000ULL, &pf) == KIRA_GM_ERR_INVALID &&
+                     pf.reason == KIRA_GM_ADMIT_REASON_INVALID);
+        job.sched_class = 5u;
+
+        /* First admission succeeds and clamps boost to sched_class 5 cap (5) */
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 1000000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 1u && pf.granted_boost == 5u &&
+                     pf.reason == KIRA_GM_ADMIT_REASON_OK &&
+                     pf.boosts_in_window == 1u && pf.seq == 1ULL &&
+                     pf.proof_digest != 0ULL);
+
+        /* Non-monotonic clock rejected */
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 999999ULL, &pf) == KIRA_GM_ERR_INVALID &&
+                     pf.reason == KIRA_GM_ADMIT_REASON_CLOCK_REGR);
+
+        /* Job cooldown blocks boost within 2 ms */
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 2500000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 0u && pf.granted_boost == 0u &&
+                     pf.reason == KIRA_GM_ADMIT_REASON_COOLDOWN);
+
+        /* Thread cooldown blocks boost within 3 ms */
+        thr.has_boosted = 1u;
+        thr.last_boost_ns = 1000000ULL;
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 3500000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 0u && pf.reason == KIRA_GM_ADMIT_REASON_COOLDOWN);
+
+        /* Second admission succeeds once both cooldowns expire */
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 4500000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 1u && pf.granted_boost == 5u &&
+                     pf.boosts_in_window == 2u);
+
+        /* Quota exhausted (2/2) denies boost inside same window */
+        thr.last_boost_ns = 4500000ULL;
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 8000000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 0u && pf.reason == KIRA_GM_ADMIT_REASON_CLASS_QUOTA);
+
+        /* Window rollover resets quota and admits boost again */
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 11500000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 1u && pf.boosts_in_window == 1u);
+
+        /* Starvation denial when waiting peers exceed peer_starve_limit */
+        job.peer_waiting_count = 5u;
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 16000000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 0u && pf.reason == KIRA_GM_ADMIT_REASON_STARVATION);
+        job.peer_waiting_count = 1u;
+
+        /* Class 0 denies boosts deterministically to prevent starvation */
+        job.sched_class = 0u;
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 20000000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 0u && pf.reason == KIRA_GM_ADMIT_REASON_STARVATION);
+        job.sched_class = 5u;
+
+        /* INT8 LSM guard fail-closed at 127 */
+        thr.starve_risk_i8 = 127;
+        GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 25000000ULL, &pf) == KIRA_GM_OK);
+        GM_ST_ASSERT(pf.admitted == 0u && pf.reason == KIRA_GM_ADMIT_REASON_LSM_GUARD);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",

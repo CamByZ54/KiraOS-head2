@@ -5784,6 +5784,361 @@ int kira_shimdb_layer3_selftest(void) {
     return 0;
 }
 
+#ifndef KIRA_SHIMDB_MATCH_OK
+#define KIRA_SHIMDB_MATCH_OK             0
+#define KIRA_SHIMDB_MATCH_ERR_ARG      (-1)
+#define KIRA_SHIMDB_MATCH_ERR_BOUNDS   (-2)
+#define KIRA_SHIMDB_MATCH_ERR_FORMAT   (-3)
+#define KIRA_SHIMDB_MATCH_ERR_NOTFOUND (-4)
+#define KIRA_SHIMDB_MATCH_ERR_POLICY   (-5)
+#endif
+
+typedef struct kira_tag {
+    uint16_t tag;
+    uint16_t tag_type;
+    uint32_t reserved;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t key64;
+} kira_tag_t;
+
+typedef struct kira_match_proof {
+    uint64_t key64;
+    uint64_t slice_offset;
+    uint64_t slice_size;
+    uint64_t steps_used;
+    uint32_t tags_scanned;
+    uint32_t crc32c;
+    int32_t  status;
+    int8_t   anomaly_i8;
+    uint8_t  matched;
+    uint8_t  reserved[2];
+} kira_match_proof_t;
+
+_Static_assert(sizeof(kira_tag_t) == 32u,
+               "kira_tag_t must be exactly 32 B");
+_Static_assert(sizeof(kira_match_proof_t) == 48u,
+               "kira_match_proof_t must be exactly 48 B");
+
+/*
+ * Contract: sdb_slice_checked_u64
+ *   requires:   none.
+ *   ensures:    returns true iff [off, off + sz) lies inside [0, arena_len]
+ *               using overflow-safe 64-bit arithmetic (replaces 32-bit
+ *               dwOffset + dwSize wrap risk); writes *end_out = off + sz on
+ *               true when end_out != NULL.
+ *   terminates: O(1) unconditional.
+ *   effects:    writes *end_out only on success.
+ */
+static inline bool sdb_slice_checked_u64(uint64_t arena_len, uint64_t off,
+                                         uint64_t sz, uint64_t *end_out) {
+    if (sz > arena_len || off > arena_len - sz) {
+        return false;
+    }
+    if (end_out) {
+        *end_out = off + sz;
+    }
+    return true;
+}
+
+/*
+ * Contract: sdb_wildcard_match_iter
+ *   requires:   pat != NULL when pat_len > 0; text != NULL when text_len > 0.
+ *   ensures:    case-insensitive ASCII wildcard matcher supporting '*' and '?'
+ *               using zero recursion and O(1) stack space in O(n * m) worst-case
+ *               time; writes total loop iterations into *steps_out if non-NULL.
+ *   terminates: bounded by text_len * (pat_len + 1) + pat_len iterations.
+ *   effects:    writes *steps_out only (zero heap, zero BSS, 0-float).
+ */
+static bool sdb_wildcard_match_iter(const char *pat, size_t pat_len,
+                                    const char *text, size_t text_len,
+                                    uint64_t *steps_out) {
+    size_t pi = 0u;
+    size_t ti = 0u;
+    size_t star_pi = pat_len;
+    size_t star_ti = 0u;
+    uint64_t steps = 0ULL;
+
+    while (ti < text_len) {
+        steps++;
+        if (pi < pat_len && pat[pi] == '*') {
+            star_pi = pi;
+            star_ti = ti;
+            pi++;
+        } else if (pi < pat_len &&
+                   (pat[pi] == '?' ||
+                    ascii_lower(pat[pi]) == ascii_lower(text[ti]))) {
+            pi++;
+            ti++;
+        } else if (star_pi < pat_len) {
+            pi = star_pi + 1u;
+            star_ti++;
+            ti = star_ti;
+        } else {
+            if (steps_out) {
+                *steps_out = steps;
+            }
+            return false;
+        }
+    }
+    while (pi < pat_len && pat[pi] == '*') {
+        steps++;
+        pi++;
+    }
+    if (steps_out) {
+        *steps_out = steps;
+    }
+    return (pi == pat_len);
+}
+
+/*
+ * Contract: sdb_decode_tag_ascii_bounded
+ *   requires:   arena != NULL, out_buf != NULL, out_cap > 1.
+ *   ensures:    decodes a TAG_TYPE_STRING payload (UTF-16LE ASCII when even
+ *               length with zero high bytes, else raw ASCII) into NUL-terminated
+ *               out_buf; rejects embedded NUL or control bytes.
+ *   terminates: bounded by min(payload_sz, out_cap - 1).
+ *   effects:    writes out_buf[0..*out_len] only.
+ */
+static bool sdb_decode_tag_ascii_bounded(const uint8_t *arena, size_t len,
+                                         uint64_t payload_off,
+                                         uint64_t payload_sz,
+                                         char *out_buf, size_t out_cap,
+                                         size_t *out_len) {
+    if (!arena || !out_buf || out_cap < 2u || !out_len) {
+        return false;
+    }
+    out_buf[0] = '\0';
+    *out_len = 0u;
+    uint64_t end64 = 0ULL;
+    if (payload_sz == 0ULL ||
+        !sdb_slice_checked_u64((uint64_t)len, payload_off, payload_sz, &end64)) {
+        return false;
+    }
+
+    const uint8_t *p = arena + (size_t)payload_off;
+    size_t sz = (size_t)payload_sz;
+    bool is_utf16le = (sz >= 2u && (sz & 1u) == 0u && p[1] == 0u);
+    size_t n = 0u;
+
+    if (is_utf16le) {
+        size_t chars = sz / 2u;
+        for (size_t i = 0u; i < chars; i++) {
+            uint8_t lo = p[i * 2u];
+            uint8_t hi = p[i * 2u + 1u];
+            if (lo == 0u && hi == 0u && i + 1u == chars) {
+                break;
+            }
+            if (hi != 0u || lo == 0u || lo > 0x7Fu || is_ascii_ctrl((char)lo)) {
+                out_buf[0] = '\0';
+                return false;
+            }
+            if (n + 1u >= out_cap) {
+                out_buf[0] = '\0';
+                return false;
+            }
+            out_buf[n++] = (char)lo;
+        }
+    } else {
+        for (size_t i = 0u; i < sz; i++) {
+            uint8_t ch = p[i];
+            if (ch == 0u && i + 1u == sz) {
+                break;
+            }
+            if (ch == 0u || ch > 0x7Fu || is_ascii_ctrl((char)ch)) {
+                out_buf[0] = '\0';
+                return false;
+            }
+            if (n + 1u >= out_cap) {
+                out_buf[0] = '\0';
+                return false;
+            }
+            out_buf[n++] = (char)ch;
+        }
+    }
+
+    if (n == 0u) {
+        out_buf[0] = '\0';
+        return false;
+    }
+    out_buf[n] = '\0';
+    *out_len = n;
+    return true;
+}
+
+/*
+ * Contract: kira_shimdb_match
+ *   requires:   arena, pat, out, proof may be NULL (fail-closed with explicit
+ *               error code and proof populated when proof != NULL).
+ *   ensures:    iteratively scans an SDB arena (raw tag stream or 12-byte sdbf
+ *               header, no 4 MiB cap) using overflow-safe 64-bit slice checks
+ *               and an iterative O(n * m) wildcard matcher (zero recursion,
+ *               constant stack). Matches TAG_TYPE_STRING entries whose decoded
+ *               text matches `pat` (case-insensitive '*' / '?') and whose
+ *               64-bit FNV-1a lower key equals `key` (or any key when key == 0).
+ *               Writes *out and *proof on success; returns explicit negative
+ *               KIRA_SHIMDB_MATCH_ERR_* code with *proof status on failure.
+ *   terminates: bounded by KIRA_SDB_MAX_TAG_NODES and iterative matcher bound.
+ *   effects:    writes *out and *proof only; zero heap, zero BSS, 0-float.
+ */
+int kira_shimdb_match(const uint8_t *arena, size_t len, uint64_t key,
+                      const char *pat, kira_tag_t *out,
+                      kira_match_proof_t *proof) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (proof) {
+        memset(proof, 0, sizeof(*proof));
+        proof->key64 = key;
+        proof->anomaly_i8 = 127;
+        proof->status = KIRA_SHIMDB_MATCH_ERR_ARG;
+    }
+    if (!arena || len == 0u || !pat || !out || !proof ||
+        !kira_huge_truss_range_valid(arena, len)) {
+        return KIRA_SHIMDB_MATCH_ERR_ARG;
+    }
+
+    size_t pat_len = bounded_strnlen(pat, KIRA_SHIMDB_MAX_BASENAME_LEN);
+    if (pat_len == 0u || pat_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+        return KIRA_SHIMDB_MATCH_ERR_ARG;
+    }
+    for (size_t i = 0u; i < pat_len; i++) {
+        if (is_ascii_ctrl(pat[i])) {
+            return KIRA_SHIMDB_MATCH_ERR_ARG;
+        }
+    }
+
+    uint64_t arena_len64 = (uint64_t)len;
+    uint64_t start_off = 0ULL;
+    if (len >= 12u && arena[8] == 's' && arena[9] == 'd' &&
+        arena[10] == 'b' && arena[11] == 'f') {
+        int8_t anom = sdb_native_anomaly_score_i8(arena, len);
+        proof->anomaly_i8 = anom;
+        if (anom >= 64) {
+            proof->status = KIRA_SHIMDB_MATCH_ERR_POLICY;
+            return KIRA_SHIMDB_MATCH_ERR_POLICY;
+        }
+        start_off = 12ULL;
+    } else {
+        proof->anomaly_i8 = 0;
+    }
+
+    uint64_t limit_stack[KIRA_SDB_MAX_TAG_DEPTH];
+    uint64_t pos_stack[KIRA_SDB_MAX_TAG_DEPTH];
+    size_t depth = 0u;
+    pos_stack[0] = start_off;
+    limit_stack[0] = arena_len64;
+
+    uint32_t tags_scanned = 0u;
+    uint64_t total_steps = 0ULL;
+    char text_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
+
+    while (true) {
+        while (pos_stack[depth] >= limit_stack[depth]) {
+            if (depth == 0u) {
+                proof->tags_scanned = tags_scanned;
+                proof->steps_used = total_steps;
+                proof->status = KIRA_SHIMDB_MATCH_ERR_NOTFOUND;
+                return KIRA_SHIMDB_MATCH_ERR_NOTFOUND;
+            }
+            depth--;
+        }
+
+        uint64_t cur_pos = pos_stack[depth];
+        uint64_t cur_lim = limit_stack[depth];
+        if (tags_scanned >= KIRA_SDB_MAX_TAG_NODES) {
+            proof->slice_offset = cur_pos;
+            proof->tags_scanned = tags_scanned;
+            proof->steps_used = total_steps;
+            proof->anomaly_i8 = 127;
+            proof->status = KIRA_SHIMDB_MATCH_ERR_BOUNDS;
+            return KIRA_SHIMDB_MATCH_ERR_BOUNDS;
+        }
+
+        uint16_t tag = 0u;
+        size_t pay_off = 0u;
+        size_t next_off = 0u;
+        if (!sdb_next_tag(arena, (size_t)cur_pos, (size_t)cur_lim,
+                          &tag, &pay_off, &next_off)) {
+            proof->slice_offset = cur_pos;
+            proof->slice_size = (cur_lim > cur_pos) ? (cur_lim - cur_pos) : 0ULL;
+            proof->tags_scanned = tags_scanned;
+            proof->steps_used = total_steps;
+            proof->anomaly_i8 = 127;
+            proof->status = KIRA_SHIMDB_MATCH_ERR_FORMAT;
+            return KIRA_SHIMDB_MATCH_ERR_FORMAT;
+        }
+
+        uint64_t pay_off64 = (uint64_t)pay_off;
+        uint64_t next_off64 = (uint64_t)next_off;
+        uint64_t pay_sz64 = next_off64 - pay_off64;
+        uint64_t end_check = 0ULL;
+        if (!sdb_slice_checked_u64(arena_len64, pay_off64, pay_sz64, &end_check) ||
+            end_check > cur_lim) {
+            proof->slice_offset = pay_off64;
+            proof->slice_size = pay_sz64;
+            proof->tags_scanned = tags_scanned;
+            proof->steps_used = total_steps;
+            proof->anomaly_i8 = 127;
+            proof->status = KIRA_SHIMDB_MATCH_ERR_BOUNDS;
+            return KIRA_SHIMDB_MATCH_ERR_BOUNDS;
+        }
+
+        tags_scanned++;
+        pos_stack[depth] = next_off64;
+        uint16_t ttype = (uint16_t)(tag & KIRA_SDB_TAG_TYPE_MASK);
+
+        if (ttype == KIRA_SDB_TAG_TYPE_LIST && pay_sz64 > 0ULL) {
+            if (depth + 1u >= KIRA_SDB_MAX_TAG_DEPTH) {
+                proof->slice_offset = cur_pos;
+                proof->slice_size = next_off64 - cur_pos;
+                proof->tags_scanned = tags_scanned;
+                proof->steps_used = total_steps;
+                proof->anomaly_i8 = 127;
+                proof->status = KIRA_SHIMDB_MATCH_ERR_BOUNDS;
+                return KIRA_SHIMDB_MATCH_ERR_BOUNDS;
+            }
+            depth++;
+            pos_stack[depth] = pay_off64;
+            limit_stack[depth] = end_check;
+            continue;
+        }
+
+        if (ttype == KIRA_SDB_TAG_TYPE_STRING) {
+            size_t text_len = 0u;
+            if (!sdb_decode_tag_ascii_bounded(arena, len, pay_off64, pay_sz64,
+                                              text_buf, sizeof(text_buf),
+                                              &text_len)) {
+                continue;
+            }
+            uint64_t cand_key = sdb_fnv1a64_lower_key(text_buf, text_len);
+            uint64_t match_steps = 0ULL;
+            bool wild_ok = sdb_wildcard_match_iter(pat, pat_len, text_buf,
+                                                   text_len, &match_steps);
+            total_steps += match_steps;
+            if (wild_ok && (key == 0ULL || cand_key == key)) {
+                out->tag = tag;
+                out->tag_type = ttype;
+                out->reserved = 0u;
+                out->offset = cur_pos;
+                out->size = next_off64 - cur_pos;
+                out->key64 = cand_key;
+
+                proof->key64 = cand_key;
+                proof->slice_offset = cur_pos;
+                proof->slice_size = next_off64 - cur_pos;
+                proof->steps_used = total_steps;
+                proof->tags_scanned = tags_scanned;
+                proof->crc32c = crc32c_bytes(arena + (size_t)cur_pos,
+                                             (size_t)(next_off64 - cur_pos));
+                proof->status = KIRA_SHIMDB_MATCH_OK;
+                proof->matched = 1u;
+                return KIRA_SHIMDB_MATCH_OK;
+            }
+        }
+    }
+}
+
 /*
  * Contract: kira_shimdb_selftest
  *   requires:   none.
@@ -6235,6 +6590,78 @@ int kira_shimdb_selftest(void) {
         kira_huge_free(&huge_sdb);
         if (huge_anom != 0 || null_anom != 127) {
             return -35;
+        }
+    }
+
+    /* Study 161 Lane 7: checked 64-bit slices, iterative matcher, kira_shimdb_match. */
+    {
+        uint64_t end64 = 0ULL;
+        if (sdb_slice_checked_u64(100ULL, UINT64_MAX - 4ULL, 16ULL, &end64) ||
+            sdb_slice_checked_u64(100ULL, 96ULL, 5ULL, &end64) ||
+            !sdb_slice_checked_u64(100ULL, 95ULL, 5ULL, &end64) ||
+            end64 != 100ULL) {
+            return -36;
+        }
+
+        uint64_t steps = 0ULL;
+        if (!sdb_wildcard_match_iter("G*5.e?e", 7u, "gta5.exe", 8u, &steps) ||
+            sdb_wildcard_match_iter("G*5.dll", 7u, "gta5.exe", 8u, &steps) ||
+            steps == 0ULL) {
+            return -37;
+        }
+        /* Adversarial repeated '*' pattern stays strictly bounded O(n * m). */
+        const char *adv_pat = "a*a*a*a*a*a*a*a*b";
+        const char *adv_txt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        if (sdb_wildcard_match_iter(adv_pat, 17u, adv_txt, 30u, &steps) ||
+            steps > (30ULL * 18ULL + 17ULL)) {
+            return -38;
+        }
+
+        /* Minimal SDB with 12-byte sdbf header + TAG_STRINGTABLE + TAG_STRINGTABLE_ITEM ("gta5.exe"). */
+        uint8_t sdb_match_buf[40];
+        memset(sdb_match_buf, 0, sizeof(sdb_match_buf));
+        sdb_match_buf[0] = 2u;
+        sdb_match_buf[8] = 's'; sdb_match_buf[9] = 'd';
+        sdb_match_buf[10] = 'b'; sdb_match_buf[11] = 'f';
+        /* TAG_STRINGTABLE @12, len = 22 (pay @18..40) */
+        sdb_match_buf[12] = 0x01u; sdb_match_buf[13] = 0x78u;
+        sdb_match_buf[14] = 22u;
+        /* TAG_STRINGTABLE_ITEM @18, len = 16 (UTF-16LE "gta5.exe") */
+        sdb_match_buf[18] = 0x01u; sdb_match_buf[19] = 0x88u;
+        sdb_match_buf[20] = 16u;
+        const char *target_name = "gta5.exe";
+        for (size_t i = 0u; i < 8u; i++) {
+            sdb_match_buf[24u + i * 2u] = (uint8_t)target_name[i];
+        }
+
+        uint64_t expected_key = sdb_fnv1a64_lower_key(target_name, 8u);
+        kira_tag_t out_tag;
+        kira_match_proof_t pf;
+        if (kira_shimdb_match(sdb_match_buf, sizeof(sdb_match_buf), 0ULL,
+                              "GTA*.EXE", &out_tag, &pf) != KIRA_SHIMDB_MATCH_OK ||
+            out_tag.tag != KIRA_SDB_TAG_STRINGTABLE_ITEM ||
+            out_tag.offset != 18ULL || out_tag.size != 22ULL ||
+            out_tag.key64 != expected_key ||
+            pf.matched != 1u || pf.status != KIRA_SHIMDB_MATCH_OK ||
+            pf.crc32c == 0u || pf.anomaly_i8 != 0) {
+            return -39;
+        }
+        /* Exact key match succeeds; mismatched key returns NOTFOUND. */
+        if (kira_shimdb_match(sdb_match_buf, sizeof(sdb_match_buf), expected_key,
+                              "g?a5.*", &out_tag, &pf) != KIRA_SHIMDB_MATCH_OK ||
+            kira_shimdb_match(sdb_match_buf, sizeof(sdb_match_buf), expected_key ^ 1ULL,
+                              "g?a5.*", &out_tag, &pf) != KIRA_SHIMDB_MATCH_ERR_NOTFOUND ||
+            pf.matched != 0u) {
+            return -40;
+        }
+        /* NULL arg and truncated tag fail closed with explicit error codes. */
+        if (kira_shimdb_match(NULL, sizeof(sdb_match_buf), 0ULL,
+                              "*.exe", &out_tag, &pf) != KIRA_SHIMDB_MATCH_ERR_ARG ||
+            pf.status != KIRA_SHIMDB_MATCH_ERR_ARG ||
+            kira_shimdb_match(sdb_match_buf, 22u, 0ULL,
+                              "*.exe", &out_tag, &pf) != KIRA_SHIMDB_MATCH_ERR_FORMAT ||
+            pf.status != KIRA_SHIMDB_MATCH_ERR_FORMAT) {
+            return -41;
         }
     }
 

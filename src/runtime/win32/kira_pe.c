@@ -4193,11 +4193,6 @@ int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
 #if defined(__linux__) && defined(MADV_SEQUENTIAL)
     (void)madvise(mapped, len, MADV_SEQUENTIAL);
 #endif
-#ifdef MADV_HUGEPAGE
-    if (len >= (2ULL * 1024ULL * 1024ULL)) {
-        (void)madvise(mapped, len, MADV_HUGEPAGE);
-    }
-#endif
     (void)kira_huge_advise_region(mapped, len);
     int rc = kira_pe_parse((const uint8_t *)mapped, len, out);
     (void)munmap(mapped, len);
@@ -5218,11 +5213,6 @@ static int kira_pe_stream_map_file(const char *path,
 
 #if defined(__linux__) && defined(MADV_SEQUENTIAL)
     (void)madvise(mapped, file_len, MADV_SEQUENTIAL);
-#endif
-#ifdef MADV_HUGEPAGE
-    if (file_len >= (2ULL * 1024ULL * 1024ULL)) {
-        (void)madvise(mapped, file_len, MADV_HUGEPAGE);
-    }
 #endif
     (void)kira_huge_advise_region(mapped, file_len);
 
@@ -6573,6 +6563,275 @@ static int kira_pe_commit_rt_proof(const kira_pe_info_t *info,
     out_proof->crc32_digest       = ~crc;
     out_proof->fnv1a_chain_digest = h;
     return KIRA_PE_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Streaming PE relocation applier with SHA-256 proof                         */
+/* -------------------------------------------------------------------------- */
+
+#define KIRA_PE_RELOC_ENTRY_SZ    8U
+#define KIRA_PE_RELOC_CHUNK_BYTES (16U * 1024U)
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bit_len;
+    uint8_t  buf[64];
+    size_t   buf_len;
+} kira_pe_sha256_ctx_t;
+
+static uint32_t kira_pe_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void kira_pe_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+        0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+        0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+        0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+        0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+        0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+    };
+    uint32_t w[64];
+    for (size_t i = 0U; i < 16U; i++) {
+        w[i] = ((uint32_t)blk[i * 4U] << 24) |
+               ((uint32_t)blk[i * 4U + 1U] << 16) |
+               ((uint32_t)blk[i * 4U + 2U] << 8) |
+               ((uint32_t)blk[i * 4U + 3U]);
+    }
+    for (size_t i = 16U; i < 64U; i++) {
+        uint32_t s0 = kira_pe_rotr32(w[i - 15U], 7U) ^ kira_pe_rotr32(w[i - 15U], 18U) ^ (w[i - 15U] >> 3U);
+        uint32_t s1 = kira_pe_rotr32(w[i - 2U], 17U) ^ kira_pe_rotr32(w[i - 2U], 19U) ^ (w[i - 2U] >> 10U);
+        w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+    }
+
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    for (size_t i = 0U; i < 64U; i++) {
+        uint32_t S1 = kira_pe_rotr32(e, 6U) ^ kira_pe_rotr32(e, 11U) ^ kira_pe_rotr32(e, 25U);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = kira_pe_rotr32(a, 2U) ^ kira_pe_rotr32(a, 13U) ^ kira_pe_rotr32(a, 22U);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static void kira_pe_sha256_init(kira_pe_sha256_ctx_t *ctx) {
+    ctx->state[0] = 0x6a09e667U;
+    ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U;
+    ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU;
+    ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU;
+    ctx->state[7] = 0x5be0cd19U;
+    ctx->bit_len = 0ULL;
+    ctx->buf_len = 0U;
+}
+
+static void kira_pe_sha256_update(kira_pe_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        ctx->buf[ctx->buf_len++] = data[i];
+        if (ctx->buf_len == 64U) {
+            kira_pe_sha256_transform(ctx->state, ctx->buf);
+            ctx->bit_len += 512ULL;
+            ctx->buf_len = 0U;
+        }
+    }
+}
+
+static void kira_pe_sha256_final(kira_pe_sha256_ctx_t *ctx, uint8_t out[32]) {
+    uint64_t total_bits = ctx->bit_len + (uint64_t)ctx->buf_len * 8ULL;
+    ctx->buf[ctx->buf_len++] = 0x80U;
+    if (ctx->buf_len > 56U) {
+        while (ctx->buf_len < 64U) {
+            ctx->buf[ctx->buf_len++] = 0U;
+        }
+        kira_pe_sha256_transform(ctx->state, ctx->buf);
+        ctx->buf_len = 0U;
+    }
+    while (ctx->buf_len < 56U) {
+        ctx->buf[ctx->buf_len++] = 0U;
+    }
+    for (size_t i = 0U; i < 8U; i++) {
+        ctx->buf[56U + i] = (uint8_t)((total_bits >> (56U - i * 8U)) & 0xFFU);
+    }
+    kira_pe_sha256_transform(ctx->state, ctx->buf);
+    for (size_t i = 0U; i < 8U; i++) {
+        out[i * 4U + 0U] = (uint8_t)((ctx->state[i] >> 24) & 0xFFU);
+        out[i * 4U + 1U] = (uint8_t)((ctx->state[i] >> 16) & 0xFFU);
+        out[i * 4U + 2U] = (uint8_t)((ctx->state[i] >> 8) & 0xFFU);
+        out[i * 4U + 3U] = (uint8_t)(ctx->state[i] & 0xFFU);
+    }
+}
+
+/*
+ * Contract: kira_pe_apply_reloc_stream
+ *   requires:   fp != NULL, img != NULL, img_sz > 0, proof_out != NULL.
+ *   ensures:    streams rloc_cnt 8-byte relocation records (target_rva, type_flags)
+ *               from fp starting at rloc_off using a 16 KiB heap buffer with
+ *               checked uint64_t arithmetic (no 4 MiB cap) and a 0-float INT8
+ *               relocation-density guard ([0..126] allow, 127 fail-closed).
+ *               Validates every entry before mutating img (zero partial commit),
+ *               emits a streaming FIPS 180-4 SHA-256 digest in proof_out, and
+ *               returns 0 on success or negative errno on failure.
+ *   terminates: two bounded passes of rloc_cnt entries in 16 KiB chunks.
+ *   effects:    seeks/reads fp, updates img on full validation, writes proof_out.
+ */
+int kira_pe_apply_reloc_stream(FILE *fp, uint8_t *img, size_t img_sz,
+                               uint64_t rloc_off, uint32_t rloc_cnt,
+                               uint64_t delta, uint8_t proof_out[32]) {
+    if (fp == NULL || img == NULL || img_sz == 0U || proof_out == NULL) {
+        return -EINVAL;
+    }
+
+    _Static_assert((uint64_t)UINT32_MAX <= UINT64_MAX / (uint64_t)KIRA_PE_RELOC_ENTRY_SZ,
+                   "reloc count * entry size must fit in uint64_t");
+    uint64_t total_bytes = (uint64_t)rloc_cnt * (uint64_t)KIRA_PE_RELOC_ENTRY_SZ;
+    if (rloc_off > UINT64_MAX - total_bytes) {
+        return -EOVERFLOW;
+    }
+    if (rloc_off > (uint64_t)INT64_MAX || total_bytes > (uint64_t)INT64_MAX) {
+        return -EOVERFLOW;
+    }
+
+    /* 0-float INT8 relocation-density guard: [0..126] pass, 127 fail-closed */
+    int8_t density_i8 = 0;
+    if (rloc_cnt > 0U) {
+        uint64_t max_entries = (uint64_t)img_sz / (uint64_t)KIRA_PE_RELOC_ENTRY_SZ;
+        if (max_entries == 0U || (uint64_t)rloc_cnt >= max_entries) {
+            density_i8 = 127;
+            return -E2BIG;
+        }
+        uint64_t scaled = ((uint64_t)rloc_cnt * 127ULL) / max_entries;
+        if (scaled >= 127ULL) {
+            density_i8 = 127;
+            return -E2BIG;
+        }
+        density_i8 = (int8_t)scaled;
+    }
+
+    /* Check file bounds before reading */
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        return -EIO;
+    }
+    off_t fsz_off = ftello(fp);
+    if (fsz_off < 0) {
+        return -EIO;
+    }
+    uint64_t file_sz = (uint64_t)fsz_off;
+    if (rloc_off + total_bytes > file_sz) {
+        return -ERANGE;
+    }
+
+    uint8_t *chunk = (uint8_t *)malloc(KIRA_PE_RELOC_CHUNK_BYTES);
+    if (chunk == NULL) {
+        return -ENOMEM;
+    }
+
+    kira_pe_sha256_ctx_t sha;
+    kira_pe_sha256_init(&sha);
+    static const uint8_t k_tag[8] = { 'K', 'P', 'E', 'R', 'L', 'O', 'C', '1' };
+    uint8_t meta[33];
+    wr_u64_le(meta, 0U, rloc_off);
+    wr_u32_le(meta, 8U, rloc_cnt);
+    wr_u64_le(meta, 12U, delta);
+    wr_u64_le(meta, 20U, (uint64_t)img_sz);
+    wr_u32_le(meta, 28U, (uint32_t)KIRA_PE_RELOC_ENTRY_SZ);
+    meta[32] = (uint8_t)density_i8;
+    kira_pe_sha256_update(&sha, k_tag, sizeof(k_tag));
+    kira_pe_sha256_update(&sha, meta, sizeof(meta));
+
+    /* Pass 1: validate every relocation entry and accumulate SHA-256 (no mutation) */
+    uint64_t remaining = (uint64_t)rloc_cnt;
+    uint64_t img_u64 = (uint64_t)img_sz;
+    if (remaining > 0U && fseeko(fp, (off_t)rloc_off, SEEK_SET) != 0) {
+        free(chunk);
+        return -EIO;
+    }
+    while (remaining > 0U) {
+        uint64_t max_chunk_ents = (uint64_t)(KIRA_PE_RELOC_CHUNK_BYTES / KIRA_PE_RELOC_ENTRY_SZ);
+        size_t batch = (size_t)((remaining < max_chunk_ents) ? remaining : max_chunk_ents);
+        size_t need = batch * (size_t)KIRA_PE_RELOC_ENTRY_SZ;
+        if (fread(chunk, 1U, need, fp) != need) {
+            free(chunk);
+            return -EIO;
+        }
+        kira_pe_sha256_update(&sha, chunk, need);
+
+        for (size_t i = 0U; i < batch; i++) {
+            size_t off = i * (size_t)KIRA_PE_RELOC_ENTRY_SZ;
+            uint64_t target_rva = (uint64_t)rd_u32_le(chunk, off + 0U);
+            uint32_t type_flags = rd_u32_le(chunk, off + 4U);
+            if (type_flags == 0U) {
+                continue;
+            } else if (type_flags == 3U) {
+                if (target_rva > img_u64 || (img_u64 - target_rva) < 4ULL) {
+                    free(chunk);
+                    return -ERANGE;
+                }
+            } else if (type_flags == 10U) {
+                if (target_rva > img_u64 || (img_u64 - target_rva) < 8ULL) {
+                    free(chunk);
+                    return -ERANGE;
+                }
+            } else {
+                free(chunk);
+                return -EINVAL;
+            }
+        }
+        remaining -= (uint64_t)batch;
+    }
+
+    /* Pass 2: apply validated relocations (guaranteed zero partial commit) */
+    remaining = (uint64_t)rloc_cnt;
+    if (remaining > 0U && fseeko(fp, (off_t)rloc_off, SEEK_SET) != 0) {
+        free(chunk);
+        return -EIO;
+    }
+    while (remaining > 0U) {
+        uint64_t max_chunk_ents = (uint64_t)(KIRA_PE_RELOC_CHUNK_BYTES / KIRA_PE_RELOC_ENTRY_SZ);
+        size_t batch = (size_t)((remaining < max_chunk_ents) ? remaining : max_chunk_ents);
+        size_t need = batch * (size_t)KIRA_PE_RELOC_ENTRY_SZ;
+        if (fread(chunk, 1U, need, fp) != need) {
+            free(chunk);
+            return -EIO;
+        }
+        for (size_t i = 0U; i < batch; i++) {
+            size_t off = i * (size_t)KIRA_PE_RELOC_ENTRY_SZ;
+            size_t target_rva = (size_t)rd_u32_le(chunk, off + 0U);
+            uint32_t type_flags = rd_u32_le(chunk, off + 4U);
+            if (type_flags == 3U) {
+                uint32_t cur = rd_u32_le(img, target_rva);
+                wr_u32_le(img, target_rva, cur + (uint32_t)delta);
+            } else if (type_flags == 10U) {
+                uint64_t cur = rd_u64_le(img, target_rva);
+                wr_u64_le(img, target_rva, cur + delta);
+            }
+        }
+        remaining -= (uint64_t)batch;
+    }
+
+    free(chunk);
+    kira_pe_sha256_final(&sha, proof_out);
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -7960,6 +8219,98 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         if (parse_load_config_directory(lc_buf, sizeof(lc_buf), &xfg_info) != KIRA_PE_OK ||
             xfg_info.guard_xfg_check_rva != 0x1010U) {
             return -91;
+        }
+    }
+
+    /* Streaming relocation applier checks: overflow, density guard, atomic rollback, SHA-256 proof */
+    {
+        FILE *rfp = tmpfile();
+        if (rfp == NULL) {
+            return -92;
+        }
+        uint8_t img_s[4096];
+        memset(img_s, 0, sizeof(img_s));
+        wr_u64_le(img_s, 0x100U, 0x140001000ULL);
+        wr_u32_le(img_s, 0x200U, 0x00402000U);
+
+        uint8_t recs[24];
+        /* Entry 0: DIR64 at 0x100 */
+        wr_u32_le(recs, 0U, 0x100U);
+        wr_u32_le(recs, 4U, 10U);
+        /* Entry 1: HIGHLOW at 0x200 */
+        wr_u32_le(recs, 8U, 0x200U);
+        wr_u32_le(recs, 12U, 3U);
+        /* Entry 2: ABSOLUTE padding */
+        wr_u32_le(recs, 16U, 0U);
+        wr_u32_le(recs, 20U, 0U);
+
+        if (fwrite(recs, 1U, sizeof(recs), rfp) != sizeof(recs) || fflush(rfp) != 0) {
+            fclose(rfp);
+            return -93;
+        }
+
+        uint8_t p1[32], p2[32];
+        memset(p1, 0, sizeof(p1));
+        memset(p2, 0, sizeof(p2));
+
+        /* Invalid args and offset overflow */
+        if (kira_pe_apply_reloc_stream(NULL, img_s, sizeof(img_s), 0U, 3U, 0x1000ULL, p1) >= 0 ||
+            kira_pe_apply_reloc_stream(rfp, img_s, sizeof(img_s), UINT64_MAX - 8ULL, 3U, 0x1000ULL, p1) >= 0) {
+            fclose(rfp);
+            return -94;
+        }
+
+        /* Density guard fail-closed (rloc_cnt > img_sz / 8 -> score 127) */
+        if (kira_pe_apply_reloc_stream(rfp, img_s, 16U, 0U, 3U, 0x1000ULL, p1) >= 0) {
+            fclose(rfp);
+            return -95;
+        }
+
+        /* Out-of-bounds entry must leave img_s completely untouched (no partial commit) */
+        uint8_t bad_recs[16];
+        wr_u32_le(bad_recs, 0U, 0x100U);
+        wr_u32_le(bad_recs, 4U, 10U);
+        wr_u32_le(bad_recs, 8U, 0xFFFU); /* DIR64 overflows 4096-byte image */
+        wr_u32_le(bad_recs, 12U, 10U);
+        FILE *bfp = tmpfile();
+        if (bfp == NULL || fwrite(bad_recs, 1U, sizeof(bad_recs), bfp) != sizeof(bad_recs) || fflush(bfp) != 0) {
+            if (bfp != NULL) {
+                fclose(bfp);
+            }
+            fclose(rfp);
+            return -96;
+        }
+        if (kira_pe_apply_reloc_stream(bfp, img_s, sizeof(img_s), 0U, 2U, 0x1000ULL, p1) >= 0 ||
+            rd_u64_le(img_s, 0x100U) != 0x140001000ULL) {
+            fclose(bfp);
+            fclose(rfp);
+            return -97;
+        }
+        fclose(bfp);
+
+        /* Valid apply + repeatable SHA-256 proof */
+        if (kira_pe_apply_reloc_stream(rfp, img_s, sizeof(img_s), 0U, 3U, 0x2000ULL, p1) != 0 ||
+            rd_u64_le(img_s, 0x100U) != 0x140003000ULL ||
+            rd_u32_le(img_s, 0x200U) != 0x00404000U) {
+            fclose(rfp);
+            return -98;
+        }
+        uint8_t img_s2[4096];
+        memset(img_s2, 0, sizeof(img_s2));
+        wr_u64_le(img_s2, 0x100U, 0x140001000ULL);
+        wr_u32_le(img_s2, 0x200U, 0x00402000U);
+        if (kira_pe_apply_reloc_stream(rfp, img_s2, sizeof(img_s2), 0U, 3U, 0x2000ULL, p2) != 0 ||
+            memcmp(p1, p2, sizeof(p1)) != 0) {
+            fclose(rfp);
+            return -99;
+        }
+        uint8_t nonzero = 0U;
+        for (size_t i = 0U; i < sizeof(p1); i++) {
+            nonzero |= p1[i];
+        }
+        fclose(rfp);
+        if (nonzero == 0U) {
+            return -100;
         }
     }
 

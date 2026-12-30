@@ -5222,6 +5222,155 @@ static bool kira_vkpipe_replay_fuzz_records(kira_vkpipe_slab_store_t *dst) {
 }
 
 /* --------------------------------------------------------------------------
+ * Relocation Stream & SHA-256 Integrity Verification (0-float INT8 LSM Gate)
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_VK_RELOC_BLOCK_HDR_SIZE 8u /* VirtualAddress(4) + SizeOfBlock(4) */
+
+typedef struct kira_reloc_proof {
+    uint8_t  img_sha256[KIRA_SHA256_DIGEST_SIZE];
+    uint8_t  reloc_sha256[KIRA_SHA256_DIGEST_SIZE];
+    uint64_t img_len;
+    uint64_t reloc_len;
+    uint64_t block_count;
+    uint64_t entry_count;
+    int8_t   lsm_score_i8;
+    uint8_t  verified;
+    uint8_t  reserved[6];
+} kira_reloc_proof_t;
+
+/*
+ * Contract: kira_vk_verify_reloc_stream
+ *   requires:   img != NULL && img_len > 0 && reloc != NULL &&
+ *               expected_sha256 != NULL && out_proof != NULL.
+ *   ensures:    never bypasses integrity checking on zero checksums; verifies
+ *               SizeOfBlock >= 8 and SizeOfBlock <= remaining before every
+ *               subtraction with 64-bit bounds checks and no artificial 4 MiB
+ *               cap; validates full SHA-256 of img against expected_sha256 in
+ *               constant time; enforces 0-float INT8 LSM guard with
+ *               lsm_threshold_i8 in [0..126] (127 or negative fails closed);
+ *               writes replayable kira_reloc_proof_t and returns 0 on pass or
+ *               a negative errno-style status on failure.
+ *   terminates: always, in O(img_len + reloc_len) steps.
+ *   effects:    writes *out_proof; zeroes *out_proof on failure.
+ */
+int kira_vk_verify_reloc_stream(const uint8_t *img,
+                                size_t img_len,
+                                const uint8_t *reloc,
+                                size_t reloc_len,
+                                const uint8_t expected_sha256[32],
+                                int8_t lsm_threshold_i8,
+                                kira_reloc_proof_t *out_proof) {
+    if (out_proof != NULL) {
+        memset(out_proof, 0, sizeof(*out_proof));
+        out_proof->lsm_score_i8 = 127;
+    }
+    if (img == NULL || img_len == 0u || reloc == NULL ||
+        expected_sha256 == NULL || out_proof == NULL) {
+        return -EINVAL;
+    }
+
+    /* Fail-closed 0-float INT8 LSM threshold check: valid domain is [0..126]. */
+    if (lsm_threshold_i8 < 0 || lsm_threshold_i8 >= 127) {
+        return -EPERM;
+    }
+
+    /* Always verify full SHA-256 against expected_sha256 (no zero-sum bypass). */
+    uint8_t img_digest[KIRA_SHA256_DIGEST_SIZE];
+    uint8_t reloc_digest[KIRA_SHA256_DIGEST_SIZE];
+    kira_vkpipe_blob_sha256(img, img_len, img_digest);
+    if (kira_ct_memcmp(img_digest, expected_sha256, KIRA_SHA256_DIGEST_SIZE) != 0) {
+        kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+        return -EBADMSG;
+    }
+
+    /* Parse relocation stream with strict underflow-safe block framing. */
+    size_t offset = 0u;
+    size_t remaining = reloc_len;
+    uint64_t block_count = 0u;
+    uint64_t entry_count = 0u;
+    uint64_t img_len64 = (uint64_t)img_len;
+
+    while (remaining > 0u) {
+        if (remaining < KIRA_VK_RELOC_BLOCK_HDR_SIZE) {
+            kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+            return -EBADMSG;
+        }
+        uint32_t page_rva = kira_vkpipe_read_le32(reloc + offset + 0u);
+        uint32_t size_of_block = kira_vkpipe_read_le32(reloc + offset + 4u);
+
+        if (size_of_block < KIRA_VK_RELOC_BLOCK_HDR_SIZE ||
+            (size_t)size_of_block > remaining) {
+            kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+            return -EBADMSG;
+        }
+        size_t payload_bytes = (size_t)size_of_block - KIRA_VK_RELOC_BLOCK_HDR_SIZE;
+        if ((payload_bytes & 1u) != 0u) {
+            kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+            return -EBADMSG;
+        }
+
+        size_t n_entries = payload_bytes / 2u;
+        const uint8_t *entries = reloc + offset + KIRA_VK_RELOC_BLOCK_HDR_SIZE;
+        for (size_t i = 0u; i < n_entries; ++i) {
+            uint16_t raw = (uint16_t)((uint16_t)entries[i * 2u] |
+                                      ((uint16_t)entries[i * 2u + 1u] << 8));
+            uint16_t rtype = (uint16_t)(raw >> 12);
+            uint16_t roff = (uint16_t)(raw & 0x0FFFu);
+            if (rtype != 0u) {
+                uint64_t rva64 = (uint64_t)page_rva;
+                uint64_t off64 = (uint64_t)roff;
+                if (rva64 > img_len64 || off64 >= (img_len64 - rva64)) {
+                    kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+                    return -ERANGE;
+                }
+                if (entry_count < UINT64_MAX) {
+                    entry_count += 1u;
+                } else {
+                    kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+                    return -EOVERFLOW;
+                }
+            }
+        }
+
+        if (block_count < UINT64_MAX) {
+            block_count += 1u;
+        } else {
+            kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+            return -EOVERFLOW;
+        }
+
+        remaining -= (size_t)size_of_block;
+        offset += (size_t)size_of_block;
+    }
+
+    /* 0-float INT8 Q7 relocation-density guard in [0..126]. */
+    uint64_t scaled = (entry_count <= (UINT64_MAX / 126u))
+                          ? ((entry_count * 126u) / img_len64)
+                          : 126u;
+    int8_t score_i8 = (scaled > 126u) ? (int8_t)126 : (int8_t)scaled;
+    if (score_i8 > lsm_threshold_i8) {
+        kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+        return -EPERM;
+    }
+
+    kira_vkpipe_blob_sha256(reloc, reloc_len, reloc_digest);
+    memcpy(out_proof->img_sha256, img_digest, KIRA_SHA256_DIGEST_SIZE);
+    memcpy(out_proof->reloc_sha256, reloc_digest, KIRA_SHA256_DIGEST_SIZE);
+    out_proof->img_len = img_len64;
+    out_proof->reloc_len = (uint64_t)reloc_len;
+    out_proof->block_count = block_count;
+    out_proof->entry_count = entry_count;
+    out_proof->lsm_score_i8 = score_i8;
+    out_proof->verified = 1u;
+    memset(out_proof->reserved, 0, sizeof(out_proof->reserved));
+
+    kira_vkpipe_wipe(img_digest, sizeof(img_digest));
+    kira_vkpipe_wipe(reloc_digest, sizeof(reloc_digest));
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
  * Built-in Layer-3 Selftest
  * -------------------------------------------------------------------------- */
 
@@ -5891,6 +6040,69 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         kira_vkpipe_wipe(persist_key, sizeof(persist_key));
         kira_vkpipe_wipe(wrong_key, sizeof(wrong_key));
         if (!v3_ok) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+
+    /* 10. Relocation stream verifier: SHA-256 (no zero-sum bypass),
+     *     underflow-safe block framing, OOB RVA rejection, and INT8 LSM gate. */
+    {
+        uint8_t img[64];
+        for (size_t i = 0u; i < sizeof(img); ++i) {
+            img[i] = (uint8_t)(0x3Cu + i);
+        }
+        uint8_t expected[KIRA_SHA256_DIGEST_SIZE];
+        uint8_t zero_sha[KIRA_SHA256_DIGEST_SIZE];
+        memset(zero_sha, 0, sizeof(zero_sha));
+        kira_vkpipe_blob_sha256(img, sizeof(img), expected);
+
+        /* Valid 12-byte block: VirtualAddress=0, SizeOfBlock=12, 1 DIR64 + 1 padding entry. */
+        uint8_t reloc_ok[12];
+        kira_vkpipe_write_le32(reloc_ok + 0u, 0u);
+        kira_vkpipe_write_le32(reloc_ok + 4u, 12u);
+        reloc_ok[8]  = 0x10u; /* type=10 (DIR64), off=0x10 */
+        reloc_ok[9]  = 0xA0u;
+        reloc_ok[10] = 0x00u; /* type=0 (ABSOLUTE padding) */
+        reloc_ok[11] = 0x00u;
+
+        /* Malformed blocks: SizeOfBlock < 8 and SizeOfBlock > remaining. */
+        uint8_t reloc_short_blk[8];
+        kira_vkpipe_write_le32(reloc_short_blk + 0u, 0u);
+        kira_vkpipe_write_le32(reloc_short_blk + 4u, 4u);
+
+        uint8_t reloc_over_blk[8];
+        kira_vkpipe_write_le32(reloc_over_blk + 0u, 0u);
+        kira_vkpipe_write_le32(reloc_over_blk + 4u, 16u);
+
+        /* Out-of-bounds RVA entry (page_rva=64 >= img_len=64). */
+        uint8_t reloc_oob[10];
+        kira_vkpipe_write_le32(reloc_oob + 0u, 64u);
+        kira_vkpipe_write_le32(reloc_oob + 4u, 10u);
+        reloc_oob[8] = 0x00u;
+        reloc_oob[9] = 0xA0u;
+
+        kira_reloc_proof_t pf;
+        bool reloc_pass =
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_ok, sizeof(reloc_ok),
+                                         expected, 64, &pf) == 0) &&
+            (pf.verified == 1u) && (pf.block_count == 1u) && (pf.entry_count == 1u) &&
+            (pf.lsm_score_i8 >= 0 && pf.lsm_score_i8 < 127) &&
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_ok, sizeof(reloc_ok),
+                                         zero_sha, 64, &pf) < 0) &&
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_short_blk, sizeof(reloc_short_blk),
+                                         expected, 64, &pf) < 0) &&
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_over_blk, sizeof(reloc_over_blk),
+                                         expected, 64, &pf) < 0) &&
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_oob, sizeof(reloc_oob),
+                                         expected, 64, &pf) < 0) &&
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_ok, sizeof(reloc_ok),
+                                         expected, 127, &pf) < 0) &&
+            (kira_vk_verify_reloc_stream(img, sizeof(img), reloc_ok, sizeof(reloc_ok),
+                                         expected, -1, &pf) < 0);
+
+        if (!reloc_pass) {
             kira_vkpipe_slab_destroy(&dst);
             kira_vkpipe_slab_destroy(&store);
             return KIRA_VKPIPE_ERR_CORRUPT_DATA;

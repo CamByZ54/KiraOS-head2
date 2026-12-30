@@ -3758,10 +3758,171 @@ int kira_binderbox_layer3_selftest(void) {
 }
 
 /*
+ * Contract: kira_binderbox_secure_connect_types
+ *   Peer identity, port contract, and append-only handshake proof types.
+ *   Sized well below 64 KiB for safe stack usage and zero global locking.
+ */
+#define KIRA_BBOX_SID_MAX_BYTES 64U
+#define KIRA_BBOX_PROOF_LOG_CAP 64U
+
+typedef struct kira_sid {
+    uint8_t  bytes[KIRA_BBOX_SID_MAX_BYTES];
+    uint32_t len;
+} kira_sid_t;
+
+typedef struct kira_port_contract {
+    uint64_t max_payload_bytes;
+    uint32_t max_handles;
+    uint32_t required_seals;
+    int8_t   lsm_threshold_i8;
+} kira_port_contract_t;
+
+typedef struct kira_port {
+    kira_sid_t peer_sid;
+    uint64_t   port_id;
+    uint64_t   payload_bytes;
+    uint32_t   handle_count;
+    uint32_t   active_seals;
+    int8_t     lsm_score_i8;
+    bool       connected;
+} kira_port_t;
+
+typedef struct kira_proof_entry {
+    uint64_t seq;
+    uint64_t port_id;
+    uint64_t payload_bytes;
+    uint32_t handle_count;
+    int32_t  status;
+    uint64_t digest;
+} kira_proof_entry_t;
+
+typedef struct kira_proof_log {
+    uint32_t           count;
+    uint32_t           overflowed;
+    uint64_t           last_digest;
+    kira_proof_entry_t entries[KIRA_BBOX_PROOF_LOG_CAP];
+} kira_proof_log_t;
+
+_Static_assert(sizeof(kira_proof_log_t) < 65536U,
+               "kira_proof_log_t must stay < 64 KiB");
+
+static uint64_t kira_bbox_fnv1a_u64(uint64_t hash, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0U; i < len; ++i) {
+        hash ^= (uint64_t)p[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static bool kira_bbox_ct_sid_equal(const kira_sid_t *a, const kira_sid_t *b) {
+    if (!a || !b) {
+        return false;
+    }
+    if (a->len == 0U || a->len > KIRA_BBOX_SID_MAX_BYTES ||
+        b->len == 0U || b->len > KIRA_BBOX_SID_MAX_BYTES) {
+        return false;
+    }
+    uint32_t diff = a->len ^ b->len;
+    for (size_t i = 0U; i < KIRA_BBOX_SID_MAX_BYTES; ++i) {
+        uint32_t in_a = (i < a->len) ? 1U : 0U;
+        uint32_t in_b = (i < b->len) ? 1U : 0U;
+        uint32_t ba = (uint32_t)a->bytes[i] & (0U - in_a);
+        uint32_t bb = (uint32_t)b->bytes[i] & (0U - in_b);
+        diff |= (ba ^ bb);
+    }
+    return diff == 0U;
+}
+
+static int kira_bbox_proof_append(kira_proof_log_t *proof,
+                                  const kira_port_t *port,
+                                  int32_t status) {
+    if (!proof || !port) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    uint64_t seq = (uint64_t)proof->count + (uint64_t)proof->overflowed + 1ULL;
+    uint64_t h = (proof->last_digest != 0ULL) ? proof->last_digest : 14695981039346656037ULL;
+    h = kira_bbox_fnv1a_u64(h, &seq, sizeof(seq));
+    h = kira_bbox_fnv1a_u64(h, &port->port_id, sizeof(port->port_id));
+    h = kira_bbox_fnv1a_u64(h, &port->payload_bytes, sizeof(port->payload_bytes));
+    h = kira_bbox_fnv1a_u64(h, &port->handle_count, sizeof(port->handle_count));
+    h = kira_bbox_fnv1a_u64(h, &status, sizeof(status));
+    if (port->peer_sid.len > 0U && port->peer_sid.len <= KIRA_BBOX_SID_MAX_BYTES) {
+        h = kira_bbox_fnv1a_u64(h, port->peer_sid.bytes, (size_t)port->peer_sid.len);
+    }
+
+    proof->last_digest = h;
+    if (proof->count >= KIRA_BBOX_PROOF_LOG_CAP) {
+        if (proof->overflowed < UINT32_MAX) {
+            proof->overflowed++;
+        }
+        return KIRA_BBOX_ERR_FULL;
+    }
+
+    kira_proof_entry_t *e = &proof->entries[proof->count];
+    e->seq = seq;
+    e->port_id = port->port_id;
+    e->payload_bytes = port->payload_bytes;
+    e->handle_count = port->handle_count;
+    e->status = status;
+    e->digest = h;
+    proof->count++;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_binderbox_secure_connect
+ *   requires:   port != NULL, expected_sid != NULL, c != NULL, proof != NULL.
+ *   ensures:    performs constant-time peer SID equality verification, enforces
+ *               contract payload/handle/seal bounds and 0-float INT8 LSM gate
+ *               (threshold and score < 127, fail-closed at 127), rejects mismatches
+ *               without setting port->connected, and appends an immutable event
+ *               record into proof. No artificial 4 MiB payload cap is applied.
+ *   terminates: O(KIRA_BBOX_SID_MAX_BYTES).
+ *   effects:    updates port->connected and appends to *proof (0 B .bss).
+ */
+int kira_binderbox_secure_connect(kira_port_t *port,
+                                  const kira_sid_t *expected_sid,
+                                  const kira_port_contract_t *c,
+                                  kira_proof_log_t *proof) {
+    if (!port || !expected_sid || !c || !proof) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+
+    port->connected = false;
+    int32_t rc = KIRA_BBOX_OK;
+
+    if (c->max_payload_bytes == 0ULL) {
+        rc = KIRA_BBOX_ERR_ARG;
+    } else if (c->lsm_threshold_i8 < 0 || c->lsm_threshold_i8 >= 127 ||
+               port->lsm_score_i8 < 0 || port->lsm_score_i8 > c->lsm_threshold_i8 ||
+               port->lsm_score_i8 >= 127) {
+        rc = KIRA_BBOX_ERR_ANOMALY;
+    } else if (!kira_bbox_ct_sid_equal(&port->peer_sid, expected_sid)) {
+        rc = KIRA_BBOX_ERR_PEER_CRED;
+    } else if (port->payload_bytes > c->max_payload_bytes) {
+        rc = KIRA_BBOX_ERR_PARCEL_LIMIT;
+    } else if (port->handle_count > c->max_handles) {
+        rc = KIRA_BBOX_ERR_FD_LIMIT;
+    } else if ((port->active_seals & c->required_seals) != c->required_seals) {
+        rc = KIRA_BBOX_ERR_SEAL;
+    }
+
+    int log_rc = kira_bbox_proof_append(proof, port, rc);
+    if (log_rc != KIRA_BBOX_OK) {
+        return log_rc;
+    }
+    if (rc == KIRA_BBOX_OK) {
+        port->connected = true;
+    }
+    return rc;
+}
+
+/*
  * Contract: kira_binderbox_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff all BinderBox alignment, confinement, transport,
- *               and extended sandbox selftests pass.
+ *               secure-connect contract, and extended sandbox selftests pass.
  *   terminates: O(1) bounded test vectors.
  *   effects:    temporary stack/heap/mmap allocations freed before return (0 B .bss).
  */
@@ -3812,6 +3973,60 @@ int kira_binderbox_selftest(void) {
 
     if (kira_binderbox_layer3_selftest() != 0) {
         return -8;
+    }
+
+    /* Secure connect: constant-time SID check, >4 MiB contract payload, fail-closed, append-only proof */
+    kira_sid_t expected_sid;
+    memset(&expected_sid, 0, sizeof(expected_sid));
+    const char sid_text[] = "S-1-5-21-1001";
+    expected_sid.len = (uint32_t)(sizeof(sid_text) - 1U);
+    memcpy(expected_sid.bytes, sid_text, expected_sid.len);
+
+    kira_port_contract_t contract;
+    memset(&contract, 0, sizeof(contract));
+    contract.max_payload_bytes = (uint64_t)16U * 1024U * 1024U;
+    contract.max_handles = 4U;
+    contract.required_seals = KIRA_BBOX_SEAL_WRITE;
+    contract.lsm_threshold_i8 = 96;
+
+    kira_proof_log_t proof_log;
+    memset(&proof_log, 0, sizeof(proof_log));
+
+    kira_port_t port;
+    memset(&port, 0, sizeof(port));
+    port.peer_sid = expected_sid;
+    port.port_id = 42ULL;
+    port.payload_bytes = (uint64_t)8U * 1024U * 1024U;
+    port.handle_count = 2U;
+    port.active_seals = KIRA_BBOX_SEAL_WRITE | KIRA_BBOX_SEAL_SHRINK;
+    port.lsm_score_i8 = 32;
+
+    if (kira_binderbox_secure_connect(&port, &expected_sid, &contract, &proof_log) != KIRA_BBOX_OK ||
+        !port.connected || proof_log.count != 1U || proof_log.entries[0].status != KIRA_BBOX_OK) {
+        return -9;
+    }
+
+    /* SID mismatch must fail closed and append proof entry */
+    kira_sid_t bad_sid = expected_sid;
+    bad_sid.bytes[bad_sid.len - 1U] ^= 1U;
+    if (kira_binderbox_secure_connect(&port, &bad_sid, &contract, &proof_log) != KIRA_BBOX_ERR_PEER_CRED ||
+        port.connected || proof_log.count != 2U ||
+        proof_log.entries[1].status != KIRA_BBOX_ERR_PEER_CRED ||
+        proof_log.entries[1].digest == proof_log.entries[0].digest) {
+        return -10;
+    }
+
+    /* Payload and handle bounds enforcement */
+    port.payload_bytes = contract.max_payload_bytes + 1ULL;
+    if (kira_binderbox_secure_connect(&port, &expected_sid, &contract, &proof_log) != KIRA_BBOX_ERR_PARCEL_LIMIT ||
+        port.connected || proof_log.count != 3U) {
+        return -11;
+    }
+    port.payload_bytes = 1024ULL;
+    port.handle_count = contract.max_handles + 1U;
+    if (kira_binderbox_secure_connect(&port, &expected_sid, &contract, &proof_log) != KIRA_BBOX_ERR_FD_LIMIT ||
+        port.connected || proof_log.count != 4U) {
+        return -12;
     }
 
     return 0;
