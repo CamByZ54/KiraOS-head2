@@ -5296,8 +5296,9 @@ int kira_ipa_extract_mobileprovision_plist(const uint8_t *mp_buf, size_t mp_len,
 /*
  * Contract: kira_ipa_check_entitlement_bool
  *   requires:   ent_plist != NULL, key != NULL, out_val != NULL.
- *   ensures:    parses XML entitlements plist for <key>key</key> followed by
- *               <true/> or <false/> and writes *out_val.
+ *   ensures:    rejects plists exceeding KIRA_IPA_EXTRACT_MAX_BYTES or containing
+ *               embedded NUL bytes, parses XML entitlements plist for <key>key</key>
+ *               followed by <true/> or <false/>, and writes *out_val.
  *   terminates: O(ent_len)
  *   effects:    writes *out_val (false on error).
  */
@@ -5314,6 +5315,12 @@ int kira_ipa_check_entitlement_bool(const uint8_t *ent_plist, size_t ent_len,
     key_len = strlen(key);
     if (key_len == 0U || ent_len == 0U) {
         return KIRA_IPA_ERR_ARGS;
+    }
+    if (ent_len > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
+    }
+    if (memchr(ent_plist, '\0', ent_len) != NULL) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
     }
 
     while (pos + 5U < ent_len) {

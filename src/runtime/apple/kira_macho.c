@@ -1841,7 +1841,9 @@ void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena) {
  * Contract: prepare_exec_arena_layout
  *   requires:   slice != NULL, slice_len > 0, out_arena != NULL, out_alloc_size != NULL.
  *   ensures:    verifies W^X, checks segment non-overlap and bounds within slice_len,
- *               allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc.
+ *               allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier_policy
+ *               (KIRA_HUGE_TIER_2M, KIRA_HUGE_FORK_STRICT) with kira_huge_truss_buf_valid,
+ *               dontfork_ok, and trim_verified postcondition checks.
  *   terminates: bounded by segment_count^2 <= 256 iterations.
  *   effects:    allocates hugepage-backed arena and initializes out_arena->vm_base/vm_span.
  */
@@ -2135,8 +2137,10 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
  * Contract: kira_macho_prepare_exec_arena
  *   requires:   slice != NULL, slice_bytes != NULL, slice_len > 0, out_arena != NULL.
  *   ensures:    on KIRA_MACHO_OK, verifies W^X, checks segment non-overlap, allocates a
- *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc, copies file-backed
- *               segments, resolves executable entry point, and applies W^X mprotect.
+ *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier_policy
+ *               (KIRA_HUGE_TIER_2M, KIRA_HUGE_FORK_STRICT) with kira_huge_truss_buf_valid,
+ *               copies file-backed segments, resolves executable entry point, and applies
+ *               W^X mprotect.
  *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS.
  *   effects:    allocates hugepage-backed arena, writes *out_arena, calls mprotect.
  */
@@ -2200,8 +2204,10 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
  * Contract: kira_macho_prepare_exec_arena_fd
  *   requires:   slice != NULL, fd >= 0, out_arena != NULL.
  *   ensures:    on KIRA_MACHO_OK, verifies W^X, checks segment non-overlap, allocates a
- *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc, streams file-backed
- *               segments via pread_exact, resolves entry point, and applies W^X mprotect.
+ *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier_policy
+ *               (KIRA_HUGE_TIER_2M, KIRA_HUGE_FORK_STRICT) with kira_huge_truss_buf_valid,
+ *               streams file-backed segments via pread_exact, resolves entry point, and
+ *               applies W^X mprotect.
  *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS and segment filesize.
  *   effects:    reads fd via pread, allocates hugepage-backed arena, writes *out_arena, calls mprotect.
  */
@@ -2273,8 +2279,9 @@ int kira_macho_prepare_exec_arena_fd(const kira_macho_slice_t *slice,
  * Contract: kira_macho_exec_arena_entry_ptr
  *   requires:   arena may be NULL or initialized by kira_macho_prepare_exec_arena.
  *   ensures:    returns non-NULL executable entry pointer iff arena is W^X-sealed,
- *               has_entry is true, and entry_arena_off lies in an executable
- *               non-writable mapped segment; otherwise returns NULL.
+ *               has_entry is true, arena->arena satisfies kira_huge_truss_buf_valid
+ *               for vm_span, and entry_arena_off lies in an executable non-writable
+ *               mapped segment whose maxprot does not grant W|X; otherwise returns NULL.
  *   terminates: bounded by arena->mapped_count <= KIRA_MACHO_MAX_SEGMENTS.
  *   effects:    none (pure).
  */
@@ -2283,11 +2290,15 @@ const void *kira_macho_exec_arena_entry_ptr(const kira_macho_exec_arena_t *arena
         return NULL;
     }
     if (arena->arena.mapped_len == 0U ||
+        arena->vm_span == 0ULL ||
+        arena->vm_span > (uint64_t)SIZE_MAX ||
+        !kira_huge_truss_buf_valid(&arena->arena, (size_t)arena->vm_span) ||
         arena->entry_arena_off >= arena->vm_span ||
         arena->entry_arena_off >= (uint64_t)arena->arena.mapped_len) {
         return NULL;
     }
 
+    const uint32_t wx_mask = KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE;
     bool entry_ok = false;
     for (uint32_t i = 0U; i < arena->mapped_count && i < KIRA_MACHO_MAX_SEGMENTS; i++) {
         const kira_macho_mapped_seg_t *ms = &arena->mapped_segs[i];
@@ -2296,7 +2307,8 @@ const void *kira_macho_exec_arena_entry_ptr(const kira_macho_exec_arena_t *arena
             arena->entry_arena_off >= ms->arena_offset &&
             (arena->entry_arena_off - ms->arena_offset) < ms->filesize) {
             if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U &&
-                (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) == 0U) {
+                (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) == 0U &&
+                (ms->maxprot & wx_mask) != wx_mask) {
                 entry_ok = true;
             }
             break;

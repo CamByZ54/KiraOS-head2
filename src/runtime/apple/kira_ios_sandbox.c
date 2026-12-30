@@ -1907,6 +1907,10 @@ int kira_ios_sandbox_enforce_landlock(const kira_ios_sandbox_policy_t *pol,
     if (!pol->sandbox_enforced) {
         return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
     }
+    int vrc = kira_ios_sandbox_verify_policy(pol);
+    if (vrc != KIRA_IOS_SB_OK) {
+        return vrc;
+    }
     if (group_count > 0U &&
         ((pol->portal_cap_deny & KIRA_IOS_PORTAL_APP_GROUPS_FD) != 0U ||
          (pol->portal_cap_allow & KIRA_IOS_PORTAL_APP_GROUPS_FD) == 0U ||

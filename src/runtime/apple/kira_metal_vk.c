@@ -2571,7 +2571,9 @@ done:
  * ============================================================================ */
 
 #define KIRA_M4_WIRE_HDR_SIZE 56U /* 24B entry + 32B key_hash */
-#define KIRA_M4_CHUNK_WORDS   4096U
+#define KIRA_M4_CHUNK_WORDS   512U /* 2 KiB stack chunk buffer (< 4 KiB frame) */
+_Static_assert(KIRA_M4_CHUNK_WORDS * 4U <= 2048U,
+               "KIRA_M4_CHUNK_WORDS stack chunk buffer must be <= 2 KiB");
 
 static const uint32_t m4_crc32_lut[256] = {
     0x00000000U, 0x77073096U, 0xEE0E612CU, 0x990951BAU, 0x076DC419U, 0x706AF48FU, 0xE963A535U, 0x9E6495A3U,

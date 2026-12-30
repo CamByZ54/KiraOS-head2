@@ -2373,7 +2373,9 @@ static bool parse_fixed_digits(const char *p, size_t ndigits, unsigned *out) {
  * Contract: xml_parse_date_str
  *   requires:   s != NULL, cf_abs_out != NULL.
  *   ensures:    parses ISO-8601 UTC date YYYY-MM-DDTHH:MM:SS[.frac]Z into CoreFoundation
- *               absolute time (seconds since 2001-01-01T00:00:00Z).
+ *               absolute time (seconds since 2001-01-01T00:00:00Z), computing fractional
+ *               seconds via overflow-safe integer numerator/denominator accumulation and
+ *               a single division (avoiding cumulative scale *= 0.1 rounding drift).
  *   terminates: O(len).
  *   effects:    writes *cf_abs_out on KIRA_PLIST_OK.
  */
@@ -2413,13 +2415,21 @@ static int xml_parse_date_str(const char *s, size_t len, double *cf_abs_out) {
         if (p[19] != '.' || n == 21u) {
             return KIRA_PLIST_ERR_FORMAT;
         }
-        double scale = 0.1;
+        uint64_t frac_num = 0u;
+        uint64_t frac_den = 1u;
         for (size_t k = 20u; k < n - 1u; k++) {
             if (p[k] < '0' || p[k] > '9') {
                 return KIRA_PLIST_ERR_FORMAT;
             }
-            frac += (double)(p[k] - '0') * scale;
-            scale *= 0.1;
+            /* Cap at 10^18 so frac_den * 10 cannot overflow uint64_t;
+             * all subsequent digits are still validated above. */
+            if (frac_den <= UINT64_C(100000000000000000)) {
+                frac_num = frac_num * 10u + (uint64_t)(p[k] - '0');
+                frac_den *= 10u;
+            }
+        }
+        if (frac_den > 1u) {
+            frac = (double)frac_num / (double)frac_den;
         }
     }
     /* 2001-01-01 is 11323 days after 1970-01-01 */

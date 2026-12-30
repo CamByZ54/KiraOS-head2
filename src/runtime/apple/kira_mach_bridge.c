@@ -2638,7 +2638,9 @@ kira_mach_err_t kira_mach_vm_protect(kira_mach_bridge_ctx_t *ctx,
         return KIRA_MACH_ERR_EPERM;
     }
     long psize = sysconf(_SC_PAGESIZE);
-    size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
+    size_t page_bytes = (psize > 0 && kira_huge_truss_is_pow2((size_t)psize))
+                            ? (size_t)psize
+                            : (size_t)4096u;
     if ((addr & (uint64_t)(page_bytes - 1u)) != 0u) {
         return KIRA_MACH_ERR_INVALID;
     }
@@ -2647,7 +2649,9 @@ kira_mach_err_t kira_mach_vm_protect(kira_mach_bridge_ctx_t *ctx,
     }
     if ((new_prot & (KIRA_MACH_VM_PROT_WRITE | KIRA_MACH_VM_PROT_EXECUTE)) ==
         (KIRA_MACH_VM_PROT_WRITE | KIRA_MACH_VM_PROT_EXECUTE)) {
-        ctx->wx_denied++;
+        if (ctx->wx_denied < UINT64_MAX) {
+            ctx->wx_denied++;
+        }
         return KIRA_MACH_ERR_EPERM;
     }
 
@@ -2664,6 +2668,14 @@ kira_mach_err_t kira_mach_vm_protect(kira_mach_bridge_ctx_t *ctx,
     }
     if (reg == NULL) {
         return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    if (reg->base_addr == 0u || reg->size == 0u ||
+        reg->size > (uint64_t)SIZE_MAX ||
+        reg->buf.mapped_len == 0u ||
+        reg->buf.mapped_len < (size_t)reg->size ||
+        reg->buf.ptr != (void *)(uintptr_t)reg->base_addr ||
+        !kira_huge_truss_buf_valid(&reg->buf, (size_t)reg->size)) {
+        return KIRA_MACH_ERR_GUARD;
     }
     if ((new_prot & ~reg->max_prot) != 0u) {
         return KIRA_MACH_ERR_EPERM;

@@ -1165,6 +1165,7 @@ int kira_mach_guard_port_revoke(kira_mg_port_table_t *table,
         return -1;
     }
 
+    bool found_revoked = false;
     for (uint32_t i = 0U; i < KIRA_MG_PORT_TABLE_MAX; ++i) {
         kira_mg_port_entry_t *e = &table->entries[i];
         bool gen_match = (expected_generation == 0U) ||
@@ -1176,12 +1177,13 @@ int kira_mach_guard_port_revoke(kira_mg_port_table_t *table,
                 if (table->active_count > 0U) {
                     table->active_count--;
                 }
+                return 0;
             }
-            return 0;
+            found_revoked = true;
         }
     }
 
-    return -2;
+    return found_revoked ? 0 : -2;
 }
 
 /*

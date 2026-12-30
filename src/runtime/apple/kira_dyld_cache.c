@@ -1631,10 +1631,14 @@ static void heapsort_map_idx(uint32_t *idx, const kira_dyld_mapping_t *maps,
     }
 }
 
+static void put_le32(uint8_t *p, uint32_t v);
+static void put_le64(uint8_t *p, uint64_t v);
+
 /*
  * requires:   index != NULL, out_proof != NULL.
- * ensures:    emits a deterministic, replayable 128-bit digest + CRC32C proof record binding
- *             index header, counts, flags, validated mappings, and hugepage arena state.
+ * ensures:    emits a deterministic, endian-independent, replayable 128-bit digest + CRC32C
+ *             proof record binding index header, counts, flags, validated mappings, and
+ *             hugepage arena state.
  * terminates: O(index->mapping_count).
  * effects:    writes *out_proof.
  */
@@ -1656,18 +1660,13 @@ static int kira_dyld_cache_emit_proof(const kira_dyld_cache_index_t *index,
     uint32_t crc = 0xFFFFFFFFu;
     uint8_t meta[36];
     memset(meta, 0, sizeof(meta));
-    meta[0] = (uint8_t)(index->hdr.arch & 0xFFu);
-    meta[1] = (uint8_t)((index->hdr.arch >> 8) & 0xFFu);
-    meta[2] = (uint8_t)((index->hdr.arch >> 16) & 0xFFu);
-    meta[3] = (uint8_t)((index->hdr.arch >> 24) & 0xFFu);
-    uint32_t counts[4];
-    counts[0] = index->mapping_count;
-    counts[1] = index->image_count;
-    counts[2] = index->subcaches.count;
-    counts[3] = index->slide_mapping_count;
-    memcpy(meta + 4u, counts, sizeof(counts));
-    memcpy(meta + 20u, &index->hdr.dyld_base_address, sizeof(uint64_t));
-    memcpy(meta + 28u, &flags_mask, sizeof(uint64_t));
+    put_le32(meta + 0u,  (uint32_t)index->hdr.arch);
+    put_le32(meta + 4u,  index->mapping_count);
+    put_le32(meta + 8u,  index->image_count);
+    put_le32(meta + 12u, index->subcaches.count);
+    put_le32(meta + 16u, index->slide_mapping_count);
+    put_le64(meta + 20u, index->hdr.dyld_base_address);
+    put_le64(meta + 28u, flags_mask);
     crc = kira_dyld_crc32c_update(crc, meta, sizeof(meta));
     if (index->mappings && index->mapping_count > 0u) {
         uint64_t map_bytes = 0u;

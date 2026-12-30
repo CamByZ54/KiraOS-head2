@@ -1220,9 +1220,13 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
         return -ERANGE;
     }
     if (arena->display_configured) {
+        rc = validate_display_metrics_struct(&arena->display);
+        if (rc != 0) {
+            return rc;
+        }
         uint32_t ox_ceil = (uint32_t)(((uint64_t)(uint32_t)layer->view.origin_x_q16 + 0xFFFFULL) >> 16);
         uint32_t oy_ceil = (uint32_t)(((uint64_t)(uint32_t)layer->view.origin_y_q16 + 0xFFFFULL) >> 16);
-        if (ox_ceil > arena->display.width_px || oy_ceil > arena->display.height_px) {
+        if (ox_ceil >= arena->display.width_px || oy_ceil >= arena->display.height_px) {
             return -ERANGE;
         }
         if (layer->view.width_px > (arena->display.width_px - ox_ceil) ||
