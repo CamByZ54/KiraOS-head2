@@ -2288,8 +2288,9 @@ int8_t kira_gm_thermal_headroom_i8(int32_t temp_mc,
  * Contract: kira_gm_apply_plan_batch_l3
  *   requires:   pids != NULL, pid_count > 0, pids[i] >= 0 && pids[i] != 1,
  *               kira_gm_validate_plan(plan), uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
- *   ensures:    applies plan across pids[0..pid_count), backing >= 16-entry
- *               staging via 2 MiB MADV_HUGEPAGE arena and returning
+ *   ensures:    applies plan across pids[0..pid_count), selecting the staging arena tier
+ *               via kira_huge_select_tier(bytes) (preserving KIRA_HUGE_TIER_2M whenever
+ *               bytes >= KIRA_MTHP_2M_SIZE, no 4 MiB cap), and returning
  *               count of successfully targeted PIDs, or KIRA_GM_ERR_INVALID on invalid input.
  *   terminates: bounded by pid_count.
  *   effects:    may allocate/free HugePage arena; mutates target processes and out_reports.
@@ -2320,6 +2321,9 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
     if (reps == NULL) {
         size_t bytes = pid_count * sizeof(kira_gm_target_report_t);
         kira_huge_tier_t tier = kira_huge_select_tier(bytes);
+        if (bytes >= KIRA_MTHP_2M_SIZE) {
+            tier = KIRA_HUGE_TIER_2M;
+        }
         if (!kira_huge_alloc_tier(bytes, tier, true, &arena) ||
             !kira_huge_truss_buf_valid(&arena, bytes)) {
             kira_huge_free(&arena);
@@ -2713,7 +2717,8 @@ static uint32_t kira_gm_lowest_set_bit(uint64_t mask) {
  *               pids[i] >= 0 && pids[i] != 1, roles[i] in {KIRA_GM_ROLE_GAME_FG, KIRA_GM_ROLE_HELPER_ECO},
  *               kira_gm_validate_plan(plan), base_uclamp_min <= base_uclamp_max <= KIRA_GM_UCLAMP_MAX.
  *               out_contracts and out_proof_digest may be NULL.
- *   ensures:    stages per-PID role contracts in a KIRA_HUGE_TIER_2M arena (safe fallback/cleanup),
+ *   ensures:    stages per-PID role contracts in a kira_huge_select_tier(bytes) arena
+ *               (preserving KIRA_HUGE_TIER_2M whenever bytes >= KIRA_MTHP_2M_SIZE, safe fallback/cleanup),
  *               separates latency-critical KIRA_GM_ROLE_GAME_FG from efficiency-capped
  *               KIRA_GM_ROLE_HELPER_ECO across (affinity_mask, ideal_cpu, uclamp_min, uclamp_max, ioprio),
  *               steps each contract via 0-float INT8 kira_gm_step_contract, chains deterministic
@@ -2754,7 +2759,11 @@ int kira_gm_apply_job_batch_l3(const pid_t *pids,
 
     size_t bytes = job_count * sizeof(kira_gm_job_contract_t);
     kira_huge_buf_t arena = { 0 };
-    if (!kira_huge_alloc_tier(bytes, kira_huge_select_tier(bytes), true, &arena) ||
+    kira_huge_tier_t tier = kira_huge_select_tier(bytes);
+    if (bytes >= KIRA_MTHP_2M_SIZE) {
+        tier = KIRA_HUGE_TIER_2M;
+    }
+    if (!kira_huge_alloc_tier(bytes, tier, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, bytes)) {
         kira_huge_free(&arena);
         return KIRA_GM_ERR_INVALID;
@@ -3659,8 +3668,10 @@ _Static_assert(sizeof(kira_gm_thermal_hyst_state_t) <= 64u,
  *               mutating *st; bypasses the 100 ms sample-rate gate on urgent
  *               thermal trip (>= 92000 mC) or invalid sensor reading (outside
  *               [KIRA_GM_TEMP_MIN_MC, KIRA_GM_TEMP_MAX_MC]); applies dT/dt
- *               derivative dampening and slew-limits uclamp_max by at most 64
- *               units per sample with floor 384; chains FNV-1a64 proof_digest.
+ *               derivative dampening (guarding dt_ms <= INT64_MAX against signed
+ *               wrap) and slew-limits uclamp_max by at most 64 units per sample
+ *               with floor 384; sets risk_i8 in [0, 126] (127 fail-closed on fault);
+ *               chains FNV-1a64 proof_digest.
  *   terminates: constant time (O(1)).
  *   effects:    mutates *st only.
  */
@@ -3715,14 +3726,16 @@ int kira_gm_thermal_hyst_step_l3(kira_gm_thermal_hyst_state_t *st,
         if (st->initialized != 0u && st->sensor_fault == 0u &&
             now_ms > st->last_sample_ms) {
             uint64_t dt_ms = now_ms - st->last_sample_ms;
-            int64_t dtemp = (int64_t)temp_mc - (int64_t)st->last_temp_mc;
-            int64_t rate = (dtemp * 1000) / (int64_t)dt_ms;
-            if (rate > KIRA_GM_THYST_DERIV_CAP_MC_PS) {
-                rate = KIRA_GM_THYST_DERIV_CAP_MC_PS;
-            } else if (rate < -KIRA_GM_THYST_DERIV_CAP_MC_PS) {
-                rate = -KIRA_GM_THYST_DERIV_CAP_MC_PS;
+            if (dt_ms <= (uint64_t)INT64_MAX) {
+                int64_t dtemp = (int64_t)temp_mc - (int64_t)st->last_temp_mc;
+                int64_t rate = (dtemp * 1000) / (int64_t)dt_ms;
+                if (rate > KIRA_GM_THYST_DERIV_CAP_MC_PS) {
+                    rate = KIRA_GM_THYST_DERIV_CAP_MC_PS;
+                } else if (rate < -KIRA_GM_THYST_DERIV_CAP_MC_PS) {
+                    rate = -KIRA_GM_THYST_DERIV_CAP_MC_PS;
+                }
+                dt_mc_ps = (int32_t)rate;
             }
-            dt_mc_ps = (int32_t)rate;
         }
 
         if (urgent_trip) {

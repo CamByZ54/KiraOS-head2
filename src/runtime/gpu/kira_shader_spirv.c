@@ -234,7 +234,8 @@ static const kira_spv_op_desc_t *kira_spv_lookup_op_desc(uint16_t opcode) {
  *               min_wc <= wc <= max_wc and monotonic section phase
  *               (when min_phase != KIRA_SPV_PHASE_ANY); fails closed with
  *               KIRA_SPV_ERR_MALFORMED_INST on violation. Unknown opcodes
- *               return KIRA_SPV_OK with *out_matched = false.
+ *               (desc == NULL) fail closed with KIRA_SPV_ERR_MALFORMED_INST
+ *               and set *out_matched = false.
  *   terminates: O(log2(KIRA_SPV_OP_DESC_COUNT)) time.
  *   effects:    writes *out_matched if non-NULL; pure otherwise.
  */
@@ -248,7 +249,7 @@ static inline kira_spv_status_t kira_spv_check_op_desc(
         *out_matched = (desc != NULL);
     }
     if (desc == NULL) {
-        return KIRA_SPV_OK;
+        return KIRA_SPV_ERR_MALFORMED_INST;
     }
     if ((uint32_t)wc < (uint32_t)desc->min_wc ||
         (desc->max_wc != KIRA_SPV_WC_ANY && (uint32_t)wc > (uint32_t)desc->max_wc)) {
@@ -6428,7 +6429,7 @@ int kira_shader_spirv_layer3_selftest(void) {
             kira_spv_check_op_desc(KIRA_SPV_OP_NOP, 1u, KIRA_SPV_PHASE_BODY, &matched) !=
                 KIRA_SPV_OK || !matched ||
             kira_spv_check_op_desc(65535u, 1u, KIRA_SPV_PHASE_BODY, &matched) !=
-                KIRA_SPV_OK || matched ||
+                KIRA_SPV_ERR_MALFORMED_INST || matched ||
             kira_spv_check_op_desc(KIRA_SPV_OP_BRANCH_CONDITIONAL, 3u, KIRA_SPV_PHASE_BODY, &matched) !=
                 KIRA_SPV_ERR_MALFORMED_INST ||
             kira_spv_check_op_desc(KIRA_SPV_OP_BRANCH_CONDITIONAL, 7u, KIRA_SPV_PHASE_BODY, &matched) !=

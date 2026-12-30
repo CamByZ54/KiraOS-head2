@@ -426,13 +426,64 @@ static void record_import(kira_pe_info_t *info, const char *dll) {
 /* -------------------------------------------------------------------------- */
 
 /*
+ * Contract: rva_range_in_nonexec_section
+ *   requires:   info != NULL && range_len > 0U.
+ *   ensures:    returns true iff [rva, rva + range_len) does not overflow
+ *               uint32_t, lies within info->size_of_image, overlaps no
+ *               executable section (KIRA_PE_SCN_MEM_EXECUTE), and is wholly
+ *               contained in a valid non-executable section.
+ *   terminates: bounded by info->section_count (<= KIRA_PE_MAX_SECTIONS).
+ *   effects:    none.
+ */
+static bool rva_range_in_nonexec_section(const kira_pe_info_t *info,
+                                         uint32_t rva, uint32_t range_len) {
+    if (info == NULL || range_len == 0U || rva == 0U) {
+        return false;
+    }
+    if (rva > UINT32_MAX - range_len) {
+        return false;
+    }
+    uint32_t end_rva = rva + range_len;
+    if (info->size_of_image == 0U || end_rva > info->size_of_image) {
+        return false;
+    }
+
+    size_t count = info->section_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+    bool contained = false;
+    for (size_t i = 0U; i < count; i++) {
+        const kira_pe_section_t *s = &info->sections[i];
+        uint32_t span = (s->raw_size > s->virtual_size) ? s->raw_size : s->virtual_size;
+        if (span == 0U || s->virtual_address > UINT32_MAX - span) {
+            continue;
+        }
+        uint32_t s_start = s->virtual_address;
+        uint32_t s_end   = s_start + span;
+        if (end_rva <= s_start || rva >= s_end) {
+            continue;
+        }
+        if ((s->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U) {
+            return false;
+        }
+        if (rva >= s_start && end_rva <= s_end) {
+            contained = true;
+        }
+    }
+    return contained;
+}
+
+/*
  * Contract: validate_import_thunk_table
  *   requires:   buf != NULL && info != NULL && (thunk_sz == 4U || thunk_sz == 8U).
  *   ensures:    returns KIRA_PE_OK iff the ILT/IAT thunk table at table_rva
- *               starts within file bounds, validates every non-ordinal
- *               Hint/Name RVA, and terminates with a 0 entry within 2048
- *               thunks (without overflowing file bounds).
- *   terminates: bounded by at most 2048 thunk entries.
+ *               starts within file bounds, every walked thunk entry lies within
+ *               a non-executable section (no overlap with KIRA_PE_SCN_MEM_EXECUTE),
+ *               every non-ordinal Hint/Name RVA validates cleanly, and the table
+ *               terminates with a 0 entry within file bounds (no arbitrary fixed
+ *               thunk cap).
+ *   terminates: bounded by max_thunks = (len - table_off) / thunk_sz.
  *   effects:    none.
  */
 static int validate_import_thunk_table(const uint8_t *buf, size_t len,
@@ -443,14 +494,19 @@ static int validate_import_thunk_table(const uint8_t *buf, size_t len,
     }
     size_t table_off = 0U;
     if (!kira_pe_rva_to_offset(info, table_rva, &table_off) ||
-        !range_ok(len, table_off, thunk_sz)) {
+        !range_ok(len, table_off, thunk_sz) ||
+        !rva_range_in_nonexec_section(info, table_rva, (uint32_t)thunk_sz)) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
-    const size_t max_thunks = 2048U;
+    size_t max_thunks = (len - table_off) / thunk_sz;
     for (size_t i = 0U; i < max_thunks; i++) {
         size_t rel = i * thunk_sz;
-        if (!range_ok(len - table_off, rel, thunk_sz)) {
+        if (rel > (size_t)UINT32_MAX || table_rva > UINT32_MAX - (uint32_t)rel) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint32_t cur_rva = table_rva + (uint32_t)rel;
+        if (!rva_range_in_nonexec_section(info, cur_rva, (uint32_t)thunk_sz)) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
         size_t entry_off = table_off + rel;
@@ -484,14 +540,17 @@ static int validate_import_thunk_table(const uint8_t *buf, size_t len,
  * Contract: parse_import_directory
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff import directory is absent or all walked
- *               descriptors (bounded by dir_size when non-zero) terminate via a
- *               null descriptor or exact dir_size boundary and all DLL names and
- *               thunk RVAs/Hint-Name entries lie strictly within bounds; returns
- *               KIRA_PE_ERR_TRUNCATED on file truncation and
- *               KIRA_PE_ERR_OPT_HEADER on any invalid RVA, partial trailing
- *               descriptor, missing/unterminated name, invalid thunk table, or
- *               hitting the 128-descriptor cap without a null terminator.
- *   terminates: bounded by at most 128 descriptors and 2048 thunks/descriptor.
+ *               descriptors (bounded strictly by dir_size / 20 when dir_size != 0
+ *               or (len - desc_off) / 20 otherwise, with no arbitrary fixed
+ *               descriptor cap) terminate via a null descriptor or exact
+ *               dir_size boundary and all DLL names and non-executable
+ *               orig_first_thunk/first_thunk RVAs and Hint/Name entries lie
+ *               strictly within bounds; returns KIRA_PE_ERR_TRUNCATED on file
+ *               truncation and KIRA_PE_ERR_OPT_HEADER on any invalid RVA,
+ *               executable-section thunk table, partial trailing descriptor,
+ *               missing/unterminated name, or invalid thunk table.
+ *   terminates: bounded by max_descs = (dir_size != 0 ? dir_size : len - desc_off) / 20
+ *               and per-table file bounds in validate_import_thunk_table.
  *   effects:    populates info->imports and graphics/feature flags.
  */
 static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t *info) {
@@ -517,16 +576,13 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
     }
 
     size_t thunk_sz = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 8U : 4U;
+    size_t max_descs = (dir_size != 0U)
+                           ? ((size_t)dir_size / 20U)
+                           : ((len - desc_off) / 20U);
 
-    /* Each IMAGE_IMPORT_DESCRIPTOR is 20 bytes; cap walk to avoid malformed loops */
-    for (size_t i = 0U; i < 128U; i++) {
+    /* Each IMAGE_IMPORT_DESCRIPTOR is 20 bytes; walk strictly within bounds */
+    for (size_t i = 0U; i < max_descs; i++) {
         size_t step = i * 20U;
-        if (dir_size != 0U && step >= (size_t)dir_size) {
-            return KIRA_PE_OK;
-        }
-        if (dir_size != 0U && (size_t)dir_size - step < 20U) {
-            return KIRA_PE_ERR_OPT_HEADER;
-        }
         if (!range_ok(len, desc_off, step + 20U)) {
             return KIRA_PE_ERR_TRUNCATED;
         }
@@ -554,7 +610,8 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
         if (first_thunk != 0U) {
             size_t iat_off = 0U;
             if (!kira_pe_rva_to_offset(info, first_thunk, &iat_off) ||
-                !range_ok(len, iat_off, thunk_sz)) {
+                !range_ok(len, iat_off, thunk_sz) ||
+                !rva_range_in_nonexec_section(info, first_thunk, (uint32_t)thunk_sz)) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
             if (orig_first_thunk == 0U && time_date_stamp == 0U) {
@@ -573,6 +630,9 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
             return KIRA_PE_ERR_OPT_HEADER;
         }
         record_import(info, dll_name);
+    }
+    if (dir_size != 0U) {
+        return (((size_t)dir_size % 20U) != 0U) ? KIRA_PE_ERR_OPT_HEADER : KIRA_PE_OK;
     }
     return KIRA_PE_ERR_OPT_HEADER;
 }
@@ -4133,6 +4193,11 @@ int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
 #if defined(__linux__) && defined(MADV_SEQUENTIAL)
     (void)madvise(mapped, len, MADV_SEQUENTIAL);
 #endif
+#ifdef MADV_HUGEPAGE
+    if (len >= (2ULL * 1024ULL * 1024ULL)) {
+        (void)madvise(mapped, len, MADV_HUGEPAGE);
+    }
+#endif
     (void)kira_huge_advise_region(mapped, len);
     int rc = kira_pe_parse((const uint8_t *)mapped, len, out);
     (void)munmap(mapped, len);
@@ -5153,6 +5218,11 @@ static int kira_pe_stream_map_file(const char *path,
 
 #if defined(__linux__) && defined(MADV_SEQUENTIAL)
     (void)madvise(mapped, file_len, MADV_SEQUENTIAL);
+#endif
+#ifdef MADV_HUGEPAGE
+    if (file_len >= (2ULL * 1024ULL * 1024ULL)) {
+        (void)madvise(mapped, file_len, MADV_HUGEPAGE);
+    }
 #endif
     (void)kira_huge_advise_region(mapped, file_len);
 

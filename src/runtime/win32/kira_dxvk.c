@@ -276,8 +276,9 @@ kira_dxvk_status_t kira_dxvk_validate_cache_budget(uint64_t budget_bytes) {
 
 /*
  * Contract: kira_dxvk_build_launch_env
- *   requires:   out_buf != NULL, out_cap > 0, and cache_dir passes env/traversal checks.
- *   ensures:    writes NUL-terminated launch env block with MESA_SHADER_CACHE_MAX_SIZE
+ *   requires:   out_buf != NULL, out_cap > 0, and cache_dir passes env/segment-traversal checks.
+ *   ensures:    rejects '.' and '..' path segments (allowing names like 'foo..bar');
+ *               writes NUL-terminated launch env block with MESA_SHADER_CACHE_MAX_SIZE
  *               formatted from validated KIRA_DXVK_MAX_CACHE_BYTES (<= 2 GiB), or clears
  *               out_buf[0] on error.
  *   terminates: bounded by KIRA_DXVK_ENV_STR_MAX.
@@ -296,8 +297,23 @@ int kira_dxvk_build_launch_env(const char *cache_dir,
     if (kira_dxvk_validate_env_str(cache_dir) != KIRA_DXVK_OK) {
         return -1;
     }
-    if (strstr(cache_dir, "..") != NULL) {
-        return -1;
+    for (const char *seg = cache_dir; *seg != '\0';) {
+        while (*seg == '/' || *seg == '\\') {
+            seg++;
+        }
+        if (*seg == '\0') {
+            break;
+        }
+        const char *end = seg;
+        while (*end != '\0' && *end != '/' && *end != '\\') {
+            end++;
+        }
+        const size_t seg_len = (size_t)(end - seg);
+        if ((seg_len == 1U && seg[0] == '.') ||
+            (seg_len == 2U && seg[0] == '.' && seg[1] == '.')) {
+            return -1;
+        }
+        seg = end;
     }
 
     const uint64_t cache_budget_bytes = KIRA_DXVK_MAX_CACHE_BYTES;
@@ -772,9 +788,10 @@ static int8_t dxvk_cache_ingest_pressure_i8(size_t cache_bytes,
  *   requires:   none.
  *   ensures:    0-float INT8 cache-residency guard deciding whether a HugePage
  *               arena should release physical pages via MADV_DONTNEED. Returns
- *               true iff arena is mapped (>= 64 KiB) and either pressure_q7 is
- *               out-of-range/critical (>= 96) or hotness_i8 is at/below the
- *               clamped floor (never triggers on active hot arenas < 96 pressure).
+ *               false when arena is unmapped (< 64 KiB). Handles fail-closed
+ *               sentinel pressure_q7 == 127 (and negative values) explicitly as
+ *               immediate reclaim; for [0..126], returns true iff pressure_q7 >= 96
+ *               or (pressure_q7 >= 64 and clamped hotness_i8 <= clamped cold_floor_i8).
  *   terminates: O(1).
  *   effects:    none (pure).
  */
@@ -785,12 +802,17 @@ static bool dxvk_cache_residency_should_reclaim_i8(const kira_huge_buf_t *arena,
     if (arena == NULL || arena->ptr == NULL || arena->mapped_len < KIRA_MTHP_64K_SIZE) {
         return false;
     }
-    if (pressure_q7 < 0 || pressure_q7 >= 96) {
+    /* Fail-closed sentinel (127) and invalid negative pressure handled separately from [0..126]. */
+    if (pressure_q7 == (int8_t)127 || pressure_q7 < 0) {
+        return true;
+    }
+    /* Valid pressure range: [0..126]. */
+    if (pressure_q7 >= (int8_t)96) {
         return true;
     }
     int8_t floor_v = (cold_floor_i8 < 0) ? (int8_t)0 : cold_floor_i8;
     int8_t hot_v = (hotness_i8 < 0) ? (int8_t)0 : hotness_i8;
-    return (hot_v <= floor_v) && (pressure_q7 >= 64);
+    return (hot_v <= floor_v) && (pressure_q7 >= (int8_t)64);
 }
 
 /*
@@ -4856,7 +4878,10 @@ static kira_dxvk_status_t dxvk_cmd_chain_append_slab(kira_dxvk_cmd_chain_t *chai
 
     kira_huge_buf_t node_buf;
     memset(&node_buf, 0, sizeof(node_buf));
-    if (!kira_huge_alloc_tier(sizeof(kira_dxvk_cmd_slab_t), KIRA_HUGE_TIER_NONE, true, &node_buf) ||
+    if (!kira_huge_alloc_tier(sizeof(kira_dxvk_cmd_slab_t),
+                              kira_huge_select_tier(sizeof(kira_dxvk_cmd_slab_t)),
+                              true,
+                              &node_buf) ||
         !kira_huge_truss_buf_valid(&node_buf, sizeof(kira_dxvk_cmd_slab_t))) {
         kira_huge_free(&node_buf);
         return KIRA_DXVK_ERR_IO;
@@ -5809,7 +5834,7 @@ static kira_dxvk_status_t kira_dxvk_surf_table_commit_delta(
     const size_t undo_bytes = (size_t)delta_count * sizeof(kira_dxvk_surf_undo_t);
     kira_huge_buf_t undo_buf;
     memset(&undo_buf, 0, sizeof(undo_buf));
-    if (!kira_huge_alloc_tier(undo_bytes, KIRA_HUGE_TIER_NONE, true, &undo_buf) ||
+    if (!kira_huge_alloc_tier(undo_bytes, kira_huge_select_tier(undo_bytes), true, &undo_buf) ||
         !kira_huge_truss_buf_valid(&undo_buf, undo_bytes)) {
         kira_huge_free(&undo_buf);
         return KIRA_DXVK_ERR_IO;

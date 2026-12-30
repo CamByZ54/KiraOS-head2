@@ -386,9 +386,9 @@ static int kira_nt_resolve_beneath(const char *input_path,
  * Contract: kira_steam_is_safe_path
  *   requires:   path may be NULL or a NUL-terminated string.
  *   ensures:    returns true iff path is non-empty, contains only printable
- *               7-bit ASCII excluding '\\' and ':', contains no ".." segments,
- *               no segment ending in ' ' or '.' (except a literal "." segment),
- *               and no MS-DOS reserved device name segment.
+ *               7-bit ASCII excluding '\\' and ':', contains no "." or ".."
+ *               traversal segments, no segment ending in ' ' or '.', and no
+ *               MS-DOS reserved device name segment.
  *   terminates: bounded by strlen(path).
  *   effects:    none (pure read-only predicate).
  */
@@ -413,13 +413,11 @@ static bool kira_steam_is_safe_path(const char *path) {
             p++;
         }
         size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+        if ((seg_len == 1U && seg_start[0] == '.') ||
+            (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.')) {
             return false;
         }
-        if (seg_start[seg_len - 1U] == ' ') {
-            return false;
-        }
-        if (seg_len > 1U && seg_start[seg_len - 1U] == '.') {
+        if (seg_start[seg_len - 1U] == ' ' || seg_start[seg_len - 1U] == '.') {
             return false;
         }
         if (kira_steam_is_reserved_dos_name(seg_start, seg_len)) {
@@ -2802,12 +2800,12 @@ _Static_assert(sizeof(kira_steam_env_audit_t) <= 64U,
  * Contract: kira_steam_score_prefix_env_anomaly_i8
  *   requires:   prefix_path may be NULL (fail-closed); env_audit may be NULL
  *               (fail-closed); hugepage_ready reflects active 2 MiB backing.
- *   ensures:    computes a 0-float fail-closed INT8 anomaly score strictly in
- *               [0, 127] combining compat prefix path validation, hardening
+ *   ensures:    computes a 0-float fail-closed INT8 anomaly score in [0, 126]
+ *               on allow combining compat prefix path validation, hardening
  *               flag, environment audit status/risk/probe-distance anomalies,
- *               and 2 MiB hugepage backing status. Returns 127 on any invalid
- *               prefix, unhardened state, NULL/failed/out-of-range env_audit,
- *               or saturated anomaly score.
+ *               and 2 MiB hugepage backing status. Returns sentinel 127 on any
+ *               invalid prefix, unhardened state, NULL/failed/out-of-range
+ *               env_audit, or score >= 127.
  *   terminates: O(min(strlen(prefix_path), KIRA_STEAM_MAX_PATH)).
  *   effects:    none (pure read-only evaluation).
  */
@@ -2843,7 +2841,7 @@ static int8_t kira_steam_score_prefix_env_anomaly_i8(
     if (score < 0) {
         return (int8_t)0;
     }
-    if (score > 127) {
+    if (score >= 127) {
         return (int8_t)127;
     }
     return (int8_t)score;

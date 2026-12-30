@@ -902,15 +902,16 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
 /*
  * Contract: kira_vksync_sem_signal
  *   requires:   pool != NULL.
- *   ensures:    enforces strict monotonic timeline advance (rejects non-monotonic or poisoned)
- *               and dispatches satisfied waiters.
+ *   ensures:    validates pool->active_count <= KIRA_VKSYNC_MAX_SEMAPHORES, slot active
+ *               and unpoisoned, sem->materialized_value <= sem->value, and strict monotonic
+ *               advance value > max(sem->value, sem->materialized_value); dispatches waiters.
  *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
- *   effects:    updates semaphore value and invokes ready waiter callbacks.
+ *   effects:    updates semaphore value/signal_count and invokes ready waiter callbacks.
  */
 kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
                                             uint64_t value) {
-    if (pool == NULL) {
+    if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
@@ -920,6 +921,10 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
     kira_vksync_sem_t *sem = &pool->slots[sem_id];
     if (sem->poison_status != KIRA_VKSYNC_OK) {
         return KIRA_VKSYNC_ERR_POISONED;
+    }
+    /* Fail closed if internal monotonicity invariant is corrupted. */
+    if (sem->materialized_value > sem->value) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
     }
     /* VK_KHR_timeline_semaphore requires strictly monotonically increasing signals */
     if (value <= sem->value || value <= sem->materialized_value) {
@@ -3850,9 +3855,10 @@ kira_vksync_status_t kira_vksync_schedule_execute(
 
 /*
  * Contract: vksync_pool_pressure_i8
- *   requires:   none (fail-closed 127 on NULL or corrupted pool).
- *   ensures:    returns deterministic 0-float INT8 Q7 pressure/anomaly score
- *               in [0, 127] reflecting semaphore slot saturation & poisoning.
+ *   requires:   none (fail-closed 127 on NULL, corrupted pool, or any poisoned slot).
+ *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0..126] for
+ *               healthy pools using overflow-safe 64-bit math; returns sentinel 127
+ *               strictly on NULL, out-of-range active_count, or poisoned slot.
  *   terminates: always, in O(KIRA_VKSYNC_MAX_SEMAPHORES) steps.
  *   effects:    none (pure).
  */
@@ -3860,23 +3866,22 @@ static int8_t vksync_pool_pressure_i8(const kira_vksync_sem_pool_t *pool) {
     if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return 127;
     }
-    uint32_t poisoned = 0u;
     for (uint32_t i = 0u; i < KIRA_VKSYNC_MAX_SEMAPHORES; ++i) {
         if (pool->slots[i].active && pool->slots[i].poison_status != KIRA_VKSYNC_OK) {
-            poisoned++;
+            return 127;
         }
     }
-    uint32_t sat_q7 = (pool->active_count * 95u) / KIRA_VKSYNC_MAX_SEMAPHORES;
-    uint32_t pois_q7 = (poisoned * 32u);
-    uint32_t total = sat_q7 + pois_q7;
-    return (total > 127u) ? (int8_t)127 : (int8_t)total;
+    uint64_t sat_q7 = ((uint64_t)pool->active_count * 95ULL) /
+                      (uint64_t)KIRA_VKSYNC_MAX_SEMAPHORES;
+    return (sat_q7 > 126ULL) ? (int8_t)126 : (int8_t)sat_q7;
 }
 
 /*
  * Contract: vksync_schedule_anomaly_i8
- *   requires:   none (fail-closed 127 on NULL, cycle deadlock, or overflow).
- *   ensures:    returns deterministic 0-float INT8 Q7 anomaly score in [0, 127]
- *               for compiled render-graph schedule pressure.
+ *   requires:   none (fail-closed 127 on NULL, cycle deadlock, stale pass count, or bounds error).
+ *   ensures:    returns deterministic 0-float INT8 Q7 anomaly score in [0..126] for valid
+ *               compiled render-graph schedules using overflow-safe 64-bit math; returns
+ *               sentinel 127 strictly on invalid, cyclic, or out-of-bounds input.
  *   terminates: always (constant-time).
  *   effects:    none (pure).
  */
@@ -3885,16 +3890,20 @@ static int8_t vksync_schedule_anomaly_i8(const kira_vksync_graph_t *graph,
     if (graph == NULL || sched == NULL ||
         graph->pass_count > KIRA_VKSYNC_MAX_PASSES ||
         sched->ordered_count > KIRA_VKSYNC_MAX_PASSES ||
+        sched->ordered_count > graph->pass_count ||
         sched->barrier_count > KIRA_VKSYNC_MAX_BARRIERS ||
         sched->queue_sync_count > KIRA_VKSYNC_MAX_SEM_TRANSFERS ||
         sched->cycle_pass_count > 0u) {
         return 127;
     }
-    uint32_t pass_q7 = (sched->ordered_count * 40u) / KIRA_VKSYNC_MAX_PASSES;
-    uint32_t bar_q7 = (sched->barrier_count * 55u) / KIRA_VKSYNC_MAX_BARRIERS;
-    uint32_t qs_q7 = (sched->queue_sync_count * 32u) / KIRA_VKSYNC_MAX_SEM_TRANSFERS;
-    uint32_t total = pass_q7 + bar_q7 + qs_q7;
-    return (total > 127u) ? (int8_t)127 : (int8_t)total;
+    uint64_t pass_q7 = ((uint64_t)sched->ordered_count * 40ULL) /
+                       (uint64_t)KIRA_VKSYNC_MAX_PASSES;
+    uint64_t bar_q7 = ((uint64_t)sched->barrier_count * 55ULL) /
+                      (uint64_t)KIRA_VKSYNC_MAX_BARRIERS;
+    uint64_t qs_q7 = ((uint64_t)sched->queue_sync_count * 31ULL) /
+                     (uint64_t)KIRA_VKSYNC_MAX_SEM_TRANSFERS;
+    uint64_t total = pass_q7 + bar_q7 + qs_q7;
+    return (total > 126ULL) ? (int8_t)126 : (int8_t)total;
 }
 
 /*
@@ -7415,8 +7424,9 @@ static void kira_vksync_surf_coord_destroy(kira_vksync_surf_coord_t *coord) {
 /*
  * Contract: kira_vksync_surf_coord_register
  *   requires:   coord initialized with magic == KIRA_VKSYNC_SURF_MAGIC.
- *   ensures:    registers unique (device_id, surface_id) with monotonic generation stamp
- *               and initial_timeline; rejects duplicates fail-closed.
+ *   ensures:    registers unique (device_id, surface_id) with strictly monotonic generation
+ *               stamp and initial_timeline; rejects duplicates and epoch == UINT64_MAX
+ *               exhaustion fail-closed without mutating count or slots.
  *   terminates: always, O(coord->count).
  *   effects:    appends slot in coord->slots_buf; updates count, epoch, dup_rejects, guard_i8.
  */
@@ -7441,10 +7451,11 @@ static kira_vksync_status_t kira_vksync_surf_coord_register(
     if (coord->count >= coord->capacity) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    uint32_t idx = coord->count++;
-    if (coord->epoch < UINT64_MAX) {
-        coord->epoch++;
+    if (coord->epoch == UINT64_MAX) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
     }
+    uint32_t idx = coord->count++;
+    coord->epoch++;
     kira_vksync_surf_slot_t *s = &slots[idx];
     memset(s, 0, sizeof(*s));
     s->timeline_value = initial_timeline;
@@ -7468,8 +7479,10 @@ static kira_vksync_status_t kira_vksync_surf_coord_register(
  * Contract: kira_vksync_surf_coord_batch_acquire
  *   requires:   coord initialized; device_ids != NULL; surface_ids != NULL;
  *               count > 0; owner_tid != 0.
- *   ensures:    heapsorts requested surfaces into canonical (device_id, surface_id) order
- *               using inline[8] or HugePage heap fallback (>8) to prevent AB-BA deadlock;
+ *   ensures:    bounds-checks count against coord->count, remaining lock capacity, and
+ *               UINT32_MAX, and rejects epoch == UINT64_MAX fail-closed; heapsorts
+ *               requested surfaces into canonical (device_id, surface_id) order using
+ *               inline[8] or HugePage heap fallback (>8) to prevent AB-BA deadlock;
  *               rejects duplicates, missing, poisoned, or already-locked surfaces atomically
  *               without mutating any slot; emits optional canonical indices, generations, and proof.
  *   terminates: always, O(n log n + n * coord->count).
@@ -7489,6 +7502,14 @@ static kira_vksync_status_t kira_vksync_surf_coord_batch_acquire(
     if (slots == NULL || device_ids == NULL || surface_ids == NULL ||
         count == 0u || owner_tid == 0ULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (count > (size_t)coord->count ||
+        count > (size_t)(coord->capacity - coord->locked_count) ||
+        count > (size_t)UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    if (coord->epoch == UINT64_MAX) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
     }
 
     vksync_surf_ws_t ws;
@@ -7531,9 +7552,7 @@ static kira_vksync_status_t kira_vksync_surf_coord_batch_acquire(
         }
     }
 
-    if (coord->epoch < UINT64_MAX) {
-        coord->epoch++;
-    }
+    coord->epoch++;
     uint32_t seq32 = (uint32_t)(coord->epoch & 0xFFFFFFFFULL);
     for (size_t i = 0u; i < count; ++i) {
         kira_vksync_surf_slot_t *s = &slots[ws.keys[i].slot_index];
@@ -7569,7 +7588,8 @@ cleanup:
  * Contract: kira_vksync_surf_coord_batch_release
  *   requires:   coord initialized; sorted_slots != NULL; count > 0; owner_tid != 0.
  *   ensures:    validates canonical order, ownership, generation stamps, poison status,
- *               and strict monotonic timeline advance before releasing all slots in LIFO
+ *               and strict monotonic timeline advance (rejecting UINT64_MAX saturation
+ *               when signal_values == NULL) before releasing all slots in LIFO
  *               reverse order; emits optional SHA-256 replay proof.
  *   terminates: always, O(count).
  *   effects:    advances timeline_value and unlocks slots in LIFO order; updates epoch,
@@ -7624,7 +7644,12 @@ static kira_vksync_status_t kira_vksync_surf_coord_batch_release(
             st = KIRA_VKSYNC_ERR_INVALID_ARG;
             goto cleanup;
         }
-        if (signal_values != NULL && signal_values[i] <= s->timeline_value) {
+        if (signal_values != NULL) {
+            if (signal_values[i] <= s->timeline_value) {
+                st = KIRA_VKSYNC_ERR_NON_MONOTONIC;
+                goto cleanup;
+            }
+        } else if (s->timeline_value == UINT64_MAX) {
             st = KIRA_VKSYNC_ERR_NON_MONOTONIC;
             goto cleanup;
         }
@@ -7636,7 +7661,7 @@ static kira_vksync_status_t kira_vksync_surf_coord_batch_release(
         kira_vksync_surf_slot_t *s = &slots[sorted_slots[k]];
         if (signal_values != NULL) {
             s->timeline_value = signal_values[k];
-        } else if (s->timeline_value < UINT64_MAX) {
+        } else {
             s->timeline_value++;
         }
         s->owner_tid = 0ULL;
@@ -7670,8 +7695,10 @@ cleanup:
 /*
  * Contract: kira_vksync_surf_coord_poison
  *   requires:   coord initialized.
- *   ensures:    marks (device_id, surface_id) poisoned with an incremented generation stamp
- *               (if expected_gen is 0 or matches current generation), driving guard_i8 to 127.
+ *   ensures:    marks (device_id, surface_id) poisoned with a strictly incremented
+ *               generation stamp (if expected_gen is 0 or matches current generation),
+ *               rejects epoch == UINT64_MAX fail-closed, saturates poisoned_count to
+ *               prevent wraparound, and drives guard_i8 to sentinel 127.
  *   terminates: always, O(coord->count).
  *   effects:    mutates target slot flags/generation/poison_count and coord poison counters.
  */
@@ -7693,13 +7720,15 @@ static kira_vksync_status_t kira_vksync_surf_coord_poison(
     if (expected_gen != 0ULL && s->generation != expected_gen) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
-    if ((s->flags & KIRA_VKSYNC_SURF_FLAG_POISONED) == 0u) {
+    if (coord->epoch == UINT64_MAX) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+    }
+    if ((s->flags & KIRA_VKSYNC_SURF_FLAG_POISONED) == 0u &&
+        coord->poisoned_count < UINT32_MAX) {
         coord->poisoned_count++;
     }
     s->flags |= KIRA_VKSYNC_SURF_FLAG_POISONED;
-    if (coord->epoch < UINT64_MAX) {
-        coord->epoch++;
-    }
+    coord->epoch++;
     s->generation = coord->epoch;
     if (s->poison_count < UINT32_MAX) {
         s->poison_count++;

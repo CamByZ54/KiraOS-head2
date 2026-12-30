@@ -1406,8 +1406,8 @@ static bool kira_vkpipe_slab_list_healthy(const kira_vkpipe_slab_t *head) {
  *               reflecting live utilization across all slabs when every slab
  *               header, block magic (KVPL/KVPF), pool_tag, prev_sz/block_sz
  *               neighbor link, live_bytes sum, and segregated free-list entry
- *               passes validation; returns 127 on any corruption or invariant
- *               violation.
+ *               passes validation without uint64_t overflow; returns 127 on any
+ *               corruption, overflow, or invariant violation.
  *   terminates: always (bounded by total block count across slabs).
  *   effects:    none (pure read-only verification).
  */
@@ -1478,8 +1478,13 @@ static int8_t kira_vkpipe_slab_health_i8(const kira_vkpipe_slab_t *slab_head) {
             return 127;
         }
 
+        uint64_t slab_usable = (uint64_t)(s->capacity - header_sz);
+        if (sum_live > UINT64_MAX - total_live ||
+            slab_usable > UINT64_MAX - total_usable) {
+            return 127;
+        }
         total_live += sum_live;
-        total_usable += (uint64_t)(s->capacity - header_sz);
+        total_usable += slab_usable;
     }
 
     if (total_usable == 0u) {
@@ -2390,12 +2395,13 @@ static size_t kira_vkpipe_slab_serialized_size_v3(const kira_vkpipe_slab_store_t
  * Contract: kira_vkpipe_slab_serialize_v3
  *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
  *               key_ctx->key != NULL && key_ctx->key_len >= KIRA_VKPIPE_V3_MIN_KEY_LEN.
- *   ensures:    serializes slab store in V3 format with 32B Khronos header,
- *               56B payload header (binding driver_epoch), 80B record headers
- *               with 64-bit blob_size (no UINT32_MAX or 4 MiB cap), and
- *               domain-separated HMAC-SHA256 ("KIRA-VKPIPE-TAG-V3") using the
- *               caller-supplied persistent key; wipes HMAC stack temporaries
- *               before return (stack < 1 KiB).
+ *   ensures:    fails closed (KIRA_VKPIPE_ERR_CORRUPT_DATA) if slab health
+ *               guard score >= 127; serializes slab store in V3 format with
+ *               32B Khronos header, 56B payload header (binding driver_epoch),
+ *               80B record headers with 64-bit blob_size (no UINT32_MAX or
+ *               4 MiB cap), and domain-separated HMAC-SHA256
+ *               ("KIRA-VKPIPE-TAG-V3") using the caller-supplied persistent
+ *               key; wipes HMAC stack temporaries before return (stack < 1 KiB).
  *   terminates: always, in O(entry_count + used_bytes + key_len) steps.
  *   effects:    writes out_buf and *out_written (if non-NULL); wipes out_buf
  *               on error after partial writes.
@@ -2413,6 +2419,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize_v3(
         key_ctx == NULL || key_ctx->key == NULL ||
         key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    if (kira_vkpipe_slab_health_i8(store->slab_head) >= 127) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
     if (store->entry_count > UINT32_MAX) {
         return KIRA_VKPIPE_ERR_TOO_LARGE;
@@ -4572,8 +4581,9 @@ kira_vkpipe_status_t kira_vkpipe_shard_get(
  *   ensures:    checks driver_epoch equality (returning KIRA_VKPIPE_ERR_EPOCH_MISMATCH
  *               on mismatch), deserializes V3 payload into the inactive epoch
  *               slot while keeping the prior active slot intact as the retained
- *               rollback slot, then publishes next_slot with release ordering.
- *               Leaves active slot untouched on any failure.
+ *               rollback slot, verifies slab health guard score < 127, then
+ *               publishes next_slot with release ordering. Leaves active slot
+ *               untouched on any failure.
  *   terminates: always, in O(in_len + key_len) steps.
  *   effects:    mutates inactive slot, updates active_slot and rollback_valid.
  */
@@ -4625,6 +4635,10 @@ kira_vkpipe_status_t kira_vkpipe_shard_swap_v3(
         require_gpu_match, out_loaded);
     if (st != KIRA_VKPIPE_OK) {
         return st;
+    }
+    if (kira_vkpipe_slab_health_i8(sh->slots[next_slot].slab_head) >= 127) {
+        sh->corrupt = 1u;
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
 
     sh->slot_epoch[next_slot] = key_ctx->driver_epoch;

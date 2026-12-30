@@ -1715,8 +1715,9 @@ static int8_t reg_nt_hive_score_i8(const uint8_t feat[32]);
  *   ensures:    returns 0 for non-binary text streams; for untrusted "regf"/.LOG or
  *               "hbin" binary streams, computes a 0-float INT8 anomaly score in [0, 127]
  *               via reg_nt_hive_score_i8 (CPUID-guarded AVX2 dot product or scalar
- *               fallback). Fails closed with 127 on NULL, truncated, misaligned,
- *               inconsistent-sequence, or overflowing metadata.
+ *               fallback). Strictly separates [0..126] allow vs 127 fail-closed: returns
+ *               127 on NULL, truncated, misaligned, inconsistent-sequence, or overflowing
+ *               metadata.
  *   terminates: bounded by len (single pass over base header and hbin cell headers).
  *   effects:    none (pure).
  */
@@ -1763,7 +1764,8 @@ static int8_t reg_lsm_score_untrusted_hive_i8(const uint8_t *data, size_t len) {
         if (major_ver != 1u) {
             feat[1] = 1u;
         }
-        if (bins_size == 0u || root_cell_off >= bins_size) {
+        if (bins_size == 0u || root_cell_off >= bins_size ||
+            ((size_t)bins_size - (size_t)root_cell_off) < 4u) {
             feat[2] = 1u;
         }
         uint32_t xor_sum = 0u;
@@ -1795,7 +1797,8 @@ static int8_t reg_lsm_score_untrusted_hive_i8(const uint8_t *data, size_t len) {
     uint32_t hbin_size = (uint32_t)data[0x08u] | ((uint32_t)data[0x09u] << 8) |
                          ((uint32_t)data[0x0Au] << 16) | ((uint32_t)data[0x0Bu] << 24);
     if (hbin_size < 32u || (hbin_size & 0xFFFu) != 0u ||
-        (hbin_off & 0xFFFu) != 0u || (size_t)hbin_size > len) {
+        (hbin_off & 0xFFFu) != 0u || (size_t)hbin_size > len ||
+        hbin_off > UINT32_MAX - hbin_size) {
         return 127;
     }
     size_t off = 32u;
@@ -1829,10 +1832,11 @@ static int8_t reg_lsm_score_untrusted_hive_i8(const uint8_t *data, size_t len) {
  *   ensures:    opens regular file without following symlinks (openat2 RESOLVE_NO_SYMLINKS
  *               when available, else O_NOFOLLOW | O_NONBLOCK),
  *               maps non-empty streams via mmap + MADV_DONTFORK (fail-closed) +
+ *               MADV_HUGEPAGE when expected >= 2 MiB (NO 4 MiB cap) +
  *               kira_huge_advise_region (with kira_huge_alloc + read fallback),
- *               runs reg_lsm_score_untrusted_hive_i8
- *               to fail closed on malformed/overflowing binary .LOG/.hbin/.regf streams,
- *               and parses into *reg without truncation.
+ *               runs reg_lsm_score_untrusted_hive_i8 with strict [0..126] allow vs
+ *               127 fail-closed to reject malformed/overflowing binary .LOG/.hbin/.regf
+ *               streams, and parses into *reg without truncation.
  *   terminates: bounded by regular file size (< SIZE_MAX).
  *   effects:    reads filesystem via fd, maps/unmaps memory, mutates *reg and optional *err.
  */
@@ -1886,8 +1890,14 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
             return KIRA_REG_ERR_IO;
         }
 #endif
+#ifdef MADV_HUGEPAGE
+        if (expected >= (2ULL * 1024ULL * 1024ULL)) {
+            (void)madvise(mapped, expected, MADV_HUGEPAGE);
+        }
+#endif
         (void)kira_huge_advise_region(mapped, expected);
-        if (reg_lsm_score_untrusted_hive_i8((const uint8_t *)mapped, expected) >= 64) {
+        int8_t lsm_score = reg_lsm_score_untrusted_hive_i8((const uint8_t *)mapped, expected);
+        if (lsm_score < 0 || lsm_score == 127) {
             (void)munmap(mapped, expected);
             reg_set_error(err, KIRA_REG_ERR_SYNTAX, 0, 0, "malformed binary hive metadata");
             return KIRA_REG_ERR_SYNTAX;
@@ -1931,7 +1941,8 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
     }
     buf[total] = '\0';
 
-    if (reg_lsm_score_untrusted_hive_i8((const uint8_t *)buf, total) >= 64) {
+    int8_t lsm_score = reg_lsm_score_untrusted_hive_i8((const uint8_t *)buf, total);
+    if (lsm_score < 0 || lsm_score == 127) {
         kira_huge_free(&file_buf);
         reg_set_error(err, KIRA_REG_ERR_SYNTAX, 0, 0, "malformed binary hive metadata");
         return KIRA_REG_ERR_SYNTAX;

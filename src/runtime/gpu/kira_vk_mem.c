@@ -478,8 +478,9 @@ static void kira_vkmem_arena_destroy_all(kira_vkmem_pool_t *pool) {
  * Contract: kira_vkmem_block_alloc
  *   requires:   none (pool may be NULL for standalone fallback).
  *   ensures:    returns zero-initialized block node with KIRA_VKMEM_BLOCK_MAGIC_LIVE
- *               from node_free_list, active 2 MiB arena, newly chained 2 MiB arena,
- *               or checked kira_huge_alloc fallback; returns NULL on host OOM.
+ *               from node_free_list (requiring KIRA_VKMEM_BLOCK_MAGIC_FREED),
+ *               active 2 MiB arena, newly chained 2 MiB arena, or checked
+ *               kira_huge_alloc fallback; returns NULL on host OOM.
  *   terminates: O(1).
  *   effects:    may pop pool->node_free_list, bump arena->used, chain a new
  *               2 MiB arena, or allocate via kira_vkmem_checked_calloc.
@@ -488,6 +489,9 @@ static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
     if (pool != NULL) {
         if (pool->node_free_list != NULL) {
             kira_vkmem_block_t *node = pool->node_free_list;
+            if (node->magic != KIRA_VKMEM_BLOCK_MAGIC_FREED) {
+                return NULL;
+            }
             pool->node_free_list = node->next;
             memset(node, 0, sizeof(*node));
             node->magic = KIRA_VKMEM_BLOCK_MAGIC_LIVE;
@@ -1879,8 +1883,9 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
  * Contract: kira_vkmem_pressure_anomaly_i8
  *   requires:   none (fail-closed 127 on NULL, uninitialized, or corrupted pool).
  *   ensures:    returns deterministic 0-float INT8 Q7 pressure/fragmentation
- *               anomaly score in [0, 127].
- *   terminates: bounded by highest non-empty free bucket list.
+ *               score in [0, 126] for valid pools, or 127 (fail-closed) on
+ *               invalid/corrupted state or free-bucket cycle.
+ *   terminates: bounded by pool->free_block_count iterations over hi_bucket.
  *   effects:    none (pure).
  */
 static int8_t kira_vkmem_pressure_anomaly_i8(const kira_vkmem_pool_t *pool) {
@@ -1889,32 +1894,40 @@ static int8_t kira_vkmem_pressure_anomaly_i8(const kira_vkmem_pool_t *pool) {
         pool->free_bytes != (pool->total_size - pool->used_bytes)) {
         return 127;
     }
-    uint32_t util_q7 = kira_vkmem_ratio_scaled(pool->used_bytes, pool->total_size, 127u);
+    uint32_t util_q7 = kira_vkmem_ratio_scaled(pool->used_bytes, pool->total_size, 126u);
     uint32_t frag_q7 = 0u;
     if (pool->free_bytes > 0u) {
-        if (pool->free_bitmap == 0u) {
+        if (pool->free_bitmap == 0u || pool->free_block_count == 0u) {
             return 127;
         }
         uint32_t hi_bucket = kira_vkmem_msb64((uint64_t)pool->free_bitmap);
+        if (hi_bucket >= KIRA_VKMEM_NUM_BUCKETS) {
+            return 127;
+        }
         uint64_t largest_free = 0u;
-        for (const kira_vkmem_block_t *curr = pool->free_buckets[hi_bucket];
-             curr != NULL;
-             curr = curr->free_next) {
-            if (curr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE || curr->in_use) {
+        uint64_t steps = 0u;
+        const kira_vkmem_block_t *curr = pool->free_buckets[hi_bucket];
+        while (curr != NULL) {
+            if (steps >= pool->free_block_count ||
+                curr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE ||
+                curr->in_use || !curr->in_bucket ||
+                curr->bucket_idx != (uint8_t)hi_bucket) {
                 return 127;
             }
             if (curr->size > largest_free) {
                 largest_free = curr->size;
             }
+            curr = curr->free_next;
+            steps += 1u;
         }
         if (largest_free == 0u || largest_free > pool->free_bytes) {
             return 127;
         }
-        uint32_t largest_q7 = kira_vkmem_ratio_scaled(largest_free, pool->free_bytes, 127u);
-        frag_q7 = (127u >= largest_q7) ? (127u - largest_q7) : 0u;
+        uint32_t largest_q7 = kira_vkmem_ratio_scaled(largest_free, pool->free_bytes, 126u);
+        frag_q7 = (126u >= largest_q7) ? (126u - largest_q7) : 0u;
     }
     uint32_t score = (util_q7 * 3u + frag_q7) / 4u;
-    return (score > 127u) ? (int8_t)127 : (int8_t)score;
+    return (score > 126u) ? (int8_t)126 : (int8_t)score;
 }
 
 /* ---- Study 149 S9: Generation-Tagged GPU Residency Table ---- */
@@ -4282,7 +4295,8 @@ static kira_vkmem_status_t kira_vkmem_section_release_view(
 /*
  * Contract: kira_vkmem_extpool_anomaly_i8
  *   requires:   none (fail-closed 127 on NULL, uninitialized, or corrupted pool).
- *   ensures:    returns 0-float INT8 Q7 anomaly score in [0, 127].
+ *   ensures:    returns 0-float INT8 Q7 anomaly score in [0, 126] for valid
+ *               pools, or 127 (fail-closed) on invalid/corrupted state.
  *   terminates: bounded by O(N) iterative VPN tree validation.
  *   effects:    none (read-only).
  */
@@ -4306,8 +4320,8 @@ static int8_t kira_vkmem_extpool_anomaly_i8(const kira_vkmem_extpool_t *ep) {
     if (total == 0u) {
         return 127;
     }
-    uint32_t score = kira_vkmem_ratio_scaled(ep->active_bytes, total, 127u);
-    return (score > 127u) ? (int8_t)127 : (int8_t)score;
+    uint32_t score = kira_vkmem_ratio_scaled(ep->active_bytes, total, 126u);
+    return (score > 126u) ? (int8_t)126 : (int8_t)score;
 }
 
 /*

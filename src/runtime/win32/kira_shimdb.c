@@ -3311,7 +3311,8 @@ static void kira_shimdb_unmap_file(kira_shimdb_mapped_file_t *mf) {
  *               fstat() that the fd is a regular file (S_ISREG) with non-zero
  *               size fitting in size_t and holding at least a minimal SDB/KSDB
  *               header, maps it PROT_READ | MAP_PRIVATE, closes the fd, applies
- *               best-effort HugePage advisory via kira_hugepage.h and
+ *               best-effort HugePage advisory via kira_hugepage.h (with explicit
+ *               MADV_HUGEPAGE fallback for >= 2 MiB mappings) and
  *               MADV_DONTFORK, and populates *out. Returns 0 on success or -1
  *               (fail-closed, *out zeroed, fd/mapping released) on any error.
  *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN path scan + O(1) syscalls.
@@ -3395,6 +3396,13 @@ static int kira_shimdb_map_file_nofollow(const char *path,
     if (!huge_hint && fsize >= KIRA_MTHP_64K_SIZE) {
         huge_hint = kira_huge_advise_tier(addr, fsize, kira_huge_select_tier(fsize));
     }
+#ifdef MADV_HUGEPAGE
+    if (!huge_hint && fsize >= (2ULL * 1024ULL * 1024ULL)) {
+        if (madvise(addr, fsize, MADV_HUGEPAGE) == 0) {
+            huge_hint = true;
+        }
+    }
+#endif
 #ifdef MADV_DONTFORK
     (void)madvise(addr, fsize, MADV_DONTFORK);
 #endif
@@ -3916,16 +3924,17 @@ static int sdb_parse_exe_l3_meta(const uint8_t *raw, size_t exe_off,
 
 /*
  * Contract: sdb_match_set_risk_score_i8
- *   requires:   ms != NULL; anomaly_i8 in [0, 127].
- *   ensures:    packs 32 B structural match-set features and evaluates 0-float
- *               INT8 dot product via shimdb_risk_dot_i8(); returns clamped
- *               score in [0, 127].
+ *   requires:   ms != NULL; anomaly_i8 in [0, 127] (127 or negative fails closed).
+ *   ensures:    returns 127 fail-closed when ms == NULL, anomaly_i8 < 0, or
+ *               anomaly_i8 >= 127; otherwise packs 32 B structural match-set
+ *               features and evaluates 0-float INT8 dot product via
+ *               shimdb_risk_dot_i8(), returning clamped score in [0, 127].
  *   terminates: O(1) unconditional.
  *   effects:    none (pure, zero float, zero BSS).
  */
 static int8_t sdb_match_set_risk_score_i8(const kira_sdb_match_set_t *ms,
                                           int8_t anomaly_i8) {
-    if (!ms || anomaly_i8 < 0) {
+    if (!ms || anomaly_i8 < 0 || anomaly_i8 >= 127) {
         return 127;
     }
     uint8_t feat[32];
