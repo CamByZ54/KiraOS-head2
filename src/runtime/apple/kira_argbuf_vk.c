@@ -609,7 +609,6 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
         }
     }
 
-    memset(out_layout, 0, sizeof(*out_layout));
     out_layout->mode                  = spec.mode;
     out_layout->spec                  = spec;
     out_layout->offset_alignment      = profile->offset_alignment;
@@ -859,7 +858,6 @@ int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,
         }
     }
 
-    memset(out_res, 0, sizeof(*out_res));
     out_res->mode             = layout->mode;
     out_res->heap_kind        = found->heap_kind;
     out_res->res_type         = found->res_type;

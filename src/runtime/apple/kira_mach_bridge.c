@@ -3160,8 +3160,12 @@ kira_mach_err_t kira_mach_wait_until(uint64_t deadline_ns) {
     if (deadline_ns <= now_ns) {
         return KIRA_MACH_OK;
     }
+    uint64_t sec_u64 = deadline_ns / KIRA_MACH_NSEC_PER_SEC;
+    if (sec_u64 > (uint64_t)INT64_MAX) {
+        return KIRA_MACH_ERR_INVALID;
+    }
     struct timespec abs_ts;
-    abs_ts.tv_sec = (time_t)(deadline_ns / KIRA_MACH_NSEC_PER_SEC);
+    abs_ts.tv_sec = (time_t)sec_u64;
     abs_ts.tv_nsec = (long)(deadline_ns % KIRA_MACH_NSEC_PER_SEC);
     int s_rc;
     do {
@@ -3185,7 +3189,9 @@ kira_mach_err_t kira_mach_trap_dispatch(kira_mach_bridge_ctx_t *ctx,
         return KIRA_MACH_ERR_INVALID;
     }
     *out_ret = 0u;
-    ctx->traps_dispatched++;
+    if (ctx->traps_dispatched < UINT64_MAX) {
+        ctx->traps_dispatched++;
+    }
 
     switch (trap_nr) {
     case KIRA_MACH_TRAP_TASK_SELF: {

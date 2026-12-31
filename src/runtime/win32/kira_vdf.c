@@ -72,12 +72,14 @@ static void vdf_arena_free(vdf_arena_t *arena) {
 /*
  * Contract: vdf_arena_alloc
  *   requires:   arena != NULL && size > 0 && align is a power of two.
- *   ensures:    returns align-aligned zeroed pointer from a >= 2 MiB HugePage-aligned
- *               slab (no 4 MiB cap), or NULL on OOM/overflow.
+ *   ensures:    returns align-aligned pointer (zeroed when zero_init is true)
+ *               from a >= 2 MiB HugePage-aligned slab (no 4 MiB cap), or NULL
+ *               on OOM/overflow.
  *   terminates: O(1) amortized.
  *   effects:    mutates *arena (may allocate a new >= 2 MiB HugePage slab).
  */
-static void *vdf_arena_alloc(vdf_arena_t *arena, size_t size, size_t align) {
+static void *vdf_arena_alloc(vdf_arena_t *arena, size_t size, size_t align,
+                             bool zero_init) {
     if (!arena || size == 0U || !kira_huge_truss_is_pow2(align)) {
         return NULL;
     }
@@ -88,7 +90,9 @@ static void *vdf_arena_alloc(vdf_arena_t *arena, size_t size, size_t align) {
             aligned_off <= slab->cap &&
             size <= slab->cap - aligned_off) {
             void *ptr = (uint8_t *)slab->buf.ptr + aligned_off;
-            memset(ptr, 0, size);
+            if (zero_init) {
+                memset(ptr, 0, size);
+            }
             slab->used = aligned_off + size;
             return ptr;
         }
@@ -121,7 +125,9 @@ static void *vdf_arena_alloc(vdf_arena_t *arena, size_t size, size_t align) {
     arena->head = new_slab;
 
     void *ptr = (uint8_t *)hbuf.ptr + hdr_size;
-    memset(ptr, 0, size);
+    if (zero_init && hbuf.mapped_len == 0U) {
+        memset(ptr, 0, size);
+    }
     return ptr;
 }
 
@@ -247,7 +253,7 @@ static char *vdf_arena_strndup(vdf_arena_t *arena, const char *src, size_t n) {
     if (!arena) {
         return vdf_strndup(src, n);
     }
-    char *copy = (char *)vdf_arena_alloc(arena, n + 1U, 1U);
+    char *copy = (char *)vdf_arena_alloc(arena, n + 1U, 1U, false);
     if (!copy) {
         return NULL;
     }
@@ -398,7 +404,7 @@ static kira_vdf_node_t *node_create(vdf_arena_t *arena, const char *key,
                                     size_t key_len, kira_vdf_node_type_t type) {
     kira_vdf_node_t *node = arena
         ? (kira_vdf_node_t *)vdf_arena_alloc(arena, sizeof(kira_vdf_node_t),
-                                             _Alignof(kira_vdf_node_t))
+                                             _Alignof(kira_vdf_node_t), true)
         : (kira_vdf_node_t *)calloc(1U, sizeof(kira_vdf_node_t));
     if (!node) {
         return NULL;
@@ -475,7 +481,7 @@ static int node_add_child(vdf_arena_t *arena, kira_vdf_node_t *parent,
         if (arena) {
             grown = (kira_vdf_node_t **)vdf_arena_alloc(
                 arena, total_ptrs * sizeof(kira_vdf_node_t *),
-                _Alignof(kira_vdf_node_t *));
+                _Alignof(kira_vdf_node_t *), true);
             if (!grown) {
                 return KIRA_VDF_ERR_NOMEM;
             }

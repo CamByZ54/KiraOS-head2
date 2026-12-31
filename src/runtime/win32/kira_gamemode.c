@@ -2781,64 +2781,69 @@ int kira_gm_apply_job_batch_l3(const pid_t *pids,
         eco_mask = fg_mask;
     }
 
+    const uint32_t fg_ideal_cpu = kira_gm_lowest_set_bit(fg_mask);
+    const uint32_t eco_ideal_cpu = kira_gm_lowest_set_bit(eco_mask);
+
+    uint32_t fg_umax = thermal_throttled ? 768u : KIRA_GM_UCLAMP_MAX;
+    if (fg_umax > base_uclamp_max) {
+        fg_umax = base_uclamp_max;
+    }
+    uint32_t fg_umin = thermal_throttled ? 0u : base_uclamp_min;
+    if (fg_umin > 768u) {
+        fg_umin = 768u;
+    }
+    if (fg_umin > fg_umax) {
+        fg_umin = fg_umax;
+    }
+    const kira_gm_ioprio_class_t fg_cls = thermal_throttled
+        ? KIRA_GM_IOPRIO_CLASS_BE
+        : KIRA_GM_IOPRIO_CLASS_RT;
+    const uint8_t fg_lvl = thermal_throttled ? 2u : 0u;
+    const uint16_t fg_ioprio_enc = kira_gm_ioprio_encode(fg_cls, fg_lvl);
+    const int8_t fg_base_prio = (int8_t)(thermal_throttled ? -4 : -10);
+
+    uint32_t eco_umax = KIRA_GM_ECO_UCLAMP_MAX;
+    if (eco_umax > base_uclamp_max) {
+        eco_umax = base_uclamp_max;
+    }
+    const uint16_t eco_ioprio_enc = kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_IDLE, 7u);
+
     uint64_t digest = KIRA_GM_FNV1A64_OFFSET;
     int applied_count = 0;
 
     for (size_t i = 0u; i < job_count; ++i) {
         kira_gm_job_contract_t *c = &entries[i];
-        memset(c, 0, sizeof(*c));
         c->pid = pids[i];
         c->role = roles[i];
 
         if (roles[i] == KIRA_GM_ROLE_GAME_FG) {
-            uint32_t fg_umax = thermal_throttled ? 768u : KIRA_GM_UCLAMP_MAX;
-            if (fg_umax > base_uclamp_max) {
-                fg_umax = base_uclamp_max;
-            }
-            uint32_t fg_umin = thermal_throttled ? 0u : base_uclamp_min;
-            if (fg_umin > 768u) {
-                fg_umin = 768u;
-            }
-            if (fg_umin > fg_umax) {
-                fg_umin = fg_umax;
-            }
-            kira_gm_ioprio_class_t fg_cls = thermal_throttled
-                ? KIRA_GM_IOPRIO_CLASS_BE
-                : KIRA_GM_IOPRIO_CLASS_RT;
-            uint8_t fg_lvl = thermal_throttled ? 2u : 0u;
-
             c->affinity_mask = fg_mask;
-            c->ideal_cpu = kira_gm_lowest_set_bit(fg_mask);
+            c->ideal_cpu = fg_ideal_cpu;
             c->uclamp_min = fg_umin;
             c->uclamp_max = fg_umax;
             c->ioprio_class = (uint8_t)fg_cls;
             c->ioprio_level = fg_lvl;
-            c->ioprio_encoded = kira_gm_ioprio_encode(fg_cls, fg_lvl);
+            c->ioprio_encoded = fg_ioprio_enc;
             c->missed_deadline = missed_deadline;
 
             c->slot.affinity_mask = fg_mask;
             c->slot.soft_mask = fg_mask;
             c->slot.p_core_mask = fg_mask;
             c->slot.seq = (uint64_t)i;
-            c->slot.base_prio = (int8_t)(thermal_throttled ? -4 : -10);
+            c->slot.base_prio = fg_base_prio;
             c->slot.dyn_boost = 0;
             c->slot.lsm_score = 0;
             c->slot.missed_deadlines = 0u;
 
             c->apply_rc = kira_gm_step_contract(&c->slot, missed_deadline, thermal_pressure_i8);
         } else {
-            uint32_t eco_umax = KIRA_GM_ECO_UCLAMP_MAX;
-            if (eco_umax > base_uclamp_max) {
-                eco_umax = base_uclamp_max;
-            }
-
             c->affinity_mask = eco_mask;
-            c->ideal_cpu = kira_gm_lowest_set_bit(eco_mask);
+            c->ideal_cpu = eco_ideal_cpu;
             c->uclamp_min = 0u;
             c->uclamp_max = eco_umax;
             c->ioprio_class = (uint8_t)KIRA_GM_IOPRIO_CLASS_IDLE;
             c->ioprio_level = 7u;
-            c->ioprio_encoded = kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_IDLE, 7u);
+            c->ioprio_encoded = eco_ioprio_enc;
             c->missed_deadline = false;
 
             c->slot.affinity_mask = eco_mask;

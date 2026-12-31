@@ -1169,7 +1169,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
             goto fail;
         }
 
-        if (pos < win_off || (pos - win_off) + KIRA_MACHO_LC_HEADER_SIZE > (uint64_t)win_len) {
+        if (pos < win_off ||
+            (uint64_t)win_len < (uint64_t)KIRA_MACHO_LC_HEADER_SIZE ||
+            (pos - win_off) > (uint64_t)win_len - (uint64_t)KIRA_MACHO_LC_HEADER_SIZE) {
             uint64_t rem = cmd_end - pos;
             size_t to_read = (rem > sizeof(win)) ? sizeof(win) : (size_t)rem;
             err = pread_exact(fd, win, to_read, slice_offset + pos);
@@ -1199,7 +1201,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
         }
 
         if ((uint64_t)cmdsize <= sizeof(win)) {
-            if (pos < win_off || (pos - win_off) + (uint64_t)cmdsize > (uint64_t)win_len) {
+            if (pos < win_off ||
+                (uint64_t)win_len < (uint64_t)cmdsize ||
+                (pos - win_off) > (uint64_t)win_len - (uint64_t)cmdsize) {
                 uint64_t rem = cmd_end - pos;
                 size_t to_read = (rem > sizeof(win)) ? sizeof(win) : (size_t)rem;
                 err = pread_exact(fd, win, to_read, slice_offset + pos);

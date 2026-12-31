@@ -1511,7 +1511,8 @@ static int bplist_stage_and_verify_offset_table(const uint8_t *buf,
                      (input_len >= KIRA_HUGEPAGE_SIZE);
     int rc = use_arena
                  ? plist_stage_arena_alloc(table_bytes, true, &stage)
-                 : (kira_huge_alloc(table_bytes, true, &stage)
+                 : (kira_huge_alloc(table_bytes, true, &stage) &&
+                    kira_huge_truss_buf_valid(&stage, table_bytes)
                         ? KIRA_PLIST_OK
                         : KIRA_PLIST_ERR_OVERFLOW);
     if (rc != KIRA_PLIST_OK || stage.ptr == NULL) {
@@ -3082,7 +3083,8 @@ static int doc_arena_grow(void **ptr_ref, uint32_t *cap_ref, kira_huge_buf_t *ar
                           size_t elem_sz, uint32_t count_used, uint32_t need,
                           uint32_t init_cap, uint32_t max_cap) {
     if (ptr_ref == NULL || cap_ref == NULL || arena == NULL || elem_sz == 0u ||
-        max_cap == 0u || need > max_cap) {
+        init_cap == 0u || max_cap == 0u || need > max_cap ||
+        count_used > *cap_ref || count_used > need) {
         return KIRA_PLIST_ERR_OVERFLOW;
     }
     if (need <= *cap_ref) {
@@ -6230,49 +6232,49 @@ int kira_plist_selftest(void) {
     /* XML nesting-depth bomb (> KIRA_PLIST_MAX_DEPTH) must fail closed with DEPTH */
     {
         char xml_depth_bomb[768];
-        size_t pos = 0u;
+        size_t dpos = 0u;
         static const char xhdr[] = "<plist><dict><key>a</key>";
         static const char xopen[] = "<array>";
         static const char xclose[] = "</array>";
         static const char xftr[] = "</dict></plist>";
-        memcpy(xml_depth_bomb + pos, xhdr, sizeof(xhdr) - 1u);
-        pos += sizeof(xhdr) - 1u;
+        memcpy(xml_depth_bomb + dpos, xhdr, sizeof(xhdr) - 1u);
+        dpos += sizeof(xhdr) - 1u;
         for (uint32_t d = 0u; d < KIRA_PLIST_MAX_DEPTH + 2u; d++) {
-            memcpy(xml_depth_bomb + pos, xopen, sizeof(xopen) - 1u);
-            pos += sizeof(xopen) - 1u;
+            memcpy(xml_depth_bomb + dpos, xopen, sizeof(xopen) - 1u);
+            dpos += sizeof(xopen) - 1u;
         }
         for (uint32_t d = 0u; d < KIRA_PLIST_MAX_DEPTH + 2u; d++) {
-            memcpy(xml_depth_bomb + pos, xclose, sizeof(xclose) - 1u);
-            pos += sizeof(xclose) - 1u;
+            memcpy(xml_depth_bomb + dpos, xclose, sizeof(xclose) - 1u);
+            dpos += sizeof(xclose) - 1u;
         }
-        memcpy(xml_depth_bomb + pos, xftr, sizeof(xftr) - 1u);
-        pos += sizeof(xftr) - 1u;
-        if (kira_plist_parse_buf((const uint8_t *)xml_depth_bomb, pos, &info) != KIRA_PLIST_ERR_DEPTH) {
+        memcpy(xml_depth_bomb + dpos, xftr, sizeof(xftr) - 1u);
+        dpos += sizeof(xftr) - 1u;
+        if (kira_plist_parse_buf((const uint8_t *)xml_depth_bomb, dpos, &info) != KIRA_PLIST_ERR_DEPTH) {
             return -57;
         }
     }
 
     /* Acyclic bplist00 nesting-depth bomb (> KIRA_PLIST_MAX_DEPTH) must fail with DEPTH */
     {
-        const uint32_t n_objs = KIRA_PLIST_MAX_DEPTH + 3u;
+        const uint32_t depth_objs = KIRA_PLIST_MAX_DEPTH + 3u;
         uint8_t bp_depth[8u + (KIRA_PLIST_MAX_DEPTH + 3u) * 3u + 32u];
-        size_t off_tbl = 8u + (size_t)(n_objs - 1u) * 2u + 1u;
-        size_t total = off_tbl + (size_t)n_objs + 32u;
+        size_t depth_off_tbl = 8u + (size_t)(depth_objs - 1u) * 2u + 1u;
+        size_t total = depth_off_tbl + (size_t)depth_objs + 32u;
         memcpy(bp_depth, "bplist00", 8u);
-        for (uint32_t i = 0u; i < n_objs - 1u; i++) {
+        for (uint32_t i = 0u; i < depth_objs - 1u; i++) {
             bp_depth[8u + i * 2u] = 0xA1u;
             bp_depth[8u + i * 2u + 1u] = (uint8_t)(i + 1u);
-            bp_depth[off_tbl + i] = (uint8_t)(8u + i * 2u);
+            bp_depth[depth_off_tbl + i] = (uint8_t)(8u + i * 2u);
         }
-        bp_depth[8u + (n_objs - 1u) * 2u] = 0x09u; /* leaf: true */
-        bp_depth[off_tbl + (n_objs - 1u)] = (uint8_t)(8u + (n_objs - 1u) * 2u);
-        uint8_t *tr = bp_depth + off_tbl + n_objs;
+        bp_depth[8u + (depth_objs - 1u) * 2u] = 0x09u; /* leaf: true */
+        bp_depth[depth_off_tbl + (depth_objs - 1u)] = (uint8_t)(8u + (depth_objs - 1u) * 2u);
+        uint8_t *tr = bp_depth + depth_off_tbl + depth_objs;
         memset(tr, 0, 32u);
         tr[6] = 1u;
         tr[7] = 1u;
-        selftest_put_be64(tr + 8, (uint64_t)n_objs);
+        selftest_put_be64(tr + 8, (uint64_t)depth_objs);
         selftest_put_be64(tr + 16, 0u);
-        selftest_put_be64(tr + 24, (uint64_t)off_tbl);
+        selftest_put_be64(tr + 24, (uint64_t)depth_off_tbl);
         if (kira_plist_parse_buf(bp_depth, total, &info) != KIRA_PLIST_ERR_DEPTH) {
             return -58;
         }

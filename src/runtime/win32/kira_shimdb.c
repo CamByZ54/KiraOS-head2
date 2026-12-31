@@ -3392,17 +3392,12 @@ static int kira_shimdb_map_file_nofollow(const char *path,
         return -1;
     }
 
-    bool huge_hint = kira_huge_advise_region(addr, fsize);
-    if (!huge_hint && fsize >= KIRA_MTHP_64K_SIZE) {
+    bool huge_hint = false;
+    if (fsize >= KIRA_HUGEPAGE_SIZE) {
+        huge_hint = kira_huge_advise_region(addr, fsize);
+    } else if (fsize >= KIRA_MTHP_64K_SIZE) {
         huge_hint = kira_huge_advise_tier(addr, fsize, kira_huge_select_tier(fsize));
     }
-#ifdef MADV_HUGEPAGE
-    if (!huge_hint && fsize >= KIRA_HUGEPAGE_SIZE) {
-        if (madvise(addr, fsize, MADV_HUGEPAGE) == 0) {
-            huge_hint = true;
-        }
-    }
-#endif
 #ifdef MADV_DONTFORK
     (void)madvise(addr, fsize, MADV_DONTFORK);
 #endif

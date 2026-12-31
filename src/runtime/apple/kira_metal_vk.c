@@ -6427,8 +6427,12 @@ static int kira_metal_vk_arg_ring_stage(kira_metal_vk_arg_ring_t *ring,
         if (ring->used > 0U && ring->tail <= len) {
             return KIRA_METAL_ERR_BOUNDS;
         }
-        pad = 0U;
+        pad = (ring->used > 0U) ? (ring->capacity - ring->head) : 0U;
     } else {
+        if (ring->used > 0U && ring->head < ring->tail &&
+            (aligned_head >= ring->tail || len > ring->tail - aligned_head)) {
+            return KIRA_METAL_ERR_BOUNDS;
+        }
         pad = aligned_head - ring->head;
     }
     if (len > SIZE_MAX - pad) {
@@ -6474,7 +6478,9 @@ static uint8_t kira_metal_vk_score_arg_ring_pressure(
         return 127U;
     }
 
-    util_score = ((uint64_t)ring->used * 100ULL) / (uint64_t)ring->capacity;
+    util_score = ((uint64_t)ring->used <= UINT64_MAX / 100ULL)
+                     ? (((uint64_t)ring->used * 100ULL) / (uint64_t)ring->capacity)
+                     : 100ULL;
     desc_penalty = (uint64_t)(descriptor_writes / 64U);
     bda_penalty = (uint64_t)(bda_refs / 16U);
 

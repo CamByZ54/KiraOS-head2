@@ -359,14 +359,8 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
             memset(out, 0, sizeof(*out));
             return KIRA_BBOX_ERR_NOMEM;
         }
-        if (!out->buf.hugepage_hint) {
-            out->buf.hugepage_hint =
-                kira_huge_advise_tier(out->buf.ptr, out->buf.mapped_len, KIRA_HUGE_TIER_2M);
-            if (!out->buf.hugepage_hint) {
-                out->buf.hugepage_hint =
-                    kira_huge_advise_collapse(out->buf.ptr, out->buf.mapped_len);
-            }
-        }
+        /* kira_huge_alloc already applies MADV_HUGEPAGE for >= 2 MiB mappings;
+         * avoid duplicate madvise and synchronous MADV_COLLAPSE latency spikes. */
     }
     out->requested_bytes = parcel_bytes;
     out->transport_flags = flags;

@@ -797,8 +797,9 @@ kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
 
     /* Shift right from target_pos to preserve sorted order */
     uint32_t pos = target_pos;
-    for (uint32_t k = target->count; k > pos; --k) {
-        target->vads[k] = target->vads[k - 1u];
+    if (pos < target->count) {
+        memmove(&target->vads[pos + 1u], &target->vads[pos],
+                (size_t)(target->count - pos) * sizeof(target->vads[0]));
     }
 
     kira_l3_pvm_vad_t *v = &target->vads[pos];
@@ -872,8 +873,9 @@ kira_pvm_err_t kira_l3_pvm_unmap(kira_l3_pvm_t *l3, uint64_t base) {
                 if (l3->active_vads > 0u) {
                     l3->active_vads--;
                 }
-                for (uint32_t k = mid; k + 1u < a->count; ++k) {
-                    a->vads[k] = a->vads[k + 1u];
+                if (mid + 1u < a->count) {
+                    memmove(&a->vads[mid], &a->vads[mid + 1u],
+                            (size_t)(a->count - (mid + 1u)) * sizeof(a->vads[0]));
                 }
                 a->count--;
                 memset(&a->vads[a->count], 0, sizeof(a->vads[0]));
