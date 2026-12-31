@@ -3117,16 +3117,47 @@ typedef struct KiraElfCtx {
     uint64_t     node_count;
 } KiraElfCtx;
 
+/*
+ * Return the cached subtree height of an AVL VAD node.
+ *
+ * Contract:
+ *   requires:   n == NULL || n points to a valid KiraVadNode.
+ *   ensures:    Returns n->height when n != NULL, else 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static uint32_t vad_height(const KiraVadNode *n) {
     return (n != NULL) ? n->height : 0U;
 }
 
+/*
+ * Recompute an AVL VAD node's cached height from its children.
+ *
+ * Contract:
+ *   requires:   n == NULL || n points to a writable KiraVadNode.
+ *   ensures:    When n != NULL, sets n->height = max(height(left), height(right)) + 1;
+ *               no-op when n == NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates n->height only.
+ */
 static void vad_update_height(KiraVadNode *n) {
+    if (n == NULL) {
+        return;
+    }
     uint32_t hl = vad_height(n->left);
     uint32_t hr = vad_height(n->right);
     n->height = ((hl > hr) ? hl : hr) + 1U;
 }
 
+/*
+ * Compute the AVL balance factor (left height minus right height).
+ *
+ * Contract:
+ *   requires:   n == NULL || n points to a valid KiraVadNode.
+ *   ensures:    Returns height(left) - height(right) when n != NULL, else 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static int vad_balance_factor(const KiraVadNode *n) {
     if (n == NULL) {
         return 0;
@@ -3134,7 +3165,20 @@ static int vad_balance_factor(const KiraVadNode *n) {
     return (int)vad_height(n->left) - (int)vad_height(n->right);
 }
 
+/*
+ * Perform an AVL right rotation around y.
+ *
+ * Contract:
+ *   requires:   y == NULL || (y and y->left point to valid writable KiraVadNodes).
+ *   ensures:    Returns the rotated subtree root with updated heights; returns y
+ *               unchanged if y == NULL || y->left == NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Rewires child pointers and updates heights of y and its left child.
+ */
 static KiraVadNode *vad_rotate_right(KiraVadNode *y) {
+    if (y == NULL || y->left == NULL) {
+        return y;
+    }
     KiraVadNode *x = y->left;
     KiraVadNode *t2 = x->right;
     x->right = y;
@@ -3144,7 +3188,20 @@ static KiraVadNode *vad_rotate_right(KiraVadNode *y) {
     return x;
 }
 
+/*
+ * Perform an AVL left rotation around x.
+ *
+ * Contract:
+ *   requires:   x == NULL || (x and x->right point to valid writable KiraVadNodes).
+ *   ensures:    Returns the rotated subtree root with updated heights; returns x
+ *               unchanged if x == NULL || x->right == NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Rewires child pointers and updates heights of x and its right child.
+ */
 static KiraVadNode *vad_rotate_left(KiraVadNode *x) {
+    if (x == NULL || x->right == NULL) {
+        return x;
+    }
     KiraVadNode *y = x->right;
     KiraVadNode *t2 = y->left;
     y->left = x;
@@ -3205,7 +3262,21 @@ static const KiraVadNode *kira_elf_vad_find(const KiraElfCtx *ctx, uint64_t addr
     return NULL;
 }
 
+/*
+ * Insert a disjoint KiraVadNode into an AVL subtree and rebalance.
+ *
+ * Contract:
+ *   requires:   node == NULL || valid AVL subtree; fresh != NULL with disjoint
+ *               [fresh->start, fresh->end) range and height == 1.
+ *   ensures:    Returns the rebalanced AVL subtree root containing fresh;
+ *               returns node unchanged if fresh == NULL.
+ *   terminates: Always terminates in O(height) = O(log n) time.
+ *   effects:    Mutates subtree child pointers and cached node heights.
+ */
 static KiraVadNode *vad_insert_avl(KiraVadNode *node, KiraVadNode *fresh) {
+    if (fresh == NULL) {
+        return node;
+    }
     if (node == NULL) {
         return fresh;
     }
@@ -3234,6 +3305,15 @@ static KiraVadNode *vad_insert_avl(KiraVadNode *node, KiraVadNode *fresh) {
     return node;
 }
 
+/*
+ * Recursively free all nodes in a KiraVadNode subtree.
+ *
+ * Contract:
+ *   requires:   node == NULL || heap-allocated tree of unique KiraVadNodes.
+ *   ensures:    Every node in the subtree is freed; no-op when node == NULL.
+ *   terminates: Always terminates in O(n) time (tree is finite and acyclic).
+ *   effects:    Calls free() on each node in post-order.
+ */
 static void vad_free_nodes(KiraVadNode *node) {
     if (node == NULL) {
         return;
@@ -3243,6 +3323,16 @@ static void vad_free_nodes(KiraVadNode *node) {
     free(node);
 }
 
+/*
+ * Release all VAD nodes owned by ctx and reset the context to empty.
+ *
+ * Contract:
+ *   requires:   ctx == NULL || ctx points to a writable initialized KiraElfCtx.
+ *   ensures:    When ctx != NULL, frees all nodes and sets vad_root = NULL and
+ *               node_count = 0; no-op when ctx == NULL.
+ *   terminates: Always terminates in O(node_count) time.
+ *   effects:    Frees heap-allocated VAD nodes and zeroes ctx fields.
+ */
 static void kira_elf_vad_free(KiraElfCtx *ctx) {
     if (ctx == NULL) {
         return;

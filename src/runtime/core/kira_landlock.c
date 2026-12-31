@@ -2884,9 +2884,6 @@ int kira_ll_open_confined_path(const char *raw_path,
         }
 
         int next_fd = openat(cur_fd, seg, flags);
-        if (next_fd < 0 && is_last && allow_symlink_leaf && errno == ELOOP) {
-            next_fd = openat(cur_fd, seg, O_PATH | O_CLOEXEC);
-        }
         if (next_fd < 0) {
             int err = errno;
             close(cur_fd);
@@ -3546,10 +3543,12 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
     bool abi_downgrade = (ev->abi_version < (int32_t)KIRA_LL_ABI_MIN) ||
                          (ev->require_landlock &&
                           ((((ev->req_rights & KIRA_LL_FS_REFER) != 0ULL) &&
-                            (ev->op == KIRA_LL_OP_PATH_ACCESS) &&
+                            (ev->op == KIRA_LL_OP_PATH_ACCESS ||
+                             ev->op == KIRA_LL_OP_RULESET_LOAD) &&
                             ev->abi_version < (int32_t)KIRA_LL_ABI_V2) ||
                            (((ev->req_rights & KIRA_LL_FS_TRUNCATE) != 0ULL) &&
-                            (ev->op == KIRA_LL_OP_PATH_ACCESS) &&
+                            (ev->op == KIRA_LL_OP_PATH_ACCESS ||
+                             ev->op == KIRA_LL_OP_RULESET_LOAD) &&
                             ev->abi_version < (int32_t)KIRA_LL_ABI_V3) ||
                            ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
                             ev->abi_version < (int32_t)KIRA_LL_ABI_V4) ||

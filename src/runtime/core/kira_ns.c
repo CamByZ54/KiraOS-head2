@@ -402,14 +402,15 @@ uint32_t kira_ns_diff(const kira_ns_snapshot_t *a, const kira_ns_snapshot_t *b) 
 /*
  * Contract: read_int64_file
  *   requires:   path != NULL && out_val != NULL.
- *   ensures:    reads a single signed 64-bit integer from path into *out_val;
- *               fails closed if the file exceeds 63 bytes or contains trailing non-whitespace;
- *               returns 0 or -1.
+ *   ensures:    rejects control chars and '..' in path; reads a single signed 64-bit integer
+ *               from path into *out_val; fails closed if the file exceeds 63 bytes or contains
+ *               trailing non-whitespace; returns 0 or -1.
  *   terminates: always (bounded 64-byte read).
  *   effects:    opens/reads/closes path; writes *out_val on 0.
  */
 static int read_int64_file(const char *path, int64_t *out_val) {
-    if (path == NULL || out_val == NULL) {
+    if (path == NULL || out_val == NULL ||
+        has_control_chars(path) || has_dotdot_segment(path)) {
         return -1;
     }
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -746,12 +747,14 @@ static bool has_control_chars(const char *s) {
 /*
  * Contract: mkdir_p
  *   requires:   path != NULL && path[0] == '/'.
- *   ensures:    creates missing directory components and verifies each is a directory via lstat; returns 0 or -1.
+ *   ensures:    rejects control chars and '..' in path; creates missing directory components and
+ *               verifies each is a directory via lstat; returns 0 or -1.
  *   terminates: always (bounded by KIRA_NS_PATH_MAX).
  *   effects:    creates directories on filesystem.
  */
 static int mkdir_p(const char *path, mode_t mode) {
-    if (path == NULL || path[0] != '/') {
+    if (path == NULL || path[0] != '/' ||
+        has_control_chars(path) || has_dotdot_segment(path)) {
         return -1;
     }
 
@@ -3081,8 +3084,9 @@ static int parse_id_map_line(const char *line,
  * Contract: parse_mountinfo_line
  *   requires:   line != NULL && entry != NULL.
  *   ensures:    parses one /proc/<pid>/mountinfo line strictly without sscanf overflow UB
- *               into *entry; rejects control chars (except '\t'/'\n'), invalid shared/master
- *               group IDs, and fs_type truncation; returns 0 on valid line or -1.
+ *               into *entry; rejects control chars (except '\t'/'\n'), non-absolute or '..'
+ *               mount points, invalid shared/master group IDs, and fs_type truncation;
+ *               returns 0 on valid line or -1.
  *   terminates: always (bounded by line length).
  *   effects:    writes *entry.
  */
@@ -3157,6 +3161,10 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
         entry->mount_point[mp_len++] = *p++;
     }
     entry->mount_point[mp_len] = '\0';
+    if (mp_len == 0U || entry->mount_point[0] != '/' ||
+        has_dotdot_segment(entry->mount_point)) {
+        return -1;
+    }
 
     /* Parse mount_options (field 6) in place for "ro" */
     while (*p == ' ' || *p == '\t') {
@@ -4380,6 +4388,8 @@ int kira_ns_hardening_selftest(void) {
     if (parse_mountinfo_line("1 0 0:1 / / rw shared:abc - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
         parse_mountinfo_line("1 0 0:1 / / rw master: - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
         parse_mountinfo_line("1 0 0:1 / / rw\r - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
+        parse_mountinfo_line("1 0 0:1 / rel/mnt rw - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
+        parse_mountinfo_line("1 0 0:1 / /tmp/../etc rw - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
         parse_mountinfo_line(
             "1 0 0:1 / / rw - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa src rw\n",
             &mi_tmp) != -1) {

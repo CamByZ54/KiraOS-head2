@@ -297,9 +297,7 @@ static bool wd_is_safe_local_path(const char *path) {
     size_t len = strlen(path);
     for (size_t i = 0U; i < len; i++) {
         unsigned char c = (unsigned char)path[i];
-        if (c < 0x20U || c >= 0x7FU || c == ';' || c == '|' || c == '&' ||
-            c == '$' || c == '`' || c == '<' || c == '>' || c == '\\' ||
-            c == '\'' || c == '"' || c == '\n' || c == '\r') {
+        if (c < 0x20U || c >= 0x7FU || wd_is_shell_metachar((char)c)) {
             return false;
         }
         if (c == '/' && i + 1U < len && path[i + 1U] == '/') {
@@ -314,16 +312,15 @@ static bool wd_is_safe_local_path(const char *path) {
             (i + 2U == len || path[i + 2U] == '/')) {
             return false;
         }
-        if (c == '%' && i + 2U < len &&
-            ((path[i + 1U] == '2' && (path[i + 2U] == 'f' || path[i + 2U] == 'F')) ||
-             (path[i + 1U] == '5' && (path[i + 2U] == 'c' || path[i + 2U] == 'C')))) {
-            return false;
-        }
-        if (c == '%' && i + 5U < len && path[i + 1U] == '2' &&
-            (path[i + 2U] == 'e' || path[i + 2U] == 'E') &&
-            path[i + 3U] == '%' && path[i + 4U] == '2' &&
-            (path[i + 5U] == 'e' || path[i + 5U] == 'E')) {
-            return false;
+        /* Reject percent-encoded NUL (%00), dots (%2e), and path separators (%2f, %5c) */
+        if (c == '%' && i + 2U < len) {
+            unsigned char h1 = (unsigned char)wd_ascii_tolower((unsigned char)path[i + 1U]);
+            unsigned char h2 = (unsigned char)wd_ascii_tolower((unsigned char)path[i + 2U]);
+            if ((h1 == '0' && h2 == '0') ||
+                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c')) {
+                return false;
+            }
         }
     }
     return true;
@@ -480,19 +477,15 @@ static bool wd_zip_entry_is_safe(const uint8_t *name, size_t name_len) {
         if (c < 0x20U || c == 0x7FU || c == '\\') {
             return false;
         }
-        /* Reject URL-encoded path separators (%2f, %5c) and traversal (%2e%2e) */
-        if (c == '%' && i + 2U < name_len &&
-            ((name[i + 1U] == '2' && (name[i + 2U] == 'f' || name[i + 2U] == 'F')) ||
-             (name[i + 1U] == '5' && (name[i + 2U] == 'c' || name[i + 2U] == 'C')))) {
-            return false;
-        }
-        if (c == '%' && i + 5U < name_len &&
-            name[i + 1U] == '2' &&
-            (name[i + 2U] == 'e' || name[i + 2U] == 'E') &&
-            name[i + 3U] == '%' &&
-            name[i + 4U] == '2' &&
-            (name[i + 5U] == 'e' || name[i + 5U] == 'E')) {
-            return false;
+        /* Reject percent-encoded NUL (%00), dots (%2e), and path separators (%2f, %5c) */
+        if (c == '%' && i + 2U < name_len) {
+            unsigned char h1 = (unsigned char)wd_ascii_tolower(name[i + 1U]);
+            unsigned char h2 = (unsigned char)wd_ascii_tolower(name[i + 2U]);
+            if ((h1 == '0' && h2 == '0') ||
+                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c')) {
+                return false;
+            }
         }
         if (c == '/') {
             size_t seg_len = i - seg_start;
@@ -2320,6 +2313,16 @@ static bool wd_has_unsafe_path_chars_or_dotdot(const char *path, size_t len) {
         if (c == '.' && (i == 0U || path[i - 1U] == '/') &&
             (i + 1U == len || path[i + 1U] == '/')) {
             return true;
+        }
+        /* Reject percent-encoded NUL (%00), dots (%2e), and path separators (%2f, %5c) */
+        if (c == '%' && i + 2U < len) {
+            unsigned char h1 = (unsigned char)wd_ascii_tolower((unsigned char)path[i + 1U]);
+            unsigned char h2 = (unsigned char)wd_ascii_tolower((unsigned char)path[i + 2U]);
+            if ((h1 == '0' && h2 == '0') ||
+                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c')) {
+                return true;
+            }
         }
     }
     return false;

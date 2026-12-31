@@ -510,7 +510,11 @@ static bool aks_fill_random(uint8_t *buf, size_t len) {
 
     int fd;
     do {
-        fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        int open_flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        open_flags |= O_NOFOLLOW;
+#endif
+        fd = open("/dev/urandom", open_flags);
     } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         while (offset < len) {
@@ -3878,8 +3882,13 @@ static bool aks_staging_write(aks_staging_buf_t *stage, const void *src, size_t 
     if (len == 0U) {
         return true;
     }
-    if (src == NULL || stage->used_bytes > stage->requested_bytes ||
-        len > (stage->requested_bytes - stage->used_bytes)) {
+    size_t cap = stage->requested_bytes;
+    if (stage->arena.mapped_len > 0U && stage->arena.mapped_len < cap) {
+        cap = stage->arena.mapped_len;
+    }
+    if (src == NULL || stage->used_bytes > cap ||
+        len > (cap - stage->used_bytes) ||
+        !kira_huge_truss_range_valid(stage->arena.ptr, stage->used_bytes + len)) {
         return false;
     }
     uint8_t *dst = (uint8_t *)stage->arena.ptr + stage->used_bytes;
@@ -3901,11 +3910,15 @@ static void aks_staging_destroy(aks_staging_buf_t *stage) {
         return;
     }
     if (stage->arena.ptr != NULL) {
-        size_t wipe_len = stage->used_bytes;
-        if (wipe_len > stage->requested_bytes) {
-            wipe_len = stage->requested_bytes;
+        size_t cap = stage->requested_bytes;
+        if (stage->arena.mapped_len > 0U && stage->arena.mapped_len < cap) {
+            cap = stage->arena.mapped_len;
         }
-        if (wipe_len > 0U) {
+        size_t wipe_len = stage->used_bytes;
+        if (wipe_len > cap) {
+            wipe_len = cap;
+        }
+        if (wipe_len > 0U && kira_huge_truss_range_valid(stage->arena.ptr, wipe_len)) {
             kira_aks_memzero(stage->arena.ptr, wipe_len);
         }
         kira_huge_free(&stage->arena);

@@ -1223,6 +1223,10 @@ static bool validate_fc_pattern(const char *pattern, size_t plen) {
             if (i + 1 >= plen) {
                 return false; /* trailing dangling backslash */
             }
+            unsigned char esc = (unsigned char)pattern[i + 1];
+            if (esc < 0x20U || esc == 0x7FU) {
+                return false;
+            }
             i++;
             continue;
         }
@@ -1233,7 +1237,15 @@ static bool validate_fc_pattern(const char *pattern, size_t plen) {
             }
             size_t cls_start = i;
             while (i < plen && pattern[i] != ']') {
+                unsigned char cc = (unsigned char)pattern[i];
+                if (cc < 0x20U || cc == 0x7FU) {
+                    return false;
+                }
                 if (pattern[i] == '\\' && i + 1 < plen) {
+                    unsigned char esc = (unsigned char)pattern[i + 1];
+                    if (esc < 0x20U || esc == 0x7FU) {
+                        return false;
+                    }
                     i += 2;
                 } else {
                     i++;

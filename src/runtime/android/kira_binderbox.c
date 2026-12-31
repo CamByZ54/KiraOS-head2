@@ -1609,8 +1609,15 @@ int kira_bbox_memfd_create_sealed(const char *name,
         seals == 0U || (seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
         return KIRA_BBOX_ERR_ARG;
     }
-    if (strnlen(name, 241U) > 240U) {
-        return KIRA_BBOX_ERR_ARG;
+    size_t name_len = 0U;
+    for (const char *p = name; *p != '\0'; ++p, ++name_len) {
+        if (name_len >= 240U) {
+            return KIRA_BBOX_ERR_ARG;
+        }
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20U || c == 0x7FU || c == '/' || c == '\\') {
+            return KIRA_BBOX_ERR_PATH_UNSAFE;
+        }
     }
     if (size_bytes > KIRA_BBOX_MAX_PARCEL_BYTES ||
         (uint64_t)size_bytes > (uint64_t)INT64_MAX) {
@@ -2753,7 +2760,7 @@ static int kira_bbox_port_msg_hdr_validate(const kira_bbox_port_msg_hdr_t *hdr,
         (snap.callback_id == 0ULL || snap.callback_id == UINT64_MAX)) {
         return KIRA_BBOX_ERR_TX_BOUNDS;
     }
-    if (snap.caller_pid == 0U || snap.caller_pid == UINT32_MAX ||
+    if (snap.caller_pid == 0U || snap.caller_pid > (uint32_t)INT32_MAX ||
         snap.caller_uid == UINT32_MAX) {
         return KIRA_BBOX_ERR_PEER_CRED;
     }
@@ -3815,7 +3822,18 @@ typedef struct kira_proof_log {
 _Static_assert(sizeof(kira_proof_log_t) < 65536U,
                "kira_proof_log_t must stay < 64 KiB");
 
+/*
+ * Contract: kira_bbox_fnv1a_u64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 64-bit FNV-1a hash folded over data[0..len-1]; returns input hash
+ *               unchanged when data == NULL and len > 0.
+ *   terminates: O(len).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
 static uint64_t kira_bbox_fnv1a_u64(uint64_t hash, const void *data, size_t len) {
+    if (!data && len > 0U) {
+        return hash;
+    }
     const uint8_t *p = (const uint8_t *)data;
     for (size_t i = 0U; i < len; ++i) {
         hash ^= (uint64_t)p[i];
@@ -3824,6 +3842,14 @@ static uint64_t kira_bbox_fnv1a_u64(uint64_t hash, const void *data, size_t len)
     return hash;
 }
 
+/*
+ * Contract: kira_bbox_ct_sid_equal
+ *   requires:   none (NULL or out-of-range lengths return false).
+ *   ensures:    returns true iff both SIDs have equal length in [1, KIRA_BBOX_SID_MAX_BYTES]
+ *               and identical bytes, using constant-time loop over KIRA_BBOX_SID_MAX_BYTES.
+ *   terminates: O(KIRA_BBOX_SID_MAX_BYTES).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
 static bool kira_bbox_ct_sid_equal(const kira_sid_t *a, const kira_sid_t *b) {
     if (!a || !b) {
         return false;
@@ -3843,6 +3869,16 @@ static bool kira_bbox_ct_sid_equal(const kira_sid_t *a, const kira_sid_t *b) {
     return diff == 0U;
 }
 
+/*
+ * Contract: kira_bbox_proof_append
+ *   requires:   proof != NULL, port != NULL.
+ *   ensures:    updates proof->last_digest with FNV-1a chain hash over seq, port identity,
+ *               payload/handle counts, status, and bounded peer SID; appends entry to
+ *               proof->entries if count < KIRA_BBOX_PROOF_LOG_CAP, else increments overflowed
+ *               (saturating at UINT32_MAX) and returns KIRA_BBOX_ERR_FULL.
+ *   terminates: O(min(port->peer_sid.len, KIRA_BBOX_SID_MAX_BYTES)).
+ *   effects:    mutates *proof only (0 float, 0 B .bss).
+ */
 static int kira_bbox_proof_append(kira_proof_log_t *proof,
                                   const kira_port_t *port,
                                   int32_t status) {

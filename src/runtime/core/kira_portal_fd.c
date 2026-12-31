@@ -358,7 +358,7 @@ int kira_l3_fs_journal_init(kira_l3_fs_journal_t *j, size_t min_nodes) {
         return -ENOMEM;
     }
     long psize = sysconf(_SC_PAGESIZE);
-    j->page_order_bytes = (psize > 0) ? (uint32_t)psize : 4096U;
+    j->page_order_bytes = (psize > 0 && psize <= (long)UINT32_MAX) ? (uint32_t)psize : 4096U;
     j->node_cap = ((j->node_arena.mapped_len > 0U) ? j->node_arena.mapped_len : node_bytes) /
                   sizeof(kira_l3_btree_node_t);
     j->usn_cap = ((j->usn_arena.mapped_len > 0U) ? j->usn_arena.mapped_len : KIRA_HUGEPAGE_SIZE) /
@@ -798,7 +798,11 @@ static int write_all_fd(int fd, const void *data, size_t len) {
     size_t written = 0;
 
     while (written < len) {
-        ssize_t n = write(fd, buf + written, len - written);
+        size_t chunk = len - written;
+        if (chunk > (size_t)SSIZE_MAX) {
+            chunk = (size_t)SSIZE_MAX;
+        }
+        ssize_t n = write(fd, buf + written, chunk);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -831,7 +835,11 @@ static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
     size_t total = 0;
 
     while (total < max_len) {
-        ssize_t n = read(fd, dst + total, max_len - total);
+        size_t chunk = max_len - total;
+        if (chunk > (size_t)SSIZE_MAX) {
+            chunk = (size_t)SSIZE_MAX;
+        }
+        ssize_t n = read(fd, dst + total, chunk);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1270,30 +1278,43 @@ static void parse_scm_rights_cmsg(struct msghdr *msg,
     const unsigned char *ctrl_start = (const unsigned char *)msg->msg_control;
     const unsigned char *ctrl_end = ctrl_start + (size_t)msg->msg_controllen;
 
+    const uintptr_t ctrl_start_addr = (uintptr_t)ctrl_start;
+    const uintptr_t ctrl_end_addr = (uintptr_t)ctrl_end;
+
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(msg, cmsg)) {
         const unsigned char *cmsg_ptr = (const unsigned char *)cmsg;
-        if (cmsg_ptr < ctrl_start || cmsg_ptr >= ctrl_end ||
-            (size_t)(ctrl_end - cmsg_ptr) < sizeof(struct cmsghdr)) {
+        const uintptr_t cmsg_addr = (uintptr_t)cmsg_ptr;
+        if (cmsg_addr < ctrl_start_addr || cmsg_addr >= ctrl_end_addr ||
+            (size_t)(ctrl_end_addr - cmsg_addr) < sizeof(struct cmsghdr)) {
+            *out_bad_cmsg = 1;
+            break;
+        }
+        size_t rem_ctrl = (size_t)(ctrl_end_addr - cmsg_addr);
+        if (cmsg->cmsg_len < sizeof(struct cmsghdr)) {
             *out_bad_cmsg = 1;
             break;
         }
         if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
             *out_bad_cmsg = 1;
+            if ((size_t)cmsg->cmsg_len > rem_ctrl) {
+                break;
+            }
             continue;
         }
         if (cmsg->cmsg_len < CMSG_LEN(0)) {
             *out_bad_cmsg = 1;
-            continue;
+            break;
         }
         const unsigned char *data_ptr = CMSG_DATA(cmsg);
-        if (data_ptr < cmsg_ptr || data_ptr > ctrl_end) {
+        const uintptr_t data_addr = (uintptr_t)data_ptr;
+        if (data_addr < cmsg_addr || data_addr > ctrl_end_addr) {
             *out_bad_cmsg = 1;
-            continue;
+            break;
         }
         size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
-        size_t avail_bytes = (size_t)(ctrl_end - data_ptr);
+        size_t avail_bytes = (size_t)(ctrl_end_addr - data_addr);
         if (payload_bytes > avail_bytes) {
             *out_bad_cmsg = 1;
             payload_bytes = avail_bytes;
