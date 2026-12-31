@@ -8,6 +8,10 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 /* --------------------------------------------------------------------------
  * Internal pure C11 helpers (0 B data, 0 B BSS, zero heap)
  * -------------------------------------------------------------------------- */
@@ -2510,6 +2514,274 @@ static kira_acl_decision_t kira_l3_ipc_scope_check(uint32_t caller_pid,
     return KIRA_ACL_DECISION_DENY_EXPLICIT;
 }
 
+/* --------------------------------------------------------------------------
+ * Layer-3 Extended ACEs, Post-MIC Privilege Bridge & Dim-General INT8 Guard
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_L3_EXT_ACE_FLAG_INHERIT_ONLY   (1U << 0)
+#define KIRA_L3_EXT_ACE_FLAG_OBJECT_TYPE    (1U << 1)
+#define KIRA_L3_EXT_ACE_FLAG_PRINCIPAL_SELF (1U << 2)
+#define KIRA_L3_EXT_ACE_FLAG_COMPOUND       (1U << 3)
+#define KIRA_L3_EXT_ACE_FLAG_VALID_MASK     (KIRA_L3_EXT_ACE_FLAG_INHERIT_ONLY | \
+                                             KIRA_L3_EXT_ACE_FLAG_OBJECT_TYPE | \
+                                             KIRA_L3_EXT_ACE_FLAG_PRINCIPAL_SELF | \
+                                             KIRA_L3_EXT_ACE_FLAG_COMPOUND)
+
+#define KIRA_L3_PRINCIPAL_SELF_SID          0xFFFFFFFFU
+
+typedef struct {
+    uint8_t  effect;         /* KIRA_ACL_EFFECT_DENY or KIRA_ACL_EFFECT_ALLOW */
+    uint8_t  match_kind;     /* KIRA_ACL_MATCH_ANY / PRINCIPAL / GROUP */
+    uint16_t ext_flags;      /* KIRA_L3_EXT_ACE_FLAG_* */
+    uint32_t subject_id;     /* Primary SID/GID or KIRA_L3_PRINCIPAL_SELF_SID */
+    uint32_t cap_mask;       /* Capability bitmask subset of KIRA_ACL_CAP_ALL */
+    uint32_t object_type_id; /* Object-type tag (OBJECT_TYPE) or client SID (COMPOUND) */
+} kira_l3_ext_ace_t;
+
+_Static_assert(sizeof(kira_l3_ext_ace_t) == 16U,
+               "kira_l3_ext_ace_t must be 16 bytes");
+
+/*
+ * Contract: kira_l3_srm_eval_ext_aces
+ *   requires:   tok != NULL; aces readable for ace_count elements when non-NULL;
+ *               client_tok_opt == NULL or valid kira_l3_token_t.
+ *   ensures:    fail-closed on absent or empty ACL (never adopts allow-all NULL DACL):
+ *               returns DENY_INVALID on NULL aces/tok or malformed ACE/mask,
+ *               DENY_DEFAULT on empty ACL (ace_count == 0) or missing ALLOW,
+ *               DENY_RESTRICTED on desired_caps outside tok->restricted_mask,
+ *               DENY_EXPLICIT on matching DENY ACE, or ALLOW when desired_caps are granted;
+ *               skips INHERIT_ONLY ACEs, filters OBJECT_TYPE by object_type_id,
+ *               substitutes owner_id for PRINCIPAL_SELF (fail-closed if owner_id == 0),
+ *               and requires dual-token match for COMPOUND ACEs (fail-closed if client_tok_opt == NULL).
+ *   terminates: always (O(ace_count * KIRA_L3_MAX_GROUPS)).
+ *   effects:    writes *out_granted if non-NULL; no heap allocations, no global state mutation.
+ */
+static int kira_l3_srm_eval_ext_aces(const kira_l3_ext_ace_t *aces,
+                                     size_t ace_count,
+                                     const kira_l3_token_t *tok,
+                                     const kira_l3_token_t *client_tok_opt,
+                                     uint32_t owner_id,
+                                     uint32_t object_type_id,
+                                     uint32_t desired_caps,
+                                     uint32_t *out_granted) {
+    if (out_granted != NULL) {
+        *out_granted = 0U;
+    }
+    if (tok == NULL || !kira_acl_cap_mask_valid(desired_caps) ||
+        tok->group_count > KIRA_L3_MAX_GROUPS) {
+        return (int)KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    if (aces == NULL || ace_count == 0U) {
+        return (int)KIRA_ACL_DECISION_DENY_DEFAULT;
+    }
+
+    uint32_t subject_ceiling = tok->restricted_mask & KIRA_ACL_CAP_ALL;
+    if ((desired_caps & ~subject_ceiling) != 0U) {
+        return (int)KIRA_ACL_DECISION_DENY_RESTRICTED;
+    }
+
+    uint32_t denied = 0U;
+    uint32_t allowed = 0U;
+
+    for (size_t i = 0U; i < ace_count; ++i) {
+        const kira_l3_ext_ace_t *ace = &aces[i];
+        if (!kira_acl_effect_valid(ace->effect) ||
+            !kira_acl_match_kind_valid(ace->match_kind) ||
+            !kira_acl_cap_mask_valid(ace->cap_mask) ||
+            (ace->ext_flags & ~KIRA_L3_EXT_ACE_FLAG_VALID_MASK) != 0U) {
+            return (int)KIRA_ACL_DECISION_DENY_INVALID;
+        }
+        if ((ace->ext_flags & (KIRA_L3_EXT_ACE_FLAG_OBJECT_TYPE |
+                               KIRA_L3_EXT_ACE_FLAG_COMPOUND)) ==
+            (KIRA_L3_EXT_ACE_FLAG_OBJECT_TYPE | KIRA_L3_EXT_ACE_FLAG_COMPOUND)) {
+            return (int)KIRA_ACL_DECISION_DENY_INVALID;
+        }
+        if ((ace->ext_flags & KIRA_L3_EXT_ACE_FLAG_INHERIT_ONLY) != 0U) {
+            continue;
+        }
+        if ((ace->ext_flags & KIRA_L3_EXT_ACE_FLAG_OBJECT_TYPE) != 0U &&
+            ace->object_type_id != 0U &&
+            ace->object_type_id != object_type_id) {
+            continue;
+        }
+
+        kira_acl_ace_t eff;
+        eff.effect = ace->effect;
+        eff.match_kind = ace->match_kind;
+        eff.cap_mask = ace->cap_mask;
+        if ((ace->ext_flags & KIRA_L3_EXT_ACE_FLAG_PRINCIPAL_SELF) != 0U ||
+            ace->subject_id == KIRA_L3_PRINCIPAL_SELF_SID) {
+            if (owner_id == 0U) {
+                continue;
+            }
+            eff.subject_id = owner_id;
+        } else {
+            eff.subject_id = ace->subject_id;
+        }
+
+        if (!kira_l3_srm_token_matches_primary(tok, &eff)) {
+            continue;
+        }
+
+        if ((ace->ext_flags & KIRA_L3_EXT_ACE_FLAG_COMPOUND) != 0U) {
+            if (client_tok_opt == NULL ||
+                client_tok_opt->group_count > KIRA_L3_MAX_GROUPS) {
+                continue;
+            }
+            kira_acl_ace_t client_p;
+            client_p.effect = ace->effect;
+            client_p.match_kind = (uint8_t)KIRA_ACL_MATCH_PRINCIPAL;
+            client_p.subject_id = ace->object_type_id;
+            client_p.cap_mask = ace->cap_mask;
+            kira_acl_ace_t client_g = client_p;
+            client_g.match_kind = (uint8_t)KIRA_ACL_MATCH_GROUP;
+            if (!kira_l3_srm_token_matches_primary(client_tok_opt, &client_p) &&
+                !kira_l3_srm_token_matches_primary(client_tok_opt, &client_g)) {
+                continue;
+            }
+        }
+
+        uint32_t ace_caps = ace->cap_mask & KIRA_ACL_CAP_ALL;
+        if (ace->effect == (uint8_t)KIRA_ACL_EFFECT_DENY) {
+            denied |= ace_caps;
+        } else {
+            allowed |= ace_caps;
+        }
+    }
+
+    if ((denied & desired_caps) != 0U) {
+        return (int)KIRA_ACL_DECISION_DENY_EXPLICIT;
+    }
+
+    uint32_t granted = (allowed & ~denied) & subject_ceiling;
+    if (out_granted != NULL) {
+        *out_granted = granted;
+    }
+    return ((granted & desired_caps) == desired_caps)
+               ? (int)KIRA_ACL_DECISION_ALLOW
+               : (int)KIRA_ACL_DECISION_DENY_DEFAULT;
+}
+
+/*
+ * Contract: kira_l3_srm_apply_priv_policy
+ *   requires:   tok != NULL, io_remaining_caps != NULL;
+ *               subj_il/obj_il in [KIRA_L3_IL_UNTRUSTED..KIRA_L3_IL_SYSTEM].
+ *   ensures:    strictly enforces MIC via kira_l3_srm_check_mic BEFORE bridging any
+ *               remaining rights to enabled token privileges; never bypasses
+ *               tok->restricted_mask; records bridged privileges in *out_used_privs
+ *               and clears satisfied bits from *io_remaining_caps; returns ALLOW iff
+ *               *io_remaining_caps == 0U after bridging.
+ *   terminates: always (O(1)).
+ *   effects:    mutates *io_remaining_caps and optional *out_used_privs.
+ */
+static int kira_l3_srm_apply_priv_policy(const kira_l3_token_t *tok,
+                                         kira_l3_integrity_level_t subj_il,
+                                         kira_l3_integrity_level_t obj_il,
+                                         uint32_t obj_mic_policy,
+                                         uint32_t *io_remaining_caps,
+                                         uint64_t *out_used_privs) {
+    if (out_used_privs != NULL) {
+        *out_used_privs = 0ULL;
+    }
+    if (tok == NULL || io_remaining_caps == NULL) {
+        return (int)KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    if (*io_remaining_caps == 0U) {
+        return (int)KIRA_ACL_DECISION_ALLOW;
+    }
+    if (!kira_acl_cap_mask_valid(*io_remaining_caps)) {
+        return (int)KIRA_ACL_DECISION_DENY_INVALID;
+    }
+
+    /* Strictly post-MIC: reject integrity violations before any privilege bridge */
+    kira_acl_decision_t mic_dec = kira_l3_srm_check_mic(
+        subj_il, obj_il, obj_mic_policy, *io_remaining_caps);
+    if (mic_dec != KIRA_ACL_DECISION_ALLOW) {
+        return (int)mic_dec;
+    }
+
+    uint64_t eff_privs = tok->priv_present & tok->priv_enabled;
+    uint32_t ceiling = tok->restricted_mask & KIRA_ACL_CAP_ALL;
+    uint64_t used_privs = 0ULL;
+
+    uint32_t dac_rights = (*io_remaining_caps &
+                           (KIRA_ACL_CAP_READ | KIRA_ACL_CAP_WRITE | KIRA_ACL_CAP_DELETE)) &
+                          ceiling;
+    if (dac_rights != 0U && (eff_privs & KIRA_L3_PRIV_DAC_OVERRIDE) != 0ULL) {
+        *io_remaining_caps &= ~dac_rights;
+        used_privs |= KIRA_L3_PRIV_DAC_OVERRIDE;
+    }
+
+    uint32_t admin_rights = (*io_remaining_caps & KIRA_ACL_CAP_ADMIN) & ceiling;
+    if (admin_rights != 0U && (eff_privs & KIRA_L3_PRIV_SECURITY) != 0ULL) {
+        *io_remaining_caps &= ~admin_rights;
+        used_privs |= KIRA_L3_PRIV_SECURITY;
+    }
+
+    if (out_used_privs != NULL) {
+        *out_used_privs = used_privs;
+    }
+    return (*io_remaining_caps == 0U)
+               ? (int)KIRA_ACL_DECISION_ALLOW
+               : (int)KIRA_ACL_DECISION_DENY_PRIVILEGE;
+}
+
+/*
+ * Contract: kira_l3_srm_guard_dot_i8_ex
+ *   requires:   features == NULL or readable for dim bytes; weights == NULL or readable for dim bytes.
+ *   ensures:    0-float exact INT8xINT8 dot product for arbitrary dim, clamped to [0..126];
+ *               returns KIRA_L3_GUARD_FAIL_CLOSED (127) on NULL pointer or dim == 0U;
+ *               uses AVX2 widening multiply-add when __AVX2__ is defined with bit-exact
+ *               ISO C11 scalar parity across all int8_t values including -128.
+ *   terminates: always (O(dim)).
+ *   effects:    none (pure).
+ */
+static int8_t kira_l3_srm_guard_dot_i8_ex(const int8_t *features,
+                                          const int8_t *weights,
+                                          size_t dim) {
+    if (features == NULL || weights == NULL || dim == 0U) {
+        return KIRA_L3_GUARD_FAIL_CLOSED;
+    }
+
+    int64_t acc = 0;
+    size_t i = 0U;
+
+#if defined(__AVX2__)
+    while (i + 16U <= dim) {
+        __m256i vsum = _mm256_setzero_si256();
+        size_t chunk_end = dim - ((dim - i) % 16U);
+        /* Drain every 4096 chunks (65536 elems) to keep 32-bit lanes overflow-free */
+        size_t max_elems = (chunk_end - i > 65536U) ? (i + 65536U) : chunk_end;
+        while (i + 16U <= max_elems) {
+            __m128i f8 = _mm_loadu_si128((const __m128i *)(const void *)(features + i));
+            __m128i w8 = _mm_loadu_si128((const __m128i *)(const void *)(weights + i));
+            __m256i f16 = _mm256_cvtepi8_epi16(f8);
+            __m256i w16 = _mm256_cvtepi8_epi16(w8);
+            __m256i prod32 = _mm256_madd_epi16(f16, w16);
+            vsum = _mm256_add_epi32(vsum, prod32);
+            i += 16U;
+        }
+        int32_t lanes[8];
+        _mm256_storeu_si256((__m256i *)(void *)lanes, vsum);
+        for (size_t k = 0U; k < 8U; ++k) {
+            acc += (int64_t)lanes[k];
+        }
+    }
+#endif
+
+    for (; i < dim; ++i) {
+        acc += (int64_t)features[i] * (int64_t)weights[i];
+    }
+
+    if (acc < 0) {
+        return 0;
+    }
+    if (acc > 126) {
+        return 126;
+    }
+    return (int8_t)acc;
+}
+
 /*
  * Truss contract: kira_fast_acl_selftest
  *   requires:   true.
@@ -2517,7 +2789,8 @@ static kira_acl_decision_t kira_l3_ipc_scope_check(uint32_t caller_pid,
  *               bitmask, 0-float INT8 anomaly scorer, Layer-3 SRM impersonation,
  *               DENY_ONLY group, restricted_sids, privilege, proof-chain, MIC,
  *               handle namespace / silo directory, unified policy (P1-P5),
- *               LPAC/QUIET flag helpers, and Landlock ABI v6 IPC scope checks pass.
+ *               LPAC/QUIET flag helpers, Landlock ABI v6 IPC scope, extended ACEs,
+ *               post-MIC privilege bridge, and dim-general INT8 guard checks pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    none outside stack frame and temporary SRM/handle hugepage arenas.
  */
@@ -2990,6 +3263,97 @@ int kira_fast_acl_selftest(void) {
         kira_l3_hns_destroy(&hns);
         kira_l3_srm_arena_destroy(&srm);
         return -44;
+    }
+
+    /* P7: Extended ACEs, post-MIC privilege bridge, and dim-general INT8 guard */
+    {
+        kira_l3_token_t srv_tok;
+        kira_l3_token_t cli_tok;
+        kira_l3_token_init(&srv_tok, 500U, KIRA_ACL_CAP_ALL, "org.kiraos.srv");
+        kira_l3_token_init(&cli_tok, 600U, KIRA_ACL_CAP_ALL, "org.kiraos.cli");
+
+        static const kira_l3_ext_ace_t ext_aces[4] = {
+            { (uint8_t)KIRA_ACL_EFFECT_ALLOW, (uint8_t)KIRA_ACL_MATCH_PRINCIPAL,
+              KIRA_L3_EXT_ACE_FLAG_INHERIT_ONLY, 500U, KIRA_ACL_CAP_DELETE, 0U },
+            { (uint8_t)KIRA_ACL_EFFECT_ALLOW, (uint8_t)KIRA_ACL_MATCH_PRINCIPAL,
+              KIRA_L3_EXT_ACE_FLAG_OBJECT_TYPE, 500U, KIRA_ACL_CAP_READ, 77U },
+            { (uint8_t)KIRA_ACL_EFFECT_ALLOW, (uint8_t)KIRA_ACL_MATCH_PRINCIPAL,
+              KIRA_L3_EXT_ACE_FLAG_PRINCIPAL_SELF, KIRA_L3_PRINCIPAL_SELF_SID,
+              KIRA_ACL_CAP_WRITE, 0U },
+            { (uint8_t)KIRA_ACL_EFFECT_ALLOW, (uint8_t)KIRA_ACL_MATCH_PRINCIPAL,
+              KIRA_L3_EXT_ACE_FLAG_COMPOUND, 500U, KIRA_ACL_CAP_IPC_SEND, 600U }
+        };
+        uint32_t ext_granted = 0U;
+        if (kira_l3_srm_eval_ext_aces(NULL, 0U, &srv_tok, NULL, 500U, 77U,
+                                      KIRA_ACL_CAP_READ, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_DENY_DEFAULT ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 0U, &srv_tok, NULL, 500U, 77U,
+                                      KIRA_ACL_CAP_READ, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_DENY_DEFAULT ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, NULL, 500U, 77U,
+                                      KIRA_ACL_CAP_DELETE, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_DENY_DEFAULT ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, NULL, 500U, 88U,
+                                      KIRA_ACL_CAP_READ, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_DENY_DEFAULT ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, NULL, 500U, 77U,
+                                      KIRA_ACL_CAP_READ, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_ALLOW ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, NULL, 0U, 77U,
+                                      KIRA_ACL_CAP_WRITE, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_DENY_DEFAULT ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, NULL, 500U, 77U,
+                                      KIRA_ACL_CAP_WRITE, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_ALLOW ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, NULL, 500U, 77U,
+                                      KIRA_ACL_CAP_IPC_SEND, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_DENY_DEFAULT ||
+            kira_l3_srm_eval_ext_aces(ext_aces, 4U, &srv_tok, &cli_tok, 500U, 77U,
+                                      KIRA_ACL_CAP_IPC_SEND, &ext_granted) !=
+                (int)KIRA_ACL_DECISION_ALLOW) {
+            kira_l3_hns_destroy(&hns);
+            kira_l3_srm_arena_destroy(&srm);
+            return -45;
+        }
+
+        srv_tok.priv_present = KIRA_L3_PRIV_DAC_OVERRIDE;
+        srv_tok.priv_enabled = KIRA_L3_PRIV_DAC_OVERRIDE;
+        uint32_t rem = KIRA_ACL_CAP_WRITE;
+        uint64_t used = 0ULL;
+        if (kira_l3_srm_apply_priv_policy(&srv_tok, KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH,
+                                          KIRA_L3_MIC_NO_WRITE_UP, &rem, &used) !=
+                (int)KIRA_ACL_DECISION_DENY_EXPLICIT ||
+            used != 0ULL || rem != KIRA_ACL_CAP_WRITE) {
+            kira_l3_hns_destroy(&hns);
+            kira_l3_srm_arena_destroy(&srm);
+            return -46;
+        }
+        if (kira_l3_srm_apply_priv_policy(&srv_tok, KIRA_L3_IL_HIGH, KIRA_L3_IL_HIGH,
+                                          KIRA_L3_MIC_NO_WRITE_UP, &rem, &used) !=
+                (int)KIRA_ACL_DECISION_ALLOW ||
+            used != KIRA_L3_PRIV_DAC_OVERRIDE || rem != 0U) {
+            kira_l3_hns_destroy(&hns);
+            kira_l3_srm_arena_destroy(&srm);
+            return -47;
+        }
+
+        static const int8_t ex_f[36] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2
+        };
+        static const int8_t ex_w[36] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            3, 3, 3, 3
+        };
+        if (kira_l3_srm_guard_dot_i8_ex(NULL, ex_w, 36U) != KIRA_L3_GUARD_FAIL_CLOSED ||
+            kira_l3_srm_guard_dot_i8_ex(ex_f, ex_w, 0U) != KIRA_L3_GUARD_FAIL_CLOSED ||
+            kira_l3_srm_guard_dot_i8_ex(ex_f, ex_w, 36U) != 56) {
+            kira_l3_hns_destroy(&hns);
+            kira_l3_srm_arena_destroy(&srm);
+            return -48;
+        }
     }
 
     kira_l3_hns_destroy(&hns);

@@ -27,6 +27,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 _Static_assert(sizeof(kira_vksync_graph_arena_t) <= 64u,
                "kira_vksync_graph_arena_t handle must stay <= 64 B");
@@ -7946,6 +7949,224 @@ int kira_vk_sync2_wait(KiraSync2Node *n, uint32_t count,
     return status;
 }
 
+/* =========================================================================
+ * Study 162 Lane 6: Guarded Recursive Mutant & Pure INT8xINT8 Batch Scorer
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_SCORE_I8_MIN_OK  ((int8_t)-126)
+#define KIRA_VKSYNC_SCORE_I8_MAX_OK  ((int8_t)126)
+#define KIRA_VKSYNC_SCORE_I8_POISON  ((int8_t)127)
+
+typedef struct {
+    int32_t  signal_state;     /*  0: 1=unowned, 0=owned, <0=recursion (guarded vs INT32_MIN) */
+    int32_t  callback_disable; /*  4: ApcDisable analog nesting counter (>0 defers callbacks) */
+    uint64_t owner_tid;        /*  8: owning thread ID (0 when unowned) */
+    uint8_t  abandoned;        /* 16: non-zero if owner terminated without releasing */
+    uint8_t  reserved[7];      /* 17..23: zero padding */
+} kira_vksync_mutant_state_t;  /* 24 B <= 64 B */
+
+_Static_assert(sizeof(kira_vksync_mutant_state_t) <= 64u,
+               "kira_vksync_mutant_state_t must stay <= 64 B");
+
+/*
+ * Contract: vksync_mutant_acquire_guarded
+ *   requires:   m != NULL, tid != 0.
+ *   ensures:    acquires unowned mutant (signal_state: 1 -> 0) or recursively
+ *               re-acquires for owning tid (signal_state decremented down to
+ *               INT32_MIN), increments callback_disable with INT32_MAX guard,
+ *               and fails closed on abandonment (-EOWNERDEAD), overflow
+ *               (-EOVERFLOW), contention (-EBUSY), or invalid args (-EINVAL)
+ *               without partial mutation.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *m on success (returns 0).
+ */
+static int vksync_mutant_acquire_guarded(kira_vksync_mutant_state_t *m, uint64_t tid) {
+    if (m == NULL || tid == 0u) {
+        return -EINVAL;
+    }
+    if (m->abandoned != 0u) {
+        return -EOWNERDEAD;
+    }
+    if (m->owner_tid == 0u && m->signal_state == 1) {
+        if (m->callback_disable < 0 || m->callback_disable == INT32_MAX) {
+            return -EOVERFLOW;
+        }
+        m->owner_tid = tid;
+        m->signal_state = 0;
+        m->callback_disable += 1;
+        return 0;
+    }
+    if (m->owner_tid == tid && m->signal_state <= 0) {
+        if (m->signal_state == INT32_MIN) {
+            return -EOVERFLOW;
+        }
+        if (m->callback_disable < 0 || m->callback_disable == INT32_MAX) {
+            return -EOVERFLOW;
+        }
+        m->signal_state -= 1;
+        m->callback_disable += 1;
+        return 0;
+    }
+    return -EBUSY;
+}
+
+/*
+ * Contract: vksync_mutant_release_guarded
+ *   requires:   m != NULL, tid != 0; out_wake_head may be NULL.
+ *   ensures:    enforces non-abandoned (-EOWNERDEAD), exact owner match (-EPERM),
+ *               signal_state < 1 (-EINVAL), and callback_disable > 0 (-EINVAL).
+ *               Decrements callback_disable and increments signal_state; when
+ *               signal_state reaches 1, clears owner_tid and sets *out_wake_head
+ *               = true for O(1) head-waiter wakeup.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *m on success (returns 0) and writes *out_wake_head.
+ */
+static int vksync_mutant_release_guarded(kira_vksync_mutant_state_t *m,
+                                         uint64_t tid,
+                                         bool *out_wake_head) {
+    if (out_wake_head != NULL) {
+        *out_wake_head = false;
+    }
+    if (m == NULL || tid == 0u) {
+        return -EINVAL;
+    }
+    if (m->abandoned != 0u) {
+        return -EOWNERDEAD;
+    }
+    if (m->owner_tid != tid) {
+        return -EPERM;
+    }
+    if (m->signal_state >= 1 || m->callback_disable <= 0) {
+        return -EINVAL;
+    }
+    m->callback_disable -= 1;
+    m->signal_state += 1;
+    if (m->signal_state == 1) {
+        m->owner_tid = 0u;
+        if (out_wake_head != NULL) {
+            *out_wake_head = true;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Contract: vksync_score_batch_i8_scalar
+ *   requires:   scores != NULL && weights != NULL when count > 0.
+ *   ensures:    computes exact 0-float INT8xINT8 dot product clamped to
+ *               [-126, 126], returning 127 fail-closed on NULL input, poison
+ *               value (127) in either input vector, or accumulator overflow.
+ *   terminates: always, O(count).
+ *   effects:    none (pure).
+ */
+static int8_t vksync_score_batch_i8_scalar(const int8_t *scores,
+                                           const int8_t *weights,
+                                           size_t count) {
+    if (scores == NULL || weights == NULL) {
+        return KIRA_VKSYNC_SCORE_I8_POISON;
+    }
+    int64_t acc = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        int8_t s = scores[i];
+        int8_t w = weights[i];
+        if (s == KIRA_VKSYNC_SCORE_I8_POISON || w == KIRA_VKSYNC_SCORE_I8_POISON) {
+            return KIRA_VKSYNC_SCORE_I8_POISON;
+        }
+        int64_t prod = (int64_t)s * (int64_t)w;
+        if ((prod > 0 && acc > INT64_MAX - prod) ||
+            (prod < 0 && acc < INT64_MIN - prod)) {
+            return KIRA_VKSYNC_SCORE_I8_POISON;
+        }
+        acc += prod;
+    }
+    if (acc > (int64_t)KIRA_VKSYNC_SCORE_I8_MAX_OK) {
+        return KIRA_VKSYNC_SCORE_I8_MAX_OK;
+    }
+    if (acc < (int64_t)KIRA_VKSYNC_SCORE_I8_MIN_OK) {
+        return KIRA_VKSYNC_SCORE_I8_MIN_OK;
+    }
+    return (int8_t)acc;
+}
+
+/*
+ * Contract: vksync_score_batch_i8
+ *   requires:   scores != NULL && weights != NULL when count > 0.
+ *   ensures:    computes pure 0-float INT8xINT8 dot product clamped to
+ *               [-126, 126] using optional AVX2 widening multiply-add with
+ *               bit-exact ISO C11 scalar parity; returns 127 fail-closed on
+ *               NULL input, poison element (127), or accumulator overflow.
+ *   terminates: always, O(count).
+ *   effects:    none (pure).
+ */
+static int8_t vksync_score_batch_i8(const int8_t *scores,
+                                    const int8_t *weights,
+                                    size_t count) {
+    if (scores == NULL || weights == NULL) {
+        return KIRA_VKSYNC_SCORE_I8_POISON;
+    }
+#if defined(__AVX2__)
+    const __m128i poison_v = _mm_set1_epi8((char)KIRA_VKSYNC_SCORE_I8_POISON);
+    int64_t acc = 0;
+    size_t i = 0u;
+
+    while (i + 16u <= count) {
+        __m256i lane_acc = _mm256_setzero_si256();
+        size_t chunk_iters = 0u;
+        /* Cap each chunk at 32768 iterations so 32-bit lanes cannot overflow
+         * (max |pair sum| = 128*128*2 = 32768; 32768 * 32768 = 2^30 < INT32_MAX). */
+        while (i + 16u <= count && chunk_iters < 32768u) {
+            __m128i vs8 = _mm_loadu_si128((const __m128i *)(const void *)(scores + i));
+            __m128i vw8 = _mm_loadu_si128((const __m128i *)(const void *)(weights + i));
+            __m128i ps = _mm_cmpeq_epi8(vs8, poison_v);
+            __m128i pw = _mm_cmpeq_epi8(vw8, poison_v);
+            if (_mm_movemask_epi8(_mm_or_si128(ps, pw)) != 0) {
+                return KIRA_VKSYNC_SCORE_I8_POISON;
+            }
+            __m256i vs16 = _mm256_cvtepi8_epi16(vs8);
+            __m256i vw16 = _mm256_cvtepi8_epi16(vw8);
+            __m256i prod32 = _mm256_madd_epi16(vs16, vw16);
+            lane_acc = _mm256_add_epi32(lane_acc, prod32);
+            i += 16u;
+            chunk_iters++;
+        }
+        int32_t lanes[8];
+        _mm256_storeu_si256((__m256i *)(void *)lanes, lane_acc);
+        for (size_t k = 0u; k < 8u; ++k) {
+            int64_t lv = (int64_t)lanes[k];
+            if ((lv > 0 && acc > INT64_MAX - lv) ||
+                (lv < 0 && acc < INT64_MIN - lv)) {
+                return KIRA_VKSYNC_SCORE_I8_POISON;
+            }
+            acc += lv;
+        }
+    }
+
+    for (; i < count; ++i) {
+        int8_t s = scores[i];
+        int8_t w = weights[i];
+        if (s == KIRA_VKSYNC_SCORE_I8_POISON || w == KIRA_VKSYNC_SCORE_I8_POISON) {
+            return KIRA_VKSYNC_SCORE_I8_POISON;
+        }
+        int64_t prod = (int64_t)s * (int64_t)w;
+        if ((prod > 0 && acc > INT64_MAX - prod) ||
+            (prod < 0 && acc < INT64_MIN - prod)) {
+            return KIRA_VKSYNC_SCORE_I8_POISON;
+        }
+        acc += prod;
+    }
+
+    if (acc > (int64_t)KIRA_VKSYNC_SCORE_I8_MAX_OK) {
+        return KIRA_VKSYNC_SCORE_I8_MAX_OK;
+    }
+    if (acc < (int64_t)KIRA_VKSYNC_SCORE_I8_MIN_OK) {
+        return KIRA_VKSYNC_SCORE_I8_MIN_OK;
+    }
+    return (int8_t)acc;
+#else
+    return vksync_score_batch_i8_scalar(scores, weights, count);
+#endif
+}
+
 /*
  * Contract: kira_vksync_selftest_layer3
  *   requires:   none.
@@ -9263,6 +9484,84 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             ab_nodes[1].state != (uint32_t)KIRA_SYNC2_STATE_ABANDONED ||
             ph1 == 0ULL) {
             ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+    }
+
+    /* 16. Study 162 Lane 6: Guarded recursive mutant (signal_state down to
+     * INT32_MIN, callback_disable nesting, non-owner reject, abandonment) and
+     * pure 0-float INT8xINT8 batch scorer (AVX2/scalar bit-exact parity). */
+    {
+        kira_vksync_mutant_state_t m = { 1, 0, 0u, 0u, { 0u } };
+        bool wake = false;
+
+        /* Basic acquire -> recursive acquire -> contending acquire reject ->
+         * non-owner release reject -> balanced recursive release with wakeup. */
+        if (vksync_mutant_acquire_guarded(NULL, 11u) != -EINVAL ||
+            vksync_mutant_acquire_guarded(&m, 0u) != -EINVAL ||
+            vksync_mutant_release_guarded(&m, 11u, &wake) != -EPERM ||
+            vksync_mutant_acquire_guarded(&m, 11u) != 0 ||
+            m.signal_state != 0 || m.owner_tid != 11u || m.callback_disable != 1 ||
+            vksync_mutant_acquire_guarded(&m, 11u) != 0 ||
+            m.signal_state != -1 || m.callback_disable != 2 ||
+            vksync_mutant_acquire_guarded(&m, 22u) != -EBUSY ||
+            vksync_mutant_release_guarded(&m, 22u, &wake) != -EPERM || wake ||
+            vksync_mutant_release_guarded(&m, 11u, &wake) != 0 ||
+            wake || m.signal_state != 0 || m.callback_disable != 1 ||
+            vksync_mutant_release_guarded(&m, 11u, &wake) != 0 ||
+            !wake || m.signal_state != 1 || m.owner_tid != 0u || m.callback_disable != 0) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* INT32_MIN recursion overflow reject without mutating state. */
+        kira_vksync_mutant_state_t m_ovf = { INT32_MIN, 4, 33u, 0u, { 0u } };
+        if (vksync_mutant_acquire_guarded(&m_ovf, 33u) != -EOVERFLOW ||
+            m_ovf.signal_state != INT32_MIN || m_ovf.callback_disable != 4 ||
+            m_ovf.owner_tid != 33u) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+
+        /* Abandonment fails closed for both acquire and release. */
+        kira_vksync_mutant_state_t m_ab = { 0, 1, 44u, 1u, { 0u } };
+        if (vksync_mutant_acquire_guarded(&m_ab, 44u) != -EOWNERDEAD ||
+            vksync_mutant_release_guarded(&m_ab, 44u, &wake) != -EOWNERDEAD ||
+            wake) {
+            ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+
+        /* Pure 0-float INT8xINT8 scorer: NULL/poison fail-closed, clamping,
+         * and exact AVX2/scalar parity across 19 elements (16-byte SIMD + tail). */
+        static const int8_t s_vec[19] = {
+            2, -3, 4, -5, 1, 2, 3, -4, 5, -6, 7, -8, 2, 1, -1, 3, 2, -2, 1
+        };
+        static const int8_t w_vec[19] = {
+            3, 2, -1, -2, 4, -1, 2, 1, -1, -1, 1, 1, -2, 3, 2, 1, 1, 1, 5
+        };
+        int8_t sc_fast = vksync_score_batch_i8(s_vec, w_vec, 19u);
+        int8_t sc_ref = vksync_score_batch_i8_scalar(s_vec, w_vec, 19u);
+
+        int8_t s_poison[19];
+        memcpy(s_poison, s_vec, sizeof(s_poison));
+        s_poison[17] = KIRA_VKSYNC_SCORE_I8_POISON;
+
+        static const int8_t s_hi[16] = {
+            10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10
+        };
+        static const int8_t w_hi[16] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        };
+        if (sc_fast != sc_ref ||
+            sc_fast < KIRA_VKSYNC_SCORE_I8_MIN_OK ||
+            sc_fast > KIRA_VKSYNC_SCORE_I8_MAX_OK ||
+            vksync_score_batch_i8(NULL, w_vec, 19u) != KIRA_VKSYNC_SCORE_I8_POISON ||
+            vksync_score_batch_i8(s_vec, NULL, 19u) != KIRA_VKSYNC_SCORE_I8_POISON ||
+            vksync_score_batch_i8(s_poison, w_vec, 19u) != KIRA_VKSYNC_SCORE_I8_POISON ||
+            vksync_score_batch_i8(s_hi, w_hi, 16u) != KIRA_VKSYNC_SCORE_I8_MAX_OK ||
+            vksync_score_batch_i8(s_hi, w_hi, 16u) != vksync_score_batch_i8_scalar(s_hi, w_hi, 16u)) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
             goto out;
         }
     }

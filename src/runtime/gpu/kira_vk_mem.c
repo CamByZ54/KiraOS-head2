@@ -2343,6 +2343,12 @@ _Static_assert((UINT64_C(1) << KIRA_VKMEM_VPN_SHIFT_2M) == (uint64_t)KIRA_HUGEPA
 #define KIRA_VKMEM_FAULT_DEMAND_ZERO       UINT32_C(0x01)
 #define KIRA_VKMEM_FAULT_WRITE_WATCH_DIRTY UINT32_C(0x02)
 #define KIRA_VKMEM_FAULT_FLAGS_VALID       UINT32_C(0x03)
+#define KIRA_VKMEM_MGLRU_GENS              4u
+#define KIRA_VKMEM_MGLRU_MAX_GEN           UINT8_C(3)
+#define KIRA_VKMEM_COLOR_MASK              UINT8_C(0x0F)
+#define KIRA_VKMEM_NODE_SHIFT              4u
+#define KIRA_VKMEM_PROOF_SEED_HASH         UINT64_C(0xCBF29CE484222325)
+#define KIRA_VKMEM_PROOF_OP_RECLAIM        UINT8_C(4)
 
 typedef struct kira_vkmem_ext_node {
     uint64_t start_vaddr;
@@ -2351,12 +2357,15 @@ typedef struct kira_vkmem_ext_node {
     uint64_t end_vpn;       /* inclusive */
     uint64_t max_end_vpn;   /* subtree augmented max end_vpn */
     uint64_t site_tag;
+    uint64_t last_access_seq;
     uint32_t magic;
     uint32_t fault_flags;
     int32_t  height;
     uint8_t  bucket_idx;
     uint8_t  prot_mask;
     uint8_t  node_page_shift;
+    uint8_t  color_node;    /* low 4 bits: L2 page color, high 4 bits: NUMA/VRAM partition ID */
+    uint8_t  gen_age;       /* 4-gen MGLRU age in [0, KIRA_VKMEM_MGLRU_MAX_GEN] */
     bool     in_use;
     bool     in_bucket;
     bool     from_arena;
@@ -2390,7 +2399,7 @@ typedef struct {
     uint64_t end_vpn;
     uint64_t site_tag;
     uint64_t chain_hash;
-    uint8_t  op; /* 1 = alloc, 2 = free, 3 = seal */
+    uint8_t  op; /* 1 = alloc, 2 = free, 3 = seal, 4 = reclaim */
 } kira_vkmem_proof_rec_t;
 
 typedef struct {
@@ -2405,6 +2414,9 @@ typedef struct {
     uint64_t free_extents;
     uint64_t active_bytes;
     uint64_t free_bytes;
+    uint64_t reclaimed_extents;
+    uint64_t reclaimed_bytes;
+    uint64_t access_seq;
     uint64_t next_seq;
     uint64_t proof_chain_hash;
     uint64_t proof_hash;
@@ -2416,6 +2428,7 @@ typedef struct {
     size_t proof_head;
     size_t proof_count;
     uint8_t page_shift;
+    uint8_t default_color_node;
     bool initialized;
 } kira_vkmem_extpool_t;
 
@@ -4343,6 +4356,266 @@ static int8_t kira_vkmem_extpool_anomaly_i8(const kira_vkmem_extpool_t *ep) {
 }
 
 /*
+ * Contract: kira_vkmem_pack_color_node
+ *   requires:   none (masks l2_color and numa_node to 4 bits each).
+ *   ensures:    returns packed byte with L2 page color in bits [0..3] and
+ *               NUMA/VRAM partition ID in bits [4..7].
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
+static inline uint8_t kira_vkmem_pack_color_node(uint8_t l2_color, uint8_t numa_node) {
+    return (uint8_t)((l2_color & KIRA_VKMEM_COLOR_MASK) |
+                     ((numa_node & KIRA_VKMEM_COLOR_MASK) << KIRA_VKMEM_NODE_SHIFT));
+}
+
+/*
+ * Contract: kira_vkmem_ext_node_touch
+ *   requires:   none (NULL-safe no-op on NULL or non-live node).
+ *   ensures:    resets node->gen_age to 0 and records a monotonically advancing
+ *               access sequence (saturating at UINT64_MAX) without touching
+ *               ep->next_seq or ep->proof_chain_hash.
+ *   terminates: O(1) immediate return.
+ *   effects:    mutates ep->access_seq, node->gen_age, and node->last_access_seq.
+ */
+static inline void kira_vkmem_ext_node_touch(
+    kira_vkmem_extpool_t *ep,
+    kira_vkmem_ext_node_t *node) {
+    if (ep == NULL || !ep->initialized ||
+        node == NULL || node->magic != KIRA_VKMEM_EXT_MAGIC_LIVE) {
+        return;
+    }
+    if (ep->access_seq < UINT64_MAX) {
+        ep->access_seq += 1u;
+    }
+    node->gen_age = 0u;
+    node->last_access_seq = ep->access_seq;
+}
+
+/*
+ * Contract: kira_vkmem_extpool_age_step
+ *   requires:   none (NULL-safe no-op on NULL or uninitialized pool).
+ *   ensures:    advances gen_age by 1 (saturating at KIRA_VKMEM_MGLRU_MAX_GEN)
+ *               for every live, unpinned free extent in ep->free_buckets[].
+ *   terminates: bounded by KIRA_VKMEM_EXT_BUCKETS + total free extents.
+ *   effects:    mutates node->gen_age for unpinned free extents only.
+ */
+static void kira_vkmem_extpool_age_step(kira_vkmem_extpool_t *ep) {
+    if (ep == NULL || !ep->initialized) {
+        return;
+    }
+    for (uint32_t b = 0u; b < KIRA_VKMEM_EXT_BUCKETS; ++b) {
+        for (kira_vkmem_ext_node_t *cur = ep->free_buckets[b];
+             cur != NULL;
+             cur = cur->free_next) {
+            if (cur->magic != KIRA_VKMEM_EXT_MAGIC_LIVE || cur->in_use) {
+                continue;
+            }
+            if ((cur->prot_mask & KIRA_VKMEM_PROT_SEALED) != 0u) {
+                continue;
+            }
+            if (cur->gen_age < KIRA_VKMEM_MGLRU_MAX_GEN) {
+                cur->gen_age += 1u;
+            }
+        }
+    }
+}
+
+/*
+ * Contract: kira_vkmem_extpool_reclaim_cold
+ *   requires:   ep != NULL, ep->initialized, max_gen <= KIRA_VKMEM_MGLRU_MAX_GEN.
+ *   ensures:    reclaims only unpinned free extents (!in_use, !SEALED, live magic)
+ *               with gen_age >= max_gen without uint64_t overflow, appends
+ *               KIRA_VKMEM_PROOF_OP_RECLAIM to the proof chain for each
+ *               reclaimed extent, resets gen_age to 0 to prevent double-reclaim,
+ *               writes exact reclaimed counts when out_* != NULL, and returns
+ *               count (clamped to INT_MAX) or -1 on invalid/corrupt/overflow.
+ *   terminates: bounded by KIRA_VKMEM_EXT_BUCKETS + total free extents.
+ *   effects:    mutates reclaimed counters, proof ring/chain, and node gen_age.
+ */
+static int kira_vkmem_extpool_reclaim_cold(
+    kira_vkmem_extpool_t *ep,
+    uint8_t max_gen,
+    uint64_t *out_reclaimed_extents,
+    uint64_t *out_reclaimed_bytes) {
+    if (out_reclaimed_extents != NULL) {
+        *out_reclaimed_extents = 0u;
+    }
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = 0u;
+    }
+    if (ep == NULL || !ep->initialized || max_gen > KIRA_VKMEM_MGLRU_MAX_GEN) {
+        return -1;
+    }
+    uint64_t rec_ext = 0u;
+    uint64_t rec_bytes = 0u;
+    for (uint32_t b = 0u; b < KIRA_VKMEM_EXT_BUCKETS; ++b) {
+        for (kira_vkmem_ext_node_t *cur = ep->free_buckets[b];
+             cur != NULL;
+             cur = cur->free_next) {
+            if (cur->magic != KIRA_VKMEM_EXT_MAGIC_LIVE) {
+                return -1;
+            }
+            if (cur->in_use || (cur->prot_mask & KIRA_VKMEM_PROT_SEALED) != 0u) {
+                continue;
+            }
+            if (cur->gen_age < max_gen) {
+                continue;
+            }
+            if (rec_ext == UINT64_MAX ||
+                ep->reclaimed_extents > UINT64_MAX - 1u ||
+                cur->size > UINT64_MAX - rec_bytes ||
+                cur->size > UINT64_MAX - ep->reclaimed_bytes) {
+                return -1;
+            }
+            rec_ext += 1u;
+            rec_bytes += cur->size;
+            ep->reclaimed_extents += 1u;
+            ep->reclaimed_bytes += cur->size;
+            cur->gen_age = 0u;
+            cur->last_access_seq = ep->access_seq;
+            kira_vkmem_ext_proof_append(
+                ep,
+                KIRA_VKMEM_PROOF_OP_RECLAIM,
+                cur->start_vpn,
+                cur->end_vpn,
+                cur->site_tag);
+        }
+    }
+    if (out_reclaimed_extents != NULL) {
+        *out_reclaimed_extents = rec_ext;
+    }
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = rec_bytes;
+    }
+    return (rec_ext > (uint64_t)2147483647u) ? 2147483647 : (int)rec_ext;
+}
+
+/*
+ * Contract: kira_vkmem_guard_score_batch_i8
+ *   requires:   none (fail-closed 127 on NULL, count == 0, poison, or overflow).
+ *   ensures:    computes exact 0-float INT32 dot product of features[0..count-1]
+ *               and weights[0..count-1], returning 127 if any input element is
+ *               the poison sentinel (127) or if INT32 accumulation would
+ *               overflow; otherwise returns result clamped to [0, 126].
+ *   terminates: bounded by count loop iterations.
+ *   effects:    none (pure).
+ */
+static int8_t kira_vkmem_guard_score_batch_i8(
+    const int8_t *features,
+    const int8_t *weights,
+    size_t count) {
+    if (features == NULL || weights == NULL || count == 0u) {
+        return 127;
+    }
+    int32_t acc = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        int8_t f = features[i];
+        int8_t w = weights[i];
+        if (f == 127 || w == 127) {
+            return 127;
+        }
+        int32_t prod = (int32_t)f * (int32_t)w;
+        if ((prod > 0 && acc > INT32_MAX - prod) ||
+            (prod < 0 && acc < INT32_MIN - prod)) {
+            return 127;
+        }
+        acc += prod;
+    }
+    if (acc <= 0) {
+        return 0;
+    }
+    if (acc >= 126) {
+        return 126;
+    }
+    return (int8_t)acc;
+}
+
+/*
+ * Contract: kira_vkmem_extpool_verify_proof_chain
+ *   requires:   ep != NULL, ep->initialized.
+ *   ensures:    replays ep->proof_ring in chronological order validating
+ *               strictly monotonic seq, valid op in [1, 4], start_vpn <= end_vpn,
+ *               iterative chain_hash parity with kira_vkmem_ext_proof_append,
+ *               and terminal match against ep->next_seq and ep->proof_chain_hash;
+ *               returns 0 on valid chain or -1 on any violation.
+ *   terminates: bounded by ep->proof_count (<= ep->proof_cap).
+ *   effects:    writes *out_verified_count when non-NULL (pure on *ep).
+ */
+static int kira_vkmem_extpool_verify_proof_chain(
+    const kira_vkmem_extpool_t *ep,
+    uint64_t *out_verified_count) {
+    if (out_verified_count != NULL) {
+        *out_verified_count = 0u;
+    }
+    if (ep == NULL || !ep->initialized) {
+        return -1;
+    }
+    if (ep->proof_count == 0u) {
+        if (ep->next_seq != 0u || ep->proof_chain_hash != KIRA_VKMEM_PROOF_SEED_HASH) {
+            return -1;
+        }
+        return 0;
+    }
+    if (ep->proof_ring == NULL || ep->proof_cap == 0u ||
+        ep->proof_count > ep->proof_cap) {
+        return -1;
+    }
+    const bool wrapped = (ep->proof_count == ep->proof_cap && ep->next_seq > ep->proof_cap);
+    const size_t oldest = (ep->proof_count == ep->proof_cap) ? (ep->proof_head % ep->proof_cap) : 0u;
+    uint64_t prev_seq = 0u;
+    uint64_t prev_hash = KIRA_VKMEM_PROOF_SEED_HASH;
+
+    for (size_t i = 0u; i < ep->proof_count; ++i) {
+        size_t slot = (oldest + i) % ep->proof_cap;
+        const kira_vkmem_proof_rec_t *rec = &ep->proof_ring[slot];
+        if (rec->op < 1u || rec->op > KIRA_VKMEM_PROOF_OP_RECLAIM ||
+            rec->start_vpn > rec->end_vpn) {
+            return -1;
+        }
+        if (i == 0u) {
+            if (rec->seq == 0u) {
+                return -1;
+            }
+            if (!wrapped) {
+                uint64_t h = KIRA_VKMEM_PROOF_SEED_HASH;
+                h = kira_vkmem_hash_u64_mix(h ^ rec->seq);
+                h = kira_vkmem_hash_u64_mix(h ^ ((uint64_t)rec->op << 48u));
+                h = kira_vkmem_hash_u64_mix(h ^ rec->start_vpn);
+                h = kira_vkmem_hash_u64_mix(h ^ rec->end_vpn);
+                h = kira_vkmem_hash_u64_mix(h ^ rec->site_tag);
+                if (h != rec->chain_hash || rec->seq != 1u) {
+                    return -1;
+                }
+            }
+            prev_seq = rec->seq;
+            prev_hash = rec->chain_hash;
+        } else {
+            if (rec->seq <= prev_seq) {
+                return -1;
+            }
+            uint64_t h = prev_hash;
+            h = kira_vkmem_hash_u64_mix(h ^ rec->seq);
+            h = kira_vkmem_hash_u64_mix(h ^ ((uint64_t)rec->op << 48u));
+            h = kira_vkmem_hash_u64_mix(h ^ rec->start_vpn);
+            h = kira_vkmem_hash_u64_mix(h ^ rec->end_vpn);
+            h = kira_vkmem_hash_u64_mix(h ^ rec->site_tag);
+            if (h != rec->chain_hash) {
+                return -1;
+            }
+            prev_seq = rec->seq;
+            prev_hash = h;
+        }
+    }
+    if (prev_seq != ep->next_seq || prev_hash != ep->proof_chain_hash) {
+        return -1;
+    }
+    if (out_verified_count != NULL) {
+        *out_verified_count = (uint64_t)ep->proof_count;
+    }
+    return 0;
+}
+
+/*
  * Contract: kira_vkmem_selftest_replay_pass
  *   requires:   pool != NULL, pool->initialized, out_stats != NULL.
  *   ensures:    executes a deterministic 48-step LCG alloc/free sequence,
@@ -5409,6 +5682,92 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
             low_score < 0 || low_score > 126 ||
             high_score < 0 || high_score > 126 ||
             high_score < low_score) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+    }
+
+    /* 15. Study 162 Lane 5: color_node, 4-gen MGLRU aging/reclaim, INT8 batch guard, proof replay */
+    {
+        const uint8_t cn = kira_vkmem_pack_color_node(5u, 2u);
+        if ((cn & KIRA_VKMEM_COLOR_MASK) != 5u || (cn >> KIRA_VKMEM_NODE_SHIFT) != 2u) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+
+        const int8_t feat_ok[4] = { 10, 5, 2, 1 };
+        const int8_t wgt_ok[4]  = { 3, 4, 5, 6 };
+        const int8_t feat_neg[2] = { -10, 2 };
+        const int8_t wgt_neg[2]  = { 5, 3 };
+        const int8_t feat_hi[2]  = { 64, 64 };
+        const int8_t wgt_hi[2]   = { 2, 2 };
+        const int8_t feat_p[2]   = { 127, 1 };
+        if (kira_vkmem_guard_score_batch_i8(NULL, wgt_ok, 4u) != 127 ||
+            kira_vkmem_guard_score_batch_i8(feat_ok, NULL, 4u) != 127 ||
+            kira_vkmem_guard_score_batch_i8(feat_ok, wgt_ok, 0u) != 127 ||
+            kira_vkmem_guard_score_batch_i8(feat_p, wgt_neg, 2u) != 127 ||
+            kira_vkmem_guard_score_batch_i8(feat_ok, wgt_ok, 4u) != 66 ||
+            kira_vkmem_guard_score_batch_i8(feat_neg, wgt_neg, 2u) != 0 ||
+            kira_vkmem_guard_score_batch_i8(feat_hi, wgt_hi, 2u) != 126) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+
+        kira_vkmem_extpool_t ep_m;
+        const uint64_t m_base = UINT64_C(0x40000000);
+        const uint64_t m_size = UINT64_C(32) * 1024u * 1024u;
+        uint64_t m_va1 = 0u, m_va2 = 0u, verified = 0u;
+        uint64_t rec_ext = 0u, rec_bytes = 0u;
+        if (kira_vkmem_extpool_init(&ep_m, m_base, m_size) != KIRA_VKMEM_OK ||
+            kira_vkmem_extpool_verify_proof_chain(&ep_m, &verified) != 0 ||
+            kira_vkmem_extpool_verify_proof_chain(NULL, NULL) != -1 ||
+            kira_vkmem_extpool_reclaim_cold(NULL, 1u, NULL, NULL) != -1 ||
+            kira_vkmem_extpool_reclaim_cold(&ep_m, (uint8_t)(KIRA_VKMEM_MGLRU_MAX_GEN + 1u),
+                                            NULL, NULL) != -1) {
+            kira_vkmem_extpool_destroy(&ep_m);
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        ep_m.default_color_node = cn;
+        if (kira_vkmem_extpool_alloc(&ep_m, UINT64_C(4) * 1024u * 1024u, UINT64_C(0x162A), &m_va1) != KIRA_VKMEM_OK ||
+            kira_vkmem_extpool_alloc(&ep_m, UINT64_C(4) * 1024u * 1024u, UINT64_C(0x162B), &m_va2) != KIRA_VKMEM_OK ||
+            kira_vkmem_extpool_seal(&ep_m, m_va1) != KIRA_VKMEM_OK ||
+            kira_vkmem_extpool_free(&ep_m, m_va2) != KIRA_VKMEM_OK) {
+            kira_vkmem_extpool_destroy(&ep_m);
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        kira_vkmem_ext_node_t *active_node =
+            kira_vkmem_vpn_tree_find_overlap(ep_m.vpn_root, m_va1 >> ep_m.page_shift,
+                                             m_va1 >> ep_m.page_shift, NULL);
+        if (active_node != NULL) {
+            active_node->color_node = ep_m.default_color_node;
+            kira_vkmem_ext_node_touch(&ep_m, active_node);
+        }
+        kira_vkmem_extpool_age_step(&ep_m);
+        kira_vkmem_extpool_age_step(&ep_m);
+        kira_vkmem_extpool_age_step(&ep_m);
+        int rc = kira_vkmem_extpool_reclaim_cold(&ep_m, KIRA_VKMEM_MGLRU_MAX_GEN,
+                                                 &rec_ext, &rec_bytes);
+        bool m_ok = (rc == 1) && (rec_ext == 1u) && (rec_bytes > 0u) &&
+                    (active_node != NULL && active_node->gen_age == 0u &&
+                     active_node->last_access_seq == 1u && active_node->color_node == cn) &&
+                    (kira_vkmem_extpool_reclaim_cold(&ep_m, KIRA_VKMEM_MGLRU_MAX_GEN,
+                                                     &rec_ext, &rec_bytes) == 0) &&
+                    (kira_vkmem_extpool_verify_proof_chain(&ep_m, &verified) == 0) &&
+                    (verified == ep_m.proof_count && verified > 0u);
+        if (m_ok && ep_m.proof_ring != NULL && ep_m.proof_count >= 2u) {
+            uint64_t saved_hash = ep_m.proof_ring[0].chain_hash;
+            ep_m.proof_ring[0].chain_hash ^= UINT64_C(1);
+            m_ok = (kira_vkmem_extpool_verify_proof_chain(&ep_m, NULL) == -1);
+            ep_m.proof_ring[0].chain_hash = saved_hash;
+            uint64_t saved_seq = ep_m.proof_ring[1].seq;
+            ep_m.proof_ring[1].seq = ep_m.proof_ring[0].seq;
+            m_ok = m_ok && (kira_vkmem_extpool_verify_proof_chain(&ep_m, NULL) == -1);
+            ep_m.proof_ring[1].seq = saved_seq;
+        }
+        kira_vkmem_extpool_destroy(&ep_m);
+        if (!m_ok) {
             kira_vkmem_pool_destroy(&pool);
             return KIRA_VKMEM_ERR_CORRUPTED;
         }

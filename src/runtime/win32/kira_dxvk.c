@@ -3815,6 +3815,7 @@ static int kira_dxvk_cmd_chain_selftest(void);
 static int kira_dxvk_ipc_ring_selftest(void);
 static int kira_dxvk_present_pacer_selftest(void);
 static int kira_dxvk_stage_guard_selftest(void);
+static int kira_dxvk_vmh_selftest(void);
 
 /*
  * Contract: kira_dxvk_l3_guard_selftest
@@ -3860,7 +3861,11 @@ int kira_dxvk_l3_guard_selftest(void) {
     if (pacer_rc != 0) {
         return pacer_rc;
     }
-    return kira_dxvk_stage_guard_selftest();
+    int stage_rc = kira_dxvk_stage_guard_selftest();
+    if (stage_rc != 0) {
+        return stage_rc;
+    }
+    return kira_dxvk_vmh_selftest();
 }
 
 /* ========================================================================== */
@@ -7724,6 +7729,821 @@ cleanup:
     if (rc == 0 && stage.ptr != NULL) {
         return -506;
     }
+    return rc;
+}
+
+/* ========================================================================== */
+/* Alignment-Aware Reserve/Commit Video-Memory Heap (KVMH)                    */
+/* ========================================================================== */
+
+#define KIRA_DXVK_VMH_MAGIC          0x4B564D48U /* "KVMH" */
+#define KIRA_DXVK_VMH_VERSION        1U
+#define KIRA_DXVK_VMH_DIGEST_SIZE    32U
+
+#define KIRA_DXVK_VMH_STATE_FREE      0U
+#define KIRA_DXVK_VMH_STATE_RESERVED  1U
+#define KIRA_DXVK_VMH_STATE_COMMITTED 2U
+
+#define KIRA_DXVK_VMH_CLASS_LOCAL        1U
+#define KIRA_DXVK_VMH_CLASS_HOST_VISIBLE 2U
+#define KIRA_DXVK_VMH_CLASS_STAGING      3U
+
+#define KIRA_DXVK_VMH_OP_INIT         1U
+#define KIRA_DXVK_VMH_OP_ALLOC        2U
+#define KIRA_DXVK_VMH_OP_FREE_RECLAIM 3U
+
+/*
+ * Pointer-free 64-byte Video-Memory Heap extent descriptor.
+ * Tracks 64-bit offsets/sizes (no 4 MiB or 32-bit cap), ABA-safe generation,
+ * device-handle binding, heap class, and 0-float INT8 hotness ([0..126], 127 sentinel).
+ */
+typedef struct {
+    uint64_t base_off;
+    uint64_t dev_off;
+    uint64_t size_bytes;
+    uint64_t generation;
+    uint64_t align_bytes;
+    uint64_t device_handle;
+    uint32_t heap_class;
+    uint32_t state;
+    int8_t   hotness_i8;
+    uint8_t  flags;
+    uint16_t reserved16;
+    uint32_t reserved32;
+} kira_dxvk_vmh_block_t;
+
+_Static_assert(sizeof(kira_dxvk_vmh_block_t) == 64U,
+               "kira_dxvk_vmh_block_t must be exactly 64 bytes");
+
+/*
+ * Pointer-free 128-byte replay log record chained via FIPS 180-4 SHA-256.
+ */
+typedef struct {
+    uint64_t seq;
+    uint64_t device_handle;
+    uint64_t base_off;
+    uint64_t size_bytes;
+    uint64_t generation;
+    uint32_t op;
+    uint32_t heap_class;
+    int8_t   score_i8;
+    uint8_t  reserved[7];
+    uint64_t reserved64;
+    uint8_t  prev_sha256[KIRA_DXVK_VMH_DIGEST_SIZE];
+    uint8_t  entry_sha256[KIRA_DXVK_VMH_DIGEST_SIZE];
+} kira_dxvk_vmh_log_t;
+
+_Static_assert(sizeof(kira_dxvk_vmh_log_t) == 128U,
+               "kira_dxvk_vmh_log_t must be exactly 128 bytes");
+
+/*
+ * Compact Video-Memory Heap header (<= 256 bytes) backed by 2 MiB HugePage arenas.
+ */
+typedef struct {
+    uint32_t        magic;
+    uint32_t        version;
+    uint64_t        device_handle;
+    kira_huge_buf_t vram_arena;
+    kira_huge_buf_t meta_arena;
+    kira_huge_buf_t log_arena;
+    uint64_t        total_bytes;
+    uint64_t        committed_bytes;
+    uint64_t        max_align_bytes;
+    uint32_t        block_cap;
+    uint32_t        block_count;
+    uint32_t        log_cap;
+    uint32_t        log_count;
+    uint64_t        next_gen;
+    uint64_t        seq;
+    uint8_t         chain_sha256[KIRA_DXVK_VMH_DIGEST_SIZE];
+    uint32_t        last_error;
+    uint32_t        flags;
+} kira_dxvk_vmh_t;
+
+_Static_assert(sizeof(kira_dxvk_vmh_t) <= 256U,
+               "kira_dxvk_vmh_t must be <= 256 bytes");
+
+/*
+ * Contract: dxvk_vmh_ct_equal_32
+ *   requires:   a != NULL and b != NULL (32 bytes each).
+ *   ensures:    constant-time equality check returning true iff a[0..31] == b[0..31].
+ *   terminates: bounded by 32 iterations.
+ *   effects:    none (pure).
+ */
+static bool dxvk_vmh_ct_equal_32(const uint8_t a[KIRA_DXVK_VMH_DIGEST_SIZE],
+                                 const uint8_t b[KIRA_DXVK_VMH_DIGEST_SIZE]) {
+    uint8_t diff = 0U;
+    for (size_t i = 0U; i < KIRA_DXVK_VMH_DIGEST_SIZE; ++i) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
+/*
+ * Contract: dxvk_vmh_align_up_u64
+ *   requires:   align is a non-zero power of two.
+ *   ensures:    returns smallest multiple of align >= val, or sets *ok = false on 64-bit overflow.
+ *   terminates: O(1).
+ *   effects:    writes *ok.
+ */
+static uint64_t dxvk_vmh_align_up_u64(uint64_t val, uint64_t align, bool *ok) {
+    if (ok == NULL) {
+        return 0ULL;
+    }
+    if (align == 0ULL || (align & (align - 1ULL)) != 0ULL) {
+        *ok = false;
+        return 0ULL;
+    }
+    uint64_t mask = align - 1ULL;
+    if (val > UINT64_MAX - mask) {
+        *ok = false;
+        return 0ULL;
+    }
+    *ok = true;
+    return (val + mask) & ~mask;
+}
+
+/*
+ * Contract: dxvk_vmh_compute_entry_sha256
+ *   requires:   prev_sha256 != NULL, rec != NULL, out_sha256 != NULL.
+ *   ensures:    hashes canonical little-endian record fields chained from prev_sha256
+ *               using existing dxvk_sha256_* helpers into out_sha256[0..32).
+ *   terminates: O(1) (fixed 56-byte wire payload + 32-byte prev digest).
+ *   effects:    writes out_sha256[0..32) only.
+ */
+static void dxvk_vmh_compute_entry_sha256(
+    const uint8_t prev_sha256[KIRA_DXVK_VMH_DIGEST_SIZE],
+    const kira_dxvk_vmh_log_t *rec,
+    uint8_t out_sha256[KIRA_DXVK_VMH_DIGEST_SIZE]) {
+    uint8_t wire[56];
+    memset(wire, 0, sizeof(wire));
+    dxvk_write_u64_le(wire + 0U, rec->seq);
+    dxvk_write_u64_le(wire + 8U, rec->device_handle);
+    dxvk_write_u64_le(wire + 16U, rec->base_off);
+    dxvk_write_u64_le(wire + 24U, rec->size_bytes);
+    dxvk_write_u64_le(wire + 32U, rec->generation);
+    write_u32_le(wire + 40U, rec->op);
+    write_u32_le(wire + 44U, rec->heap_class);
+    wire[48U] = (uint8_t)rec->score_i8;
+
+    dxvk_sha256_ctx_t ctx;
+    dxvk_sha256_init(&ctx);
+    dxvk_sha256_update(&ctx, prev_sha256, KIRA_DXVK_VMH_DIGEST_SIZE);
+    dxvk_sha256_update(&ctx, wire, sizeof(wire));
+    dxvk_sha256_final(&ctx, out_sha256);
+}
+
+/*
+ * Contract: dxvk_vmh_append_log
+ *   requires:   vmh != NULL with valid log_arena.
+ *   ensures:    appends a SHA-256 chained log record and advances vmh->seq and
+ *               vmh->chain_sha256; fails closed with -ENOSPC when log_count >= log_cap.
+ *   terminates: O(1).
+ *   effects:    writes log_arena[log_count] and updates vmh->log_count, vmh->seq, vmh->chain_sha256.
+ */
+static int dxvk_vmh_append_log(kira_dxvk_vmh_t *vmh,
+                               uint32_t op,
+                               uint64_t device_handle,
+                               uint64_t base_off,
+                               uint64_t size_bytes,
+                               uint64_t generation,
+                               uint32_t heap_class,
+                               int8_t score_i8) {
+    if (vmh == NULL || vmh->log_arena.ptr == NULL) {
+        return -EINVAL;
+    }
+    if (vmh->log_count >= vmh->log_cap || vmh->seq == UINT64_MAX) {
+        return -ENOSPC;
+    }
+    kira_dxvk_vmh_log_t *logs = (kira_dxvk_vmh_log_t *)vmh->log_arena.ptr;
+    kira_dxvk_vmh_log_t *rec = &logs[vmh->log_count];
+    memset(rec, 0, sizeof(*rec));
+    rec->seq = vmh->seq + 1ULL;
+    rec->device_handle = device_handle;
+    rec->base_off = base_off;
+    rec->size_bytes = size_bytes;
+    rec->generation = generation;
+    rec->op = op;
+    rec->heap_class = heap_class;
+    rec->score_i8 = score_i8;
+    memcpy(rec->prev_sha256, vmh->chain_sha256, KIRA_DXVK_VMH_DIGEST_SIZE);
+    dxvk_vmh_compute_entry_sha256(vmh->chain_sha256, rec, rec->entry_sha256);
+
+    memcpy(vmh->chain_sha256, rec->entry_sha256, KIRA_DXVK_VMH_DIGEST_SIZE);
+    vmh->seq = rec->seq;
+    vmh->log_count++;
+    return 0;
+}
+
+/*
+ * Contract: dxvk_vmh_score_block_i8
+ *   requires:   blk != NULL.
+ *   ensures:    computes 0-float INT8x32 block suitability score reusing
+ *               kira_dxvk_dot_i8x32_avx2_acc (with scalar parity fallback);
+ *               returns sentinel 127 (fail-closed) when blk->hotness_i8 is
+ *               negative or 127, or req_hotness_i8 is outside [0..126].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t dxvk_vmh_score_block_i8(const kira_dxvk_vmh_block_t *blk,
+                                      uint64_t req_size,
+                                      uint64_t pad_bytes,
+                                      uint64_t avail_after_pad,
+                                      int8_t req_hotness_i8) {
+    if (blk == NULL || blk->hotness_i8 < 0 || blk->hotness_i8 >= 127 ||
+        req_hotness_i8 < 0 || req_hotness_i8 >= 127 || req_size == 0ULL) {
+        return (int8_t)127;
+    }
+
+    int8_t feat[32];
+    int8_t weight[32];
+    memset(feat, 0, sizeof(feat));
+    memset(weight, 0, sizeof(weight));
+
+    uint64_t waste = (avail_after_pad >= req_size) ? (avail_after_pad - req_size) : 0ULL;
+    uint64_t waste_q = (avail_after_pad > 0ULL)
+                           ? ((waste * 63ULL) / avail_after_pad)
+                           : 63ULL;
+    uint64_t pad_q = (avail_after_pad > 0ULL)
+                         ? ((pad_bytes * 32ULL) / avail_after_pad)
+                         : 32ULL;
+
+    feat[0] = (int8_t)((waste_q > 63ULL) ? 63ULL : waste_q);
+    feat[1] = (int8_t)((pad_q > 32ULL) ? 32ULL : pad_q);
+    feat[2] = (int8_t)((req_hotness_i8 > 31) ? (req_hotness_i8 / 4) : 0);
+    feat[3] = blk->hotness_i8;
+    weight[0] = 1;
+    weight[1] = 1;
+    weight[2] = 1;
+    weight[3] = 0;
+
+    int32_t acc;
+#if defined(KIRA_DXVK_RUNTIME_AVX2)
+    if (kira_dxvk_cpu_has_avx2()) {
+        acc = kira_dxvk_dot_i8x32_avx2_acc(feat, weight);
+    } else {
+        acc = kira_dxvk_dot_i8x32_scalar_acc(feat, weight);
+    }
+#elif defined(KIRA_DXVK_STATIC_AVX2)
+    acc = kira_dxvk_dot_i8x32_avx2_acc(feat, weight);
+#else
+    acc = kira_dxvk_dot_i8x32_scalar_acc(feat, weight);
+#endif
+    if (acc < 0) {
+        return (int8_t)0;
+    }
+    if (acc > 126) {
+        return (int8_t)126;
+    }
+    return (int8_t)acc;
+}
+
+/*
+ * Contract: kira_dxvk_vmh_destroy
+ *   requires:   vmh may be NULL.
+ *   ensures:    releases all HugePage-backed arenas owned by vmh and zeroes *vmh.
+ *   terminates: O(1).
+ *   effects:    unmaps/frees vram_arena, meta_arena, log_arena and zeroes *vmh.
+ */
+static void kira_dxvk_vmh_destroy(kira_dxvk_vmh_t *vmh) {
+    if (vmh == NULL) {
+        return;
+    }
+    kira_huge_free(&vmh->vram_arena);
+    kira_huge_free(&vmh->meta_arena);
+    kira_huge_free(&vmh->log_arena);
+    memset(vmh, 0, sizeof(*vmh));
+}
+
+/*
+ * Contract: kira_dxvk_vmh_init
+ *   requires:   vmh != NULL, device_handle != 0, total_bytes > 0, block_cap > 0, log_cap > 0.
+ *   ensures:    initializes a 2 MiB HugePage-backed alignment-aware reserve/commit heap
+ *               with no 4 MiB cap, binds device_handle (fail-closed on 0), creates initial
+ *               FREE extent covering total aligned reservation, and appends genesis SHA-256
+ *               log record. On error, releases any partial mappings and zeroes *vmh.
+ *   terminates: O(1).
+ *   effects:    allocates vram_arena, meta_arena, and log_arena via kira_huge_alloc_tier.
+ */
+static int kira_dxvk_vmh_init(kira_dxvk_vmh_t *vmh,
+                              uint64_t device_handle,
+                              uint64_t total_bytes,
+                              uint32_t block_cap,
+                              uint32_t log_cap) {
+    if (vmh == NULL) {
+        return -EINVAL;
+    }
+    memset(vmh, 0, sizeof(*vmh));
+    if (device_handle == 0ULL || total_bytes == 0ULL ||
+        block_cap == 0U || log_cap == 0U) {
+        return -EINVAL;
+    }
+
+    if (total_bytes > (uint64_t)SIZE_MAX) {
+        return -EOVERFLOW;
+    }
+    bool align_ok = false;
+    uint64_t total_aligned = dxvk_vmh_align_up_u64(
+        total_bytes, (uint64_t)KIRA_HUGEPAGE_SIZE, &align_ok);
+    if (!align_ok || total_aligned > (uint64_t)SIZE_MAX) {
+        return -EOVERFLOW;
+    }
+
+    const uint64_t meta_cap_limit = (uint64_t)SIZE_MAX / sizeof(kira_dxvk_vmh_block_t);
+    const uint64_t log_cap_limit = (uint64_t)SIZE_MAX / sizeof(kira_dxvk_vmh_log_t);
+    if ((uint64_t)block_cap > meta_cap_limit || (uint64_t)log_cap > log_cap_limit) {
+        return -EOVERFLOW;
+    }
+    size_t meta_bytes = (size_t)block_cap * sizeof(kira_dxvk_vmh_block_t);
+    size_t log_bytes = (size_t)log_cap * sizeof(kira_dxvk_vmh_log_t);
+
+    if (!kira_huge_alloc_tier((size_t)total_aligned, KIRA_HUGE_TIER_2M,
+                              true, &vmh->vram_arena)) {
+        kira_dxvk_vmh_destroy(vmh);
+        return -ENOMEM;
+    }
+    if (!kira_huge_alloc_tier(meta_bytes, KIRA_HUGE_TIER_2M,
+                              true, &vmh->meta_arena)) {
+        kira_dxvk_vmh_destroy(vmh);
+        return -ENOMEM;
+    }
+    if (!kira_huge_alloc_tier(log_bytes, KIRA_HUGE_TIER_2M,
+                              true, &vmh->log_arena)) {
+        kira_dxvk_vmh_destroy(vmh);
+        return -ENOMEM;
+    }
+
+    uint64_t effective_total = (vmh->vram_arena.mapped_len > 0U)
+                                   ? (uint64_t)vmh->vram_arena.mapped_len
+                                   : total_aligned;
+
+    vmh->magic = KIRA_DXVK_VMH_MAGIC;
+    vmh->version = KIRA_DXVK_VMH_VERSION;
+    vmh->device_handle = device_handle;
+    vmh->total_bytes = effective_total;
+    vmh->committed_bytes = 0ULL;
+    vmh->max_align_bytes = (uint64_t)KIRA_HUGEPAGE_SIZE;
+    vmh->block_cap = block_cap;
+    vmh->block_count = 1U;
+    vmh->log_cap = log_cap;
+    vmh->log_count = 0U;
+    vmh->next_gen = 1ULL;
+    vmh->seq = 0ULL;
+
+    kira_dxvk_vmh_block_t *blocks = (kira_dxvk_vmh_block_t *)vmh->meta_arena.ptr;
+    memset(&blocks[0], 0, sizeof(blocks[0]));
+    blocks[0].base_off = 0ULL;
+    blocks[0].dev_off = 0ULL;
+    blocks[0].size_bytes = effective_total;
+    blocks[0].generation = 1ULL;
+    blocks[0].align_bytes = (uint64_t)KIRA_HUGEPAGE_SIZE;
+    blocks[0].device_handle = device_handle;
+    blocks[0].heap_class = KIRA_DXVK_VMH_CLASS_LOCAL;
+    blocks[0].state = KIRA_DXVK_VMH_STATE_FREE;
+    blocks[0].hotness_i8 = 0;
+
+    int lrc = dxvk_vmh_append_log(vmh, KIRA_DXVK_VMH_OP_INIT, device_handle,
+                                  0ULL, effective_total, 1ULL,
+                                  KIRA_DXVK_VMH_CLASS_LOCAL, 0);
+    if (lrc != 0) {
+        kira_dxvk_vmh_destroy(vmh);
+        return lrc;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_dxvk_vmh_alloc_aligned
+ *   requires:   vmh != NULL (initialized), device_handle != 0 matching vmh->device_handle,
+ *               size_bytes > 0, align_bytes non-zero power of two, req_hotness_i8 in [0..126],
+ *               out_dev_off/out_generation/out_block_idx != NULL.
+ *   ensures:    performs 64-bit overflow-checked alignment, scores FREE extents with
+ *               0-float INT8/AVX2 scorer (rejecting sentinel 127), splits leading/trailing
+ *               remainder blocks when room exists, bumps ABA-safe generation, and appends
+ *               a SHA-256 chained ALLOC log record.
+ *   terminates: bounded by vmh->block_count.
+ *   effects:    mutates meta_arena, log_arena, and vmh metadata on success only.
+ */
+static int kira_dxvk_vmh_alloc_aligned(kira_dxvk_vmh_t *vmh,
+                                       uint64_t device_handle,
+                                       uint64_t size_bytes,
+                                       uint64_t align_bytes,
+                                       uint32_t heap_class,
+                                       int8_t req_hotness_i8,
+                                       uint64_t *out_dev_off,
+                                       uint64_t *out_generation,
+                                       uint32_t *out_block_idx) {
+    if (vmh == NULL || vmh->magic != KIRA_DXVK_VMH_MAGIC ||
+        vmh->meta_arena.ptr == NULL || vmh->log_arena.ptr == NULL ||
+        out_dev_off == NULL || out_generation == NULL || out_block_idx == NULL) {
+        return -EINVAL;
+    }
+    if (device_handle == 0ULL || device_handle != vmh->device_handle) {
+        vmh->last_error = (uint32_t)EACCES;
+        return -EACCES;
+    }
+    if (size_bytes == 0ULL || align_bytes == 0ULL ||
+        (align_bytes & (align_bytes - 1ULL)) != 0ULL) {
+        vmh->last_error = (uint32_t)EINVAL;
+        return -EINVAL;
+    }
+    if (req_hotness_i8 < 0 || req_hotness_i8 >= 127) {
+        vmh->last_error = (uint32_t)EPERM;
+        return -EPERM;
+    }
+    if (vmh->log_count >= vmh->log_cap) {
+        return -ENOSPC;
+    }
+
+    kira_dxvk_vmh_block_t *blocks = (kira_dxvk_vmh_block_t *)vmh->meta_arena.ptr;
+    uint32_t best_idx = UINT32_MAX;
+    int8_t best_score = 127;
+    uint64_t best_aligned_off = 0ULL;
+    uint64_t best_pad = 0ULL;
+    uint64_t best_tail = 0ULL;
+
+    for (uint32_t i = 0U; i < vmh->block_count; ++i) {
+        const kira_dxvk_vmh_block_t *blk = &blocks[i];
+        if (blk->state != KIRA_DXVK_VMH_STATE_FREE) {
+            continue;
+        }
+        bool ok = false;
+        uint64_t aligned_off = dxvk_vmh_align_up_u64(blk->base_off, align_bytes, &ok);
+        if (!ok || aligned_off < blk->base_off) {
+            continue;
+        }
+        uint64_t pad = aligned_off - blk->base_off;
+        if (pad > blk->size_bytes) {
+            continue;
+        }
+        uint64_t avail_after_pad = blk->size_bytes - pad;
+        if (avail_after_pad < size_bytes) {
+            continue;
+        }
+        int8_t score = dxvk_vmh_score_block_i8(
+            blk, size_bytes, pad, avail_after_pad, req_hotness_i8);
+        if (score >= 127 || score < 0) {
+            continue;
+        }
+        if (best_idx == UINT32_MAX || score < best_score) {
+            best_idx = i;
+            best_score = score;
+            best_aligned_off = aligned_off;
+            best_pad = pad;
+            best_tail = avail_after_pad - size_bytes;
+        }
+    }
+
+    if (best_idx == UINT32_MAX) {
+        return -ENOMEM;
+    }
+
+    uint32_t extra_splits = (best_pad > 0ULL ? 1U : 0U) + (best_tail > 0ULL ? 1U : 0U);
+    if (extra_splits > 0U && vmh->block_count > vmh->block_cap - extra_splits) {
+        return -ENOSPC;
+    }
+    if (vmh->next_gen == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
+
+    uint32_t target_idx = best_idx;
+    if (extra_splits > 0U) {
+        uint32_t shift_src = best_idx + 1U;
+        if (shift_src < vmh->block_count) {
+            memmove(&blocks[shift_src + extra_splits],
+                    &blocks[shift_src],
+                    (size_t)(vmh->block_count - shift_src) * sizeof(blocks[0]));
+        }
+        vmh->block_count += extra_splits;
+
+        uint64_t orig_base = blocks[best_idx].base_off;
+        uint64_t orig_end = orig_base + blocks[best_idx].size_bytes;
+
+        if (best_pad > 0ULL) {
+            memset(&blocks[target_idx], 0, sizeof(blocks[0]));
+            blocks[target_idx].base_off = orig_base;
+            blocks[target_idx].dev_off = orig_base;
+            blocks[target_idx].size_bytes = best_pad;
+            blocks[target_idx].generation = ++vmh->next_gen;
+            blocks[target_idx].align_bytes = 1ULL;
+            blocks[target_idx].device_handle = device_handle;
+            blocks[target_idx].state = KIRA_DXVK_VMH_STATE_FREE;
+            blocks[target_idx].hotness_i8 = 0;
+            target_idx++;
+        }
+
+        if (best_tail > 0ULL) {
+            uint32_t tail_idx = target_idx + 1U;
+            memset(&blocks[tail_idx], 0, sizeof(blocks[0]));
+            blocks[tail_idx].base_off = best_aligned_off + size_bytes;
+            blocks[tail_idx].dev_off = best_aligned_off + size_bytes;
+            blocks[tail_idx].size_bytes = orig_end - (best_aligned_off + size_bytes);
+            blocks[tail_idx].generation = ++vmh->next_gen;
+            blocks[tail_idx].align_bytes = 1ULL;
+            blocks[tail_idx].device_handle = device_handle;
+            blocks[tail_idx].state = KIRA_DXVK_VMH_STATE_FREE;
+            blocks[tail_idx].hotness_i8 = 0;
+        }
+    }
+
+    uint64_t gen = ++vmh->next_gen;
+    kira_dxvk_vmh_block_t *alloc_blk = &blocks[target_idx];
+    memset(alloc_blk, 0, sizeof(*alloc_blk));
+    alloc_blk->base_off = best_aligned_off;
+    alloc_blk->dev_off = best_aligned_off;
+    alloc_blk->size_bytes = size_bytes;
+    alloc_blk->generation = gen;
+    alloc_blk->align_bytes = align_bytes;
+    alloc_blk->device_handle = device_handle;
+    alloc_blk->heap_class = heap_class;
+    alloc_blk->state = KIRA_DXVK_VMH_STATE_COMMITTED;
+    alloc_blk->hotness_i8 = req_hotness_i8;
+
+    vmh->committed_bytes += size_bytes;
+    if (align_bytes > vmh->max_align_bytes) {
+        vmh->max_align_bytes = align_bytes;
+    }
+
+    int lrc = dxvk_vmh_append_log(vmh, KIRA_DXVK_VMH_OP_ALLOC, device_handle,
+                                  best_aligned_off, size_bytes, gen,
+                                  heap_class, best_score);
+    if (lrc != 0) {
+        alloc_blk->state = KIRA_DXVK_VMH_STATE_FREE;
+        vmh->committed_bytes -= size_bytes;
+        return lrc;
+    }
+
+    *out_dev_off = best_aligned_off;
+    *out_generation = gen;
+    *out_block_idx = target_idx;
+    return 0;
+}
+
+/*
+ * Contract: kira_dxvk_vmh_free_and_reclaim
+ *   requires:   vmh != NULL (initialized), device_handle != 0 matching vmh->device_handle,
+ *               block_idx < vmh->block_count, expected_gen matching live block generation.
+ *   ensures:    rejects stale-gen/double-free and wrong-device frees (ABA-safe); bumps
+ *               generation, transitions extent to FREE, releases page-aligned interior
+ *               physical pages via kira_huge_dontneed(), coalesces adjacent FREE extents,
+ *               and appends a SHA-256 chained FREE_RECLAIM log record.
+ *   terminates: bounded by vmh->block_count.
+ *   effects:    mutates meta_arena, log_arena, vmh metadata, and may invoke MADV_DONTNEED.
+ */
+static int kira_dxvk_vmh_free_and_reclaim(kira_dxvk_vmh_t *vmh,
+                                          uint64_t device_handle,
+                                          uint32_t block_idx,
+                                          uint64_t expected_gen) {
+    if (vmh == NULL || vmh->magic != KIRA_DXVK_VMH_MAGIC ||
+        vmh->meta_arena.ptr == NULL || vmh->log_arena.ptr == NULL) {
+        return -EINVAL;
+    }
+    if (device_handle == 0ULL || device_handle != vmh->device_handle) {
+        return -EACCES;
+    }
+    if (block_idx >= vmh->block_count) {
+        return -ERANGE;
+    }
+    if (vmh->log_count >= vmh->log_cap) {
+        return -ENOSPC;
+    }
+
+    kira_dxvk_vmh_block_t *blocks = (kira_dxvk_vmh_block_t *)vmh->meta_arena.ptr;
+    kira_dxvk_vmh_block_t *blk = &blocks[block_idx];
+    if (blk->state != KIRA_DXVK_VMH_STATE_COMMITTED ||
+        blk->device_handle != device_handle ||
+        blk->generation != expected_gen) {
+        return -ESTALE;
+    }
+    if (vmh->next_gen == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
+
+    uint64_t freed_off = blk->base_off;
+    uint64_t freed_size = blk->size_bytes;
+    uint32_t freed_class = blk->heap_class;
+    uint64_t new_gen = ++vmh->next_gen;
+
+    blk->state = KIRA_DXVK_VMH_STATE_FREE;
+    blk->generation = new_gen;
+    blk->hotness_i8 = 0;
+    blk->heap_class = 0U;
+    if (vmh->committed_bytes >= freed_size) {
+        vmh->committed_bytes -= freed_size;
+    } else {
+        vmh->committed_bytes = 0ULL;
+    }
+
+    /* Best-effort physical page reclaim on page-aligned interior span. */
+    if (vmh->vram_arena.mapped_len > 0U && vmh->vram_arena.ptr != NULL) {
+        uint64_t page_sz = 4096ULL;
+#if defined(__unix__) || defined(__APPLE__)
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps > 0) {
+            page_sz = (uint64_t)ps;
+        }
+#endif
+        bool ok = false;
+        uint64_t start = dxvk_vmh_align_up_u64(freed_off, page_sz, &ok);
+        if (ok && freed_off <= UINT64_MAX - freed_size) {
+            uint64_t end = freed_off + freed_size;
+            if (end > start) {
+                uint64_t len = (end - start) & ~(page_sz - 1ULL);
+                if (len >= page_sz && start + len <= (uint64_t)vmh->vram_arena.mapped_len) {
+                    (void)kira_huge_dontneed(
+                        (uint8_t *)vmh->vram_arena.ptr + (size_t)start, (size_t)len);
+                }
+            }
+        }
+    }
+
+    /* Coalesce adjacent FREE extents (forward then backward). */
+    while (block_idx + 1U < vmh->block_count) {
+        kira_dxvk_vmh_block_t *next = &blocks[block_idx + 1U];
+        if (next->state == KIRA_DXVK_VMH_STATE_FREE &&
+            blocks[block_idx].base_off <= UINT64_MAX - blocks[block_idx].size_bytes &&
+            blocks[block_idx].base_off + blocks[block_idx].size_bytes == next->base_off &&
+            blocks[block_idx].size_bytes <= UINT64_MAX - next->size_bytes) {
+            blocks[block_idx].size_bytes += next->size_bytes;
+            blocks[block_idx].generation = new_gen;
+            if (block_idx + 2U < vmh->block_count) {
+                memmove(&blocks[block_idx + 1U],
+                        &blocks[block_idx + 2U],
+                        (size_t)(vmh->block_count - (block_idx + 2U)) * sizeof(blocks[0]));
+            }
+            vmh->block_count--;
+        } else {
+            break;
+        }
+    }
+    while (block_idx > 0U) {
+        kira_dxvk_vmh_block_t *prev = &blocks[block_idx - 1U];
+        if (prev->state == KIRA_DXVK_VMH_STATE_FREE &&
+            prev->base_off <= UINT64_MAX - prev->size_bytes &&
+            prev->base_off + prev->size_bytes == blocks[block_idx].base_off &&
+            prev->size_bytes <= UINT64_MAX - blocks[block_idx].size_bytes) {
+            prev->size_bytes += blocks[block_idx].size_bytes;
+            prev->generation = new_gen;
+            if (block_idx + 1U < vmh->block_count) {
+                memmove(&blocks[block_idx],
+                        &blocks[block_idx + 1U],
+                        (size_t)(vmh->block_count - (block_idx + 1U)) * sizeof(blocks[0]));
+            }
+            vmh->block_count--;
+            block_idx--;
+        } else {
+            break;
+        }
+    }
+
+    return dxvk_vmh_append_log(vmh, KIRA_DXVK_VMH_OP_FREE_RECLAIM, device_handle,
+                               freed_off, freed_size, new_gen, freed_class, 0);
+}
+
+/*
+ * Contract: kira_dxvk_vmh_verify_replay
+ *   requires:   vmh != NULL (initialized).
+ *   ensures:    pure read-only constant-time SHA-256 chain replay over
+ *               log_arena[0..log_count), verifying monotonic seq, score_i8 in [0..126],
+ *               prev_sha256 links, per-entry digests, and final vmh->chain_sha256.
+ *   terminates: bounded by vmh->log_count.
+ *   effects:    writes optional *out_bad_index only.
+ */
+static int kira_dxvk_vmh_verify_replay(const kira_dxvk_vmh_t *vmh,
+                                       uint32_t *out_bad_index) {
+    if (out_bad_index != NULL) {
+        *out_bad_index = 0U;
+    }
+    if (vmh == NULL || vmh->magic != KIRA_DXVK_VMH_MAGIC ||
+        vmh->log_arena.ptr == NULL || vmh->log_count > vmh->log_cap) {
+        return -EINVAL;
+    }
+
+    const kira_dxvk_vmh_log_t *logs = (const kira_dxvk_vmh_log_t *)vmh->log_arena.ptr;
+    uint8_t running[KIRA_DXVK_VMH_DIGEST_SIZE];
+    memset(running, 0, sizeof(running));
+
+    for (uint32_t i = 0U; i < vmh->log_count; ++i) {
+        const kira_dxvk_vmh_log_t *rec = &logs[i];
+        if (rec->seq != (uint64_t)i + 1ULL ||
+            rec->score_i8 < 0 || rec->score_i8 >= 127 ||
+            !dxvk_vmh_ct_equal_32(rec->prev_sha256, running)) {
+            if (out_bad_index != NULL) {
+                *out_bad_index = i;
+            }
+            return -EBADMSG;
+        }
+        uint8_t expected[KIRA_DXVK_VMH_DIGEST_SIZE];
+        dxvk_vmh_compute_entry_sha256(running, rec, expected);
+        if (!dxvk_vmh_ct_equal_32(rec->entry_sha256, expected)) {
+            if (out_bad_index != NULL) {
+                *out_bad_index = i;
+            }
+            return -EBADMSG;
+        }
+        memcpy(running, expected, KIRA_DXVK_VMH_DIGEST_SIZE);
+    }
+
+    if (!dxvk_vmh_ct_equal_32(running, vmh->chain_sha256)) {
+        if (out_bad_index != NULL) {
+            *out_bad_index = vmh->log_count;
+        }
+        return -EBADMSG;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_dxvk_vmh_selftest
+ *   requires:   none.
+ *   ensures:    verifies fail-closed device_handle == 0 rejection, > 4 MiB HugePage
+ *               reservation (6 MiB), aligned allocation + sentinel 127 rejection,
+ *               ABA-safe stale-gen double-free rejection, coalescing/reclaim, and
+ *               tampered-log SHA-256 replay failure (0 = pass).
+ *   terminates: O(1) fixed test sequence.
+ *   effects:    allocates and releases temporary 2 MiB HugePage arenas.
+ */
+static int kira_dxvk_vmh_selftest(void) {
+    kira_dxvk_vmh_t vmh;
+    const uint64_t dev = 0xD3D120001ULL;
+    const uint64_t mib6 = 6ULL * 1024ULL * 1024ULL;
+    const uint64_t mib2 = 2ULL * 1024ULL * 1024ULL;
+
+    /* Fail closed on device_handle == 0. */
+    if (kira_dxvk_vmh_init(&vmh, 0ULL, mib6, 64U, 64U) == 0) {
+        kira_dxvk_vmh_destroy(&vmh);
+        return -600;
+    }
+
+    /* > 4 MiB reservation backed by 2 MiB HugePage arenas. */
+    if (kira_dxvk_vmh_init(&vmh, dev, mib6, 64U, 64U) != 0) {
+        return -601;
+    }
+    int rc = 0;
+    if (vmh.total_bytes < mib6) {
+        rc = -602;
+        goto cleanup;
+    }
+
+    /* Reject device_handle == 0 and sentinel 127 hotness on alloc. */
+    uint64_t off1 = 0ULL, gen1 = 0ULL;
+    uint32_t idx1 = 0U;
+    if (kira_dxvk_vmh_alloc_aligned(&vmh, 0ULL, mib2, 4096ULL,
+                                    KIRA_DXVK_VMH_CLASS_LOCAL, 16,
+                                    &off1, &gen1, &idx1) == 0) {
+        rc = -603;
+        goto cleanup;
+    }
+    if (kira_dxvk_vmh_alloc_aligned(&vmh, dev, mib2, 4096ULL,
+                                    KIRA_DXVK_VMH_CLASS_LOCAL, 127,
+                                    &off1, &gen1, &idx1) == 0) {
+        rc = -604;
+        goto cleanup;
+    }
+
+    /* Valid aligned allocation > 2 MiB + second allocation. */
+    if (kira_dxvk_vmh_alloc_aligned(&vmh, dev, mib2 + 65536ULL, 65536ULL,
+                                    KIRA_DXVK_VMH_CLASS_LOCAL, 32,
+                                    &off1, &gen1, &idx1) != 0) {
+        rc = -605;
+        goto cleanup;
+    }
+    if ((off1 & 65535ULL) != 0ULL) {
+        rc = -606;
+        goto cleanup;
+    }
+
+    /* Free and reclaim, then verify ABA-safe stale-gen double-free rejection. */
+    if (kira_dxvk_vmh_free_and_reclaim(&vmh, dev, idx1, gen1) != 0) {
+        rc = -607;
+        goto cleanup;
+    }
+    if (kira_dxvk_vmh_free_and_reclaim(&vmh, dev, idx1, gen1) != -ESTALE) {
+        rc = -608;
+        goto cleanup;
+    }
+    if (vmh.committed_bytes != 0ULL || vmh.block_count != 1U) {
+        rc = -609;
+        goto cleanup;
+    }
+
+    /* Clean SHA-256 chain replay must pass. */
+    uint32_t bad_idx = 0U;
+    if (kira_dxvk_vmh_verify_replay(&vmh, &bad_idx) != 0) {
+        rc = -610;
+        goto cleanup;
+    }
+
+    /* Tampered log record must fail SHA-256 replay verification. */
+    kira_dxvk_vmh_log_t *logs = (kira_dxvk_vmh_log_t *)vmh.log_arena.ptr;
+    logs[1].size_bytes ^= 0x100ULL;
+    if (kira_dxvk_vmh_verify_replay(&vmh, &bad_idx) != -EBADMSG || bad_idx != 1U) {
+        rc = -611;
+        goto cleanup;
+    }
+
+cleanup:
+    kira_dxvk_vmh_destroy(&vmh);
     return rc;
 }
 

@@ -68,6 +68,7 @@ struct open_how {
 #define KIRA_PORTAL_WIRE_MAGIC        0x4B504644U /* "KPFD" */
 #define KIRA_PICKER_STATE_MAGIC       0x4B504252U /* "KPBR" */
 #define KIRA_PORTAL_STACK_FRAME_LIMIT 65536U
+#define KIRA_PORTAL_MAX_DEPTH         64U
 
 typedef struct {
     uint32_t magic;
@@ -640,12 +641,36 @@ static int is_dos_reserved_device(const char *seg, size_t seg_len) {
 }
 
 /*
+ * Truss contract: kira_portal_fold_hash_u32
+ *   requires:   seg_len == 0 || seg != NULL.
+ *   ensures:    returns pure ASCII case-folded 32-bit hash matching NT5
+ *               ObpLookupDirectoryEntry mixing: h += (h << 1) + (h >> 1) + upcase(c);
+ *               returns 0U if seg == NULL or seg_len == 0.
+ *   terminates: always (O(seg_len)).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_portal_fold_hash_u32(const char *seg, size_t seg_len) {
+    if (seg == NULL || seg_len == 0U) {
+        return 0U;
+    }
+    uint32_t h = 0U;
+    for (size_t i = 0U; i < seg_len; i++) {
+        unsigned char c = (unsigned char)seg[i];
+        if (c >= (unsigned char)'a' && c <= (unsigned char)'z') {
+            c = (unsigned char)(c - ((unsigned char)'a' - (unsigned char)'A'));
+        }
+        h += (h << 1U) + (h >> 1U) + (uint32_t)c;
+    }
+    return h;
+}
+
+/*
  * Truss contract: kira_portal_validate_dos_nt_rel_path
  *   requires:   rel_path may be NULL or a NUL-terminated string.
- *   ensures:    returns 0 iff rel_path passes validate_rel_path and has no ':' or '\\',
- *               no segment trailing '.' or ' ', and no MS-DOS reserved device name
- *               (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, case-insensitive with
- *               optional extension); else returns -EINVAL or -ENAMETOOLONG.
+ *   ensures:    returns 0 iff rel_path passes validate_rel_path and has no ':', '\\',
+ *               '*', '?', '"', '<', '>', or '|', no segment trailing '.' or ' ', and no
+ *               MS-DOS reserved device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9,
+ *               case-insensitive with optional extension); else returns -EINVAL or -ENAMETOOLONG.
  *   terminates: always (bounded by PATH_MAX).
  *   effects:    none (pure).
  */
@@ -668,7 +693,9 @@ int kira_portal_validate_dos_nt_rel_path(const char *rel_path) {
         size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : rem;
 
         for (size_t i = 0U; i < seg_len; i++) {
-            if (p[i] == ':' || p[i] == '\\') {
+            char ch = p[i];
+            if (ch == ':' || ch == '\\' || ch == '*' || ch == '?' ||
+                ch == '"' || ch == '<' || ch == '>' || ch == '|') {
                 return -EINVAL;
             }
         }
@@ -826,9 +853,10 @@ static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
  * Truss contract: open_beneath_fallback
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path validated by kira_portal_validate_dos_nt_rel_path.
  *   ensures:    walks rel_path component-by-component with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,
- *               enforces st_dev invariance against dirfd (-EXDEV on mount crossing), and opens
+ *               enforces st_dev invariance against dirfd (-EXDEV on mount crossing), enforces
+ *               KIRA_PORTAL_MAX_DEPTH and (st_dev, st_ino) cycle rejection (-ELOOP), and opens
  *               final component with open_flags|O_NOFOLLOW|O_CLOEXEC; returns fd >= 0 or -errno.
- *   terminates: always (bounded by number of '/' components in rel_path).
+ *   terminates: always (bounded by KIRA_PORTAL_MAX_DEPTH and '/' components in rel_path).
  *   effects:    opens and closes intermediate directory fds; returns final fd on success.
  */
 static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags) {
@@ -853,6 +881,9 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
     int owned_dir = -1;
     const char *p = rel_path;
     char comp[NAME_MAX + 1];
+    ino_t seen_ino[KIRA_PORTAL_MAX_DEPTH];
+    size_t depth = 0U;
+    seen_ino[depth++] = root_st.st_ino;
 
     for (;;) {
         const char *slash = strchr(p, '/');
@@ -880,6 +911,12 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
             if (leaf_st.st_dev != root_st.st_dev) {
                 close(fd);
                 return -EXDEV;
+            }
+            for (size_t i = 0U; i < depth; i++) {
+                if (leaf_st.st_ino == seen_ino[i]) {
+                    close(fd);
+                    return -ELOOP;
+                }
             }
             return fd;
         }
@@ -912,6 +949,17 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
             close(next_dir);
             return -EXDEV;
         }
+        for (size_t i = 0U; i < depth; i++) {
+            if (dir_st.st_ino == seen_ino[i]) {
+                close(next_dir);
+                return -ELOOP;
+            }
+        }
+        if (depth >= KIRA_PORTAL_MAX_DEPTH) {
+            close(next_dir);
+            return -ELOOP;
+        }
+        seen_ino[depth++] = dir_st.st_ino;
         cur_dir = next_dir;
         owned_dir = next_dir;
         p = slash + 1;
@@ -921,17 +969,22 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
 /*
  * Truss contract: kira_portal_open_beneath
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), safe relative rel_path.
- *   ensures:    validates rel_path against traversal and DOS/NT lexical hazards, opens regular
- *               file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2 RESOLVE_BENEATH|
- *               RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_XDEV when available, or
- *               st_dev invariance on fallback); rejects symlinks and non-regular files
+ *   ensures:    checks kira_l3_fs_anomaly_blocked() (-EPERM fail-closed), validates rel_path
+ *               against traversal and DOS/NT lexical hazards, opens regular file beneath dirfd
+ *               with O_NOFOLLOW|O_CLOEXEC (and openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|
+ *               RESOLVE_NO_MAGICLINKS|RESOLVE_NO_XDEV when available, or st_dev + seen_ino
+ *               cycle/depth checks on fallback); rejects symlinks and non-regular files
  *               (-EISDIR for dirs); returns fd >= 0 or -errno.
- *   terminates: always (bounded by path components).
- *   effects:    opens fd on success.
+ *   terminates: always (bounded by path components and KIRA_PORTAL_MAX_DEPTH).
+ *   effects:    opens fd on success; updates anomaly counters on lexical/link/dev denials.
  */
 int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     if (dirfd < 0 && dirfd != AT_FDCWD) {
         return -EBADF;
+    }
+
+    if (kira_l3_fs_anomaly_blocked() != 0) {
+        return -EPERM;
     }
 
     int rc = kira_portal_validate_dos_nt_rel_path(rel_path);
@@ -2619,10 +2672,37 @@ static int kira_portal_audit_ring_push(kira_portal_audit_ring_t *ring,
 }
 
 /*
+ * Truss contract: kira_portal_audit_batch_max_i8
+ *   requires:   count == 0 || slots != NULL.
+ *   ensures:    returns maximum anomaly_score_i8 across slots[0..count) as uint8_t in [0, 127],
+ *               treating negative scores as fail-closed 127U; returns 0U if slots == NULL or count == 0.
+ *   terminates: always (O(count), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static uint8_t kira_portal_audit_batch_max_i8(const kira_portal_audit_ring_slot_t *slots,
+                                              size_t count) {
+    if (slots == NULL || count == 0U) {
+        return 0U;
+    }
+    uint8_t max_score = 0U;
+    for (size_t i = 0U; i < count; i++) {
+        int8_t s = slots[i].anomaly_score_i8;
+        uint8_t u = (s < 0) ? 127U : (uint8_t)s;
+        if (u > max_score) {
+            max_score = u;
+            if (max_score == 127U) {
+                break;
+            }
+        }
+    }
+    return max_score;
+}
+
+/*
  * Truss contract: kira_portal_audit_ring_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff 2 MiB and >4 MiB hugepage staging allocation, overflow checks,
- *               CRC32C entry staging, and INT8 LSM fail-closed guard checks all pass.
+ *               CRC32C entry staging, batch max scanner, and INT8 LSM fail-closed guard checks all pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    temporarily allocates and frees hugepage-tier staging rings.
  */
@@ -2655,6 +2735,16 @@ static int kira_portal_audit_ring_selftest(void) {
                                     0x5AU, 0x5BU, 0x03U, allowed) != 127 ||
         kira_portal_audit_ring_push(&ring, 7ULL, (uint32_t)O_NOFOLLOW, 0U, 0U,
                                     0x5AU, 0x5AU, 0x10U, allowed) != 127) {
+        kira_portal_audit_ring_destroy(&ring);
+        return -EPROTO;
+    }
+    const kira_portal_audit_ring_slot_t *slots =
+        (const kira_portal_audit_ring_slot_t *)ring.arena.ptr;
+    if (kira_portal_audit_batch_max_i8(NULL, 4U) != 0U ||
+        kira_portal_audit_batch_max_i8(slots, 0U) != 0U ||
+        kira_portal_audit_batch_max_i8(slots, 2U) != 24U ||
+        kira_portal_audit_batch_max_i8(slots, 3U) != 126U ||
+        kira_portal_audit_batch_max_i8(slots, 7U) != 127U) {
         kira_portal_audit_ring_destroy(&ring);
         return -EPROTO;
     }
@@ -2805,7 +2895,13 @@ int kira_portal_run_selftest(void) {
         "COM1",
         "com9.log",
         "subdir/LPT1",
-        "subdir/lpt9.dat"
+        "subdir/lpt9.dat",
+        "wild*.txt",
+        "what?.txt",
+        "quot\".txt",
+        "lt<.txt",
+        "gt>.txt",
+        "pipe|.txt"
     };
     for (size_t i = 0; i < sizeof(kDosNtHazards) / sizeof(kDosNtHazards[0]); i++) {
         if (kira_portal_validate_dos_nt_rel_path(kDosNtHazards[i]) != -EINVAL) {
@@ -2833,6 +2929,34 @@ int kira_portal_run_selftest(void) {
     };
     for (size_t i = 0; i < sizeof(kValidRelPaths) / sizeof(kValidRelPaths[0]); i++) {
         if (kira_portal_validate_dos_nt_rel_path(kValidRelPaths[i]) != 0) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
+
+    /* 3c. Verify ASCII case-fold hash determinism and open-path anomaly fail-closed gate. */
+    if (kira_portal_fold_hash_u32(NULL, 4U) != 0U ||
+        kira_portal_fold_hash_u32("seed.txt", 0U) != 0U ||
+        kira_portal_fold_hash_u32("seed.txt", 8U) !=
+            kira_portal_fold_hash_u32("SEED.TXT", 8U) ||
+        kira_portal_fold_hash_u32("Seed.Txt", 8U) !=
+            kira_portal_fold_hash_u32("seed.txt", 8U) ||
+        kira_portal_fold_hash_u32("seed.txt", 8U) ==
+            kira_portal_fold_hash_u32("other.tx", 8U)) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+    {
+        uint32_t saved_symlink_hits = g_picker_state.symlink_hits;
+        g_picker_state.symlink_hits = 4U;
+        int blocked_fd = kira_portal_open_beneath(dirfd, "seed.txt", 0);
+        g_picker_state.symlink_hits = saved_symlink_hits;
+        if (blocked_fd >= 0) {
+            close(blocked_fd);
+            rc = -EPERM;
+            goto cleanup;
+        }
+        if (blocked_fd != -EPERM) {
             rc = -EPROTO;
             goto cleanup;
         }

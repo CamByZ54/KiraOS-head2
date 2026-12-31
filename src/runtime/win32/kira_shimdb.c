@@ -3784,6 +3784,304 @@ static int32_t shimdb_risk_dot_i8(const uint8_t feat[32],
 #endif
 }
 
+#if defined(KIRA_SHIMDB_STATIC_AVX2) || defined(KIRA_SHIMDB_RUNTIME_AVX2)
+/*
+ * Contract: shimdb_risk_dot_batch_avx2_kernel
+ *   requires:   rows points to row_count contiguous 32-byte rows; weight points
+ *               to 32 readable bytes; out_dots points to row_count int32_t
+ *               elements; CPU supports AVX2.
+ *   ensures:    computes exact 0-float INT32 dot product for every row using
+ *               widening _mm256_cvtepu8_epi16 / _mm256_cvtepi8_epi16 and
+ *               _mm256_madd_epi16 (matching shimdb_risk_dot_scalar bit-for-bit).
+ *   terminates: fixed row_count iterations.
+ *   effects:    writes out_dots[0..row_count-1]; zero float, zero heap, zero BSS.
+ */
+#if defined(KIRA_SHIMDB_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+#endif
+static void shimdb_risk_dot_batch_avx2_kernel(const uint8_t *rows,
+                                              size_t row_count,
+                                              const int8_t weight[32],
+                                              int32_t *out_dots) {
+    __m128i w_lo = _mm_loadu_si128((const __m128i *)(const void *)weight);
+    __m128i w_hi = _mm_loadu_si128((const __m128i *)(const void *)(weight + 16u));
+    __m256i w16_lo = _mm256_cvtepi8_epi16(w_lo);
+    __m256i w16_hi = _mm256_cvtepi8_epi16(w_hi);
+    bool aligned32 = ((((uintptr_t)rows) & 31u) == 0u);
+
+    for (size_t r = 0u; r < row_count; r++) {
+        const uint8_t *row = rows + r * 32u;
+        __m256i f256 = aligned32
+                           ? _mm256_load_si256((const __m256i *)(const void *)row)
+                           : _mm256_loadu_si256((const __m256i *)(const void *)row);
+        __m128i f_lo = _mm256_castsi256_si128(f256);
+        __m128i f_hi = _mm256_extracti128_si256(f256, 1);
+        __m256i p_lo = _mm256_madd_epi16(_mm256_cvtepu8_epi16(f_lo), w16_lo);
+        __m256i p_hi = _mm256_madd_epi16(_mm256_cvtepu8_epi16(f_hi), w16_hi);
+        __m256i sums = _mm256_add_epi32(p_lo, p_hi);
+        int32_t acc[8];
+        _mm256_storeu_si256((__m256i *)(void *)acc, sums);
+        int32_t total = 0;
+        for (size_t i = 0u; i < 8u; i++) {
+            total += acc[i];
+        }
+        out_dots[r] = total;
+    }
+}
+#endif
+
+/*
+ * Contract: shimdb_risk_dot_batch_avx2
+ *   requires:   when row_count > 0, rows points to row_count * 32 readable
+ *               bytes, weight points to 32 readable bytes, and out_dots points
+ *               to row_count writable int32_t entries.
+ *   ensures:    returns -1 (fail-closed) on NULL pointers when row_count > 0 or
+ *               size multiplication overflow; otherwise writes exact 0-float
+ *               INT32 dot products matching shimdb_risk_dot_scalar for every
+ *               row via AVX2 (when enabled/verified) or scalar fallback, and
+ *               returns 0.
+ *   terminates: bounded by row_count iterations.
+ *   effects:    writes out_dots[0..row_count-1]; zero float, zero heap, zero BSS.
+ */
+static int shimdb_risk_dot_batch_avx2(const uint8_t *rows,
+                                      size_t row_count,
+                                      const int8_t weight[32],
+                                      int32_t *out_dots) {
+    if (row_count == 0u) {
+        return 0;
+    }
+    if (!rows || !weight || !out_dots || row_count > (SIZE_MAX / 32u)) {
+        return -1;
+    }
+#if defined(KIRA_SHIMDB_STATIC_AVX2)
+    shimdb_risk_dot_batch_avx2_kernel(rows, row_count, weight, out_dots);
+    return 0;
+#else
+#if defined(KIRA_SHIMDB_RUNTIME_AVX2)
+    if (shimdb_cpu_has_avx2_safe()) {
+        shimdb_risk_dot_batch_avx2_kernel(rows, row_count, weight, out_dots);
+        return 0;
+    }
+#endif
+    for (size_t r = 0u; r < row_count; r++) {
+        out_dots[r] = shimdb_risk_dot_scalar(rows + r * 32u, weight);
+    }
+    return 0;
+#endif
+}
+
+/* Executable image classification and BOP/SVC gate constants (zero BSS). */
+typedef enum {
+    KIRA_SHIM_BIN_UNKNOWN    = 0u,
+    KIRA_SHIM_BIN_MZ_EXE     = 1u,
+    KIRA_SHIM_BIN_COM_FLAT   = 2u,
+    KIRA_SHIM_BIN_MZ_OVERLAY = 3u,
+    KIRA_SHIM_BIN_PE32       = 4u,
+    KIRA_SHIM_BIN_PE32PLUS   = 5u
+} kira_shim_bin_class_t;
+
+#define KIRA_SHIM_DOS_ENV_DEFAULT_CAP  0x7FFFu
+#define KIRA_SHIM_BOP_DOS              0x50u
+#define KIRA_SHIM_BOP_NOSUPPORT        0x59u
+#define KIRA_SHIM_BOP_NOTIFICATION     0x5Eu
+#define KIRA_SHIM_SVC_DEM_MAX          0x4Au
+#define KIRA_SHIM_BOP_RISK_LIMIT_I8    64
+
+/* Compact multi-plane compatibility descriptor with trailing CRC32C. */
+typedef struct {
+    uint64_t bop_svc_allow_mask;
+    uint32_t compat_wow_mask;
+    uint32_t compat_wowex_mask;
+    uint32_t compat_gacf_mask;
+    uint32_t env_scan_cap_bytes;
+    uint16_t bin_class;
+    uint16_t ver_era_id;
+    uint32_t planes_crc32c;
+} kira_shim_exec_planes_t;
+
+_Static_assert(sizeof(kira_shim_exec_planes_t) <= 64u,
+               "kira_shim_exec_planes_t must be <= 64 B");
+_Static_assert(offsetof(kira_shim_exec_planes_t, planes_crc32c) ==
+                   sizeof(kira_shim_exec_planes_t) - sizeof(uint32_t),
+               "planes_crc32c must be trailing field with no tail padding");
+
+/*
+ * Contract: shimdb_exec_planes_crc
+ *   requires:   planes != NULL for non-zero checksum.
+ *   ensures:    returns Castagnoli CRC32C over all bytes preceding
+ *               planes->planes_crc32c, or 0 if planes == NULL.
+ *   terminates: O(sizeof(kira_shim_exec_planes_t)).
+ *   effects:    none (pure, zero float, zero BSS).
+ */
+static uint32_t shimdb_exec_planes_crc(const kira_shim_exec_planes_t *planes) {
+    if (!planes) {
+        return 0u;
+    }
+    return crc32c_bytes(planes, offsetof(kira_shim_exec_planes_t, planes_crc32c));
+}
+
+/*
+ * Contract: kira_shimdb_classify_exec_header
+ *   requires:   hdr != NULL, out_class != NULL.
+ *   ensures:    classifies DOS/PE headers in O(1) into MZ_EXE, MZ_OVERLAY,
+ *               COM_FLAT, PE32, or PE32PLUS. Fails closed (-1) with
+ *               *out_class == KIRA_SHIM_BIN_UNKNOWN on NULL args, MZ headers
+ *               shorter than 28 B, zero e_cp, overflowing e_lfanew, invalid PE
+ *               optional magic, or unrecognized non-COM payloads.
+ *   terminates: O(1) unconditional.
+ *   effects:    writes *out_class only; zero float, zero heap, zero BSS.
+ */
+static int kira_shimdb_classify_exec_header(const uint8_t *hdr,
+                                            size_t hdr_len,
+                                            size_t file_size,
+                                            bool is_com_ext,
+                                            kira_shim_bin_class_t *out_class) {
+    if (!out_class) {
+        return -1;
+    }
+    *out_class = KIRA_SHIM_BIN_UNKNOWN;
+    if (!hdr || hdr_len == 0u) {
+        return -1;
+    }
+
+    if (hdr_len >= 2u && hdr[0] == 'M' && hdr[1] == 'Z') {
+        if (hdr_len < 28u) {
+            return -1;
+        }
+        uint16_t e_cblp = sdb_read_u16_le(hdr + 2u);
+        uint16_t e_cp   = sdb_read_u16_le(hdr + 4u);
+        if (e_cp == 0u) {
+            return -1;
+        }
+        size_t page_tail = (e_cblp == 0u) ? 512u : (size_t)e_cblp;
+        size_t mz_base = (size_t)(e_cp - 1u);
+        if (mz_base > (SIZE_MAX - page_tail) / 512u) {
+            return -1;
+        }
+        size_t mz_bytes = mz_base * 512u + page_tail;
+
+        if (hdr_len >= 64u) {
+            uint32_t e_lfanew32 = sdb_read_u32_le(hdr + 60u);
+            if (e_lfanew32 != 0u) {
+                size_t lfanew = (size_t)e_lfanew32;
+                if (lfanew > SIZE_MAX - 26u) {
+                    return -1;
+                }
+                size_t pe_end = lfanew + 26u;
+                if (file_size > 0u && pe_end > file_size) {
+                    return -1;
+                }
+                if (pe_end > hdr_len) {
+                    return -1;
+                }
+                if (hdr[lfanew] == 'P' && hdr[lfanew + 1u] == 'E' &&
+                    hdr[lfanew + 2u] == 0u && hdr[lfanew + 3u] == 0u) {
+                    uint16_t opt_magic = sdb_read_u16_le(hdr + lfanew + 24u);
+                    if (opt_magic == 0x010Bu) {
+                        *out_class = KIRA_SHIM_BIN_PE32;
+                        return 0;
+                    }
+                    if (opt_magic == 0x020Bu) {
+                        *out_class = KIRA_SHIM_BIN_PE32PLUS;
+                        return 0;
+                    }
+                    return -1;
+                }
+            }
+        }
+
+        if (file_size > mz_bytes) {
+            *out_class = KIRA_SHIM_BIN_MZ_OVERLAY;
+        } else {
+            *out_class = KIRA_SHIM_BIN_MZ_EXE;
+        }
+        return 0;
+    }
+
+    if (is_com_ext && file_size > 0u && file_size <= 0xFF00u) {
+        *out_class = KIRA_SHIM_BIN_COM_FLAT;
+        return 0;
+    }
+    return -1;
+}
+
+/*
+ * Contract: kira_shimdb_validate_dos_env
+ *   requires:   env != NULL, env_len >= 2.
+ *   ensures:    scans at most min(env_len, cap) bytes (cap defaults to
+ *               KIRA_SHIM_DOS_ENV_DEFAULT_CAP = 0x7FFFu when max_scan == 0) for
+ *               a double-NUL terminator. Returns 0 and writes consumed byte
+ *               count (including both trailing NULs) to *out_used_bytes when
+ *               non-NULL; returns -1 (fail-closed) otherwise.
+ *   terminates: bounded by min(env_len, cap) iterations.
+ *   effects:    writes *out_used_bytes if non-NULL; zero float, zero heap, zero BSS.
+ */
+static int kira_shimdb_validate_dos_env(const uint8_t *env,
+                                        size_t env_len,
+                                        size_t max_scan,
+                                        size_t *out_used_bytes) {
+    if (out_used_bytes) {
+        *out_used_bytes = 0u;
+    }
+    if (!env || env_len < 2u) {
+        return -1;
+    }
+    size_t cap = (max_scan == 0u) ? KIRA_SHIM_DOS_ENV_DEFAULT_CAP : max_scan;
+    if (cap > env_len) {
+        cap = env_len;
+    }
+    if (cap < 2u) {
+        return -1;
+    }
+    for (size_t i = 0u; i + 1u < cap; i++) {
+        if (env[i] == 0u && env[i + 1u] == 0u) {
+            if (out_used_bytes) {
+                *out_used_bytes = i + 2u;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/*
+ * Contract: kira_shimdb_gate_bop_svc
+ *   requires:   planes != NULL with valid trailing CRC32C.
+ *   ensures:    returns 0 (allow) iff planes CRC32C matches, risk_i8 is in
+ *               [0, KIRA_SHIM_BOP_RISK_LIMIT_I8) (0-float INT8 < 64), bop_code
+ *               is a mapped trap in [0x50, 0x5E] excluding BOP_NOSUPPORT (0x59),
+ *               svc_id <= KIRA_SHIM_SVC_DEM_MAX and < 63, and its bit is set in
+ *               planes->bop_svc_allow_mask; otherwise returns -1 (fail-closed).
+ *   terminates: O(sizeof(kira_shim_exec_planes_t)).
+ *   effects:    none (pure, zero float, zero heap, zero BSS).
+ */
+static int kira_shimdb_gate_bop_svc(const kira_shim_exec_planes_t *planes,
+                                    uint8_t bop_code,
+                                    uint8_t svc_id,
+                                    int8_t risk_i8) {
+    if (!planes) {
+        return -1;
+    }
+    if (shimdb_exec_planes_crc(planes) != planes->planes_crc32c) {
+        return -1;
+    }
+    if (risk_i8 < 0 || risk_i8 >= KIRA_SHIM_BOP_RISK_LIMIT_I8) {
+        return -1;
+    }
+    if (bop_code < KIRA_SHIM_BOP_DOS ||
+        bop_code > KIRA_SHIM_BOP_NOTIFICATION ||
+        bop_code == KIRA_SHIM_BOP_NOSUPPORT) {
+        return -1;
+    }
+    if (svc_id > KIRA_SHIM_SVC_DEM_MAX || svc_id >= 63u) {
+        return -1;
+    }
+    if (((planes->bop_svc_allow_mask >> svc_id) & 1ULL) == 0ULL) {
+        return -1;
+    }
+    return 0;
+}
+
 /*
  * Contract: sdb_parse_exe_l3_meta
  *   requires:   raw != NULL, exe_off < db_end, out_mode != NULL,
@@ -6663,6 +6961,116 @@ int kira_shimdb_selftest(void) {
                               "*.exe", &out_tag, &pf) != KIRA_SHIMDB_MATCH_ERR_FORMAT ||
             pf.status != KIRA_SHIMDB_MATCH_ERR_FORMAT) {
             return -41;
+        }
+    }
+
+    /* Multi-plane exec header classifier, DOS env validator, BOP/SVC gate,
+     * and batched AVX2 INT8 dot parity checks. */
+    {
+        uint8_t pe_hdr[96];
+        memset(pe_hdr, 0, sizeof(pe_hdr));
+        pe_hdr[0] = 'M'; pe_hdr[1] = 'Z';
+        pe_hdr[2] = 0x90u; pe_hdr[3] = 0x00u; /* e_cblp = 144 */
+        pe_hdr[4] = 0x02u; pe_hdr[5] = 0x00u; /* e_cp = 2 => 656 B */
+
+        kira_shim_bin_class_t cls = KIRA_SHIM_BIN_UNKNOWN;
+        if (kira_shimdb_classify_exec_header(pe_hdr, 27u, 656u, false, &cls) == 0 ||
+            kira_shimdb_classify_exec_header(pe_hdr, 64u, 656u, false, &cls) != 0 ||
+            cls != KIRA_SHIM_BIN_MZ_EXE ||
+            kira_shimdb_classify_exec_header(pe_hdr, 64u, 1024u, false, &cls) != 0 ||
+            cls != KIRA_SHIM_BIN_MZ_OVERLAY) {
+            return -42;
+        }
+
+        /* Overflowing e_lfanew must fail closed. */
+        pe_hdr[60] = 0xF0u; pe_hdr[61] = 0xFFu; pe_hdr[62] = 0xFFu; pe_hdr[63] = 0xFFu;
+        if (kira_shimdb_classify_exec_header(pe_hdr, sizeof(pe_hdr), 1024u, false, &cls) == 0) {
+            return -43;
+        }
+
+        /* Valid PE32 and PE32+ headers. */
+        pe_hdr[60] = 64u; pe_hdr[61] = 0u; pe_hdr[62] = 0u; pe_hdr[63] = 0u;
+        pe_hdr[64] = 'P'; pe_hdr[65] = 'E'; pe_hdr[66] = 0u; pe_hdr[67] = 0u;
+        pe_hdr[88] = 0x0Bu; pe_hdr[89] = 0x01u;
+        if (kira_shimdb_classify_exec_header(pe_hdr, sizeof(pe_hdr), 4096u, false, &cls) != 0 ||
+            cls != KIRA_SHIM_BIN_PE32) {
+            return -44;
+        }
+        pe_hdr[89] = 0x02u;
+        if (kira_shimdb_classify_exec_header(pe_hdr, sizeof(pe_hdr), 4096u, false, &cls) != 0 ||
+            cls != KIRA_SHIM_BIN_PE32PLUS) {
+            return -45;
+        }
+
+        /* Flat .COM classification vs non-COM rejection. */
+        const uint8_t com_bytes[4] = { 0xB8u, 0x00u, 0x4Cu, 0xCDu };
+        if (kira_shimdb_classify_exec_header(com_bytes, sizeof(com_bytes), 512u, true, &cls) != 0 ||
+            cls != KIRA_SHIM_BIN_COM_FLAT ||
+            kira_shimdb_classify_exec_header(com_bytes, sizeof(com_bytes), 512u, false, &cls) == 0) {
+            return -46;
+        }
+
+        /* DOS environment double-NUL bounded validator. */
+        const uint8_t env_ok[] = { 'P', 'A', 'T', 'H', '=', 'C', 0u, 0u, 'X' };
+        const uint8_t env_empty[] = { 0u, 0u };
+        const uint8_t env_bad[] = { 'A', '=', '1', 0u, 'B' };
+        size_t env_used = 0u;
+        if (kira_shimdb_validate_dos_env(env_ok, sizeof(env_ok), 0u, &env_used) != 0 ||
+            env_used != 8u ||
+            kira_shimdb_validate_dos_env(env_empty, sizeof(env_empty), 0u, &env_used) != 0 ||
+            env_used != 2u ||
+            kira_shimdb_validate_dos_env(env_bad, sizeof(env_bad), 0u, &env_used) == 0 ||
+            kira_shimdb_validate_dos_env(env_ok, sizeof(env_ok), 6u, &env_used) == 0 ||
+            kira_shimdb_validate_dos_env(NULL, 4u, 0u, &env_used) == 0) {
+            return -47;
+        }
+
+        /* Multi-plane CRC32C-sealed BOP/SVC fail-closed gate. */
+        kira_shim_exec_planes_t planes;
+        memset(&planes, 0, sizeof(planes));
+        planes.bop_svc_allow_mask = (1ULL << 1u) | (1ULL << 10u);
+        planes.env_scan_cap_bytes = KIRA_SHIM_DOS_ENV_DEFAULT_CAP;
+        planes.bin_class = (uint16_t)KIRA_SHIM_BIN_PE32;
+        planes.ver_era_id = 1u;
+        planes.planes_crc32c = shimdb_exec_planes_crc(&planes);
+
+        if (kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 1u, 0) != 0 ||
+            kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 1u, 63) != 0 ||
+            kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 1u, 64) == 0 ||
+            kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 1u, 127) == 0 ||
+            kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_NOSUPPORT, 1u, 0) == 0 ||
+            kira_shimdb_gate_bop_svc(&planes, 0x4Fu, 1u, 0) == 0 ||
+            kira_shimdb_gate_bop_svc(&planes, 0x5Fu, 1u, 0) == 0 ||
+            kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 2u, 0) == 0 ||
+            kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 63u, 0) == 0) {
+            return -48;
+        }
+        planes.planes_crc32c ^= 1u;
+        if (kira_shimdb_gate_bop_svc(&planes, KIRA_SHIM_BOP_DOS, 1u, 0) == 0) {
+            return -49;
+        }
+
+        /* Batched AVX2/scalar INT8 dot parity on 32-byte-aligned rows. */
+        _Alignas(32) uint8_t batch_rows[4u * 32u];
+        int8_t batch_w[32];
+        int32_t batch_out[4];
+        for (size_t i = 0u; i < 32u; i++) {
+            batch_w[i] = (int8_t)((i & 1u) ? -((int)i + 1) : ((int)i + 2));
+        }
+        for (size_t r = 0u; r < 4u; r++) {
+            for (size_t i = 0u; i < 32u; i++) {
+                batch_rows[r * 32u + i] = (uint8_t)((r * 37u + i * 13u) & 0xFFu);
+            }
+        }
+        if (shimdb_risk_dot_batch_avx2(NULL, 1u, batch_w, batch_out) == 0 ||
+            shimdb_risk_dot_batch_avx2(batch_rows, 0u, batch_w, batch_out) != 0 ||
+            shimdb_risk_dot_batch_avx2(batch_rows, 4u, batch_w, batch_out) != 0) {
+            return -50;
+        }
+        for (size_t r = 0u; r < 4u; r++) {
+            if (batch_out[r] != shimdb_risk_dot_scalar(batch_rows + r * 32u, batch_w)) {
+                return -51;
+            }
         }
     }
 

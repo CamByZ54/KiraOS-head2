@@ -21,6 +21,10 @@
 #include <sys/syscall.h>
 #endif
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #ifndef F_ADD_SEALS
 #define F_ADD_SEALS 1033
 #endif
@@ -3803,6 +3807,8 @@ typedef struct kira_proof_entry {
     uint32_t handle_count;
     int32_t  status;
     uint64_t digest;
+    uint32_t peer_sid_len;
+    uint8_t  peer_sid[KIRA_BBOX_SID_MAX_BYTES];
 } kira_proof_entry_t;
 
 typedef struct kira_proof_log {
@@ -3875,6 +3881,12 @@ static int kira_bbox_proof_append(kira_proof_log_t *proof,
     e->handle_count = port->handle_count;
     e->status = status;
     e->digest = h;
+    e->peer_sid_len = 0U;
+    memset(e->peer_sid, 0, sizeof(e->peer_sid));
+    if (port->peer_sid.len > 0U && port->peer_sid.len <= KIRA_BBOX_SID_MAX_BYTES) {
+        e->peer_sid_len = port->peer_sid.len;
+        memcpy(e->peer_sid, port->peer_sid.bytes, (size_t)port->peer_sid.len);
+    }
     proof->count++;
     return KIRA_BBOX_OK;
 }
@@ -3928,10 +3940,196 @@ int kira_binderbox_secure_connect(kira_port_t *port,
 }
 
 /*
+ * Contract: kira_bbox_port_bind_t
+ *   requires:   caller initializes all port identity fields before validation.
+ *   ensures:    compact 40-byte descriptor (<= 64 B) for 4-way client port binding
+ *               and non-zero reply message ID checks.
+ *   terminates: compile-time layout invariant.
+ *   effects:    none (0 B .bss).
+ */
+typedef struct kira_bbox_port_bind {
+    uint64_t client_port_id;
+    uint64_t server_port_id;
+    uint64_t conn_port_id;
+    uint64_t client_epoch;
+    uint32_t reply_msg_id;
+    uint32_t flags;
+} kira_bbox_port_bind_t;
+
+_Static_assert(sizeof(kira_bbox_port_bind_t) <= 64U,
+               "kira_bbox_port_bind_t must stay <= 64 B");
+
+/*
+ * Contract: kira_bbox_validate_client_port
+ *   requires:   bound != NULL, msg != NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff all 4 port identity fields
+ *               (client_port_id, server_port_id, conn_port_id, client_epoch)
+ *               are non-zero and match exactly, msg->reply_msg_id != 0, and
+ *               matches bound->reply_msg_id when bound->reply_msg_id != 0;
+ *               fails closed with KIRA_BBOX_ERR_ARG or KIRA_BBOX_ERR_PEER_CRED.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss).
+ */
+static int kira_bbox_validate_client_port(const kira_bbox_port_bind_t *bound,
+                                          const kira_bbox_port_bind_t *msg) {
+    if (!bound || !msg) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (bound->client_port_id == 0ULL || bound->server_port_id == 0ULL ||
+        bound->conn_port_id == 0ULL || bound->client_epoch == 0ULL ||
+        msg->reply_msg_id == 0U) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (bound->client_port_id != msg->client_port_id ||
+        bound->server_port_id != msg->server_port_id ||
+        bound->conn_port_id != msg->conn_port_id ||
+        bound->client_epoch != msg->client_epoch) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (bound->reply_msg_id != 0U && bound->reply_msg_id != msg->reply_msg_id) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_validate_data_info
+ *   requires:   none (all inputs are unsigned bounds descriptors).
+ *   ensures:    returns KIRA_BBOX_OK iff data_info_offset <= total_len and
+ *               (when entry_count > 0) entry_stride > 0 and
+ *               data_info_offset + entry_count * entry_stride <= total_len
+ *               with no uint64_t overflow; returns KIRA_BBOX_ERR_ARG,
+ *               KIRA_BBOX_ERR_OVERFLOW, or KIRA_BBOX_ERR_TX_BOUNDS otherwise.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss).
+ */
+static int kira_bbox_validate_data_info(uint64_t total_len,
+                                        uint64_t data_info_offset,
+                                        uint32_t entry_count,
+                                        uint32_t entry_stride) {
+    if (entry_count == 0U) {
+        return (data_info_offset <= total_len) ? KIRA_BBOX_OK : KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    if (entry_stride == 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    uint64_t entries_bytes = 0ULL;
+    if (!kira_bbox_mul_u64((uint64_t)entry_count, (uint64_t)entry_stride, &entries_bytes)) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    uint64_t end_off = 0ULL;
+    if (!kira_bbox_add_u64(data_info_offset, entries_bytes, &end_off)) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    if (end_off > total_len) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_proof_replay_verify
+ *   requires:   proof != NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff proof->overflowed == 0,
+ *               proof->count <= KIRA_BBOX_PROOF_LOG_CAP, every entry has
+ *               strictly monotonic contiguous seq (1..count) and valid
+ *               peer_sid_len, every recomputed FNV-1a chain digest equals
+ *               entry->digest, and final digest equals proof->last_digest;
+ *               fails closed with KIRA_BBOX_ERR_ARG, KIRA_BBOX_ERR_OVERFLOW,
+ *               KIRA_BBOX_ERR_TX_BOUNDS, or KIRA_BBOX_ERR_ANOMALY.
+ *   terminates: O(proof->count * KIRA_BBOX_SID_MAX_BYTES).
+ *   effects:    none (pure read-only verification, 0 B .bss).
+ */
+static int kira_bbox_proof_replay_verify(const kira_proof_log_t *proof) {
+    if (!proof) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (proof->overflowed != 0U) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    if (proof->count > KIRA_BBOX_PROOF_LOG_CAP) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    if (proof->count == 0U) {
+        return (proof->last_digest == 0ULL) ? KIRA_BBOX_OK : KIRA_BBOX_ERR_ANOMALY;
+    }
+
+    uint64_t prev_digest = 0ULL;
+    uint64_t prev_seq = 0ULL;
+    for (uint32_t i = 0U; i < proof->count; ++i) {
+        const kira_proof_entry_t *e = &proof->entries[i];
+        if (e->seq <= prev_seq || e->seq != (uint64_t)i + 1ULL) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        if (e->peer_sid_len > KIRA_BBOX_SID_MAX_BYTES) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        uint64_t h = (prev_digest != 0ULL) ? prev_digest : 14695981039346656037ULL;
+        h = kira_bbox_fnv1a_u64(h, &e->seq, sizeof(e->seq));
+        h = kira_bbox_fnv1a_u64(h, &e->port_id, sizeof(e->port_id));
+        h = kira_bbox_fnv1a_u64(h, &e->payload_bytes, sizeof(e->payload_bytes));
+        h = kira_bbox_fnv1a_u64(h, &e->handle_count, sizeof(e->handle_count));
+        h = kira_bbox_fnv1a_u64(h, &e->status, sizeof(e->status));
+        if (e->peer_sid_len > 0U) {
+            h = kira_bbox_fnv1a_u64(h, e->peer_sid, (size_t)e->peer_sid_len);
+        }
+        if (h != e->digest) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        prev_digest = h;
+        prev_seq = e->seq;
+    }
+    if (prev_digest != proof->last_digest) {
+        return KIRA_BBOX_ERR_ANOMALY;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_dot_i8_x32
+ *   requires:   a != NULL and b != NULL, each pointing to 32 readable int8_t values.
+ *   ensures:    returns exact 0-float signed INT32 dot product sum_{i=0..31} a[i]*b[i]
+ *               (returns 0 if a == NULL or b == NULL); AVX2 path is bit-exact with
+ *               the ISO C11 scalar fallback across all [-128, 127] inputs.
+ *   terminates: O(1) (fixed 32-element vector).
+ *   effects:    none (pure, 0 B .bss).
+ */
+static int32_t kira_bbox_dot_i8_x32(const int8_t *a, const int8_t *b) {
+    if (!a || !b) {
+        return 0;
+    }
+#if defined(__AVX2__)
+    __m128i a_lo = _mm_loadu_si128((const __m128i *)(const void *)a);
+    __m128i a_hi = _mm_loadu_si128((const __m128i *)(const void *)(a + 16));
+    __m128i b_lo = _mm_loadu_si128((const __m128i *)(const void *)b);
+    __m128i b_hi = _mm_loadu_si128((const __m128i *)(const void *)(b + 16));
+
+    __m256i p_lo = _mm256_madd_epi16(_mm256_cvtepi8_epi16(a_lo),
+                                     _mm256_cvtepi8_epi16(b_lo));
+    __m256i p_hi = _mm256_madd_epi16(_mm256_cvtepi8_epi16(a_hi),
+                                     _mm256_cvtepi8_epi16(b_hi));
+    __m256i sum8 = _mm256_add_epi32(p_lo, p_hi);
+    __m128i s_lo = _mm256_castsi256_si128(sum8);
+    __m128i s_hi = _mm256_extracti128_si256(sum8, 1);
+    __m128i sum4 = _mm_add_epi32(s_lo, s_hi);
+    __m128i sum2 = _mm_add_epi32(sum4, _mm_srli_si128(sum4, 8));
+    __m128i sum1 = _mm_add_epi32(sum2, _mm_srli_si128(sum2, 4));
+    return _mm_cvtsi128_si32(sum1);
+#else
+    int32_t acc = 0;
+    for (size_t i = 0U; i < 32U; ++i) {
+        acc += (int32_t)a[i] * (int32_t)b[i];
+    }
+    return acc;
+#endif
+}
+
+/*
  * Contract: kira_binderbox_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff all BinderBox alignment, confinement, transport,
- *               secure-connect contract, and extended sandbox selftests pass.
+ *               secure-connect contract, client-port binding, data-info bounds,
+ *               proof replay, INT8x32 dot product, and extended sandbox selftests pass.
  *   terminates: O(1) bounded test vectors.
  *   effects:    temporary stack/heap/mmap allocations freed before return (0 B .bss).
  */
@@ -4036,6 +4234,72 @@ int kira_binderbox_selftest(void) {
     if (kira_binderbox_secure_connect(&port, &expected_sid, &contract, &proof_log) != KIRA_BBOX_ERR_FD_LIMIT ||
         port.connected || proof_log.count != 4U) {
         return -12;
+    }
+
+    /* 4-way client port binding + non-zero reply_msg_id validation */
+    kira_bbox_port_bind_t bind_ok = {
+        .client_port_id = 101ULL,
+        .server_port_id = 202ULL,
+        .conn_port_id = 303ULL,
+        .client_epoch = 7ULL,
+        .reply_msg_id = 19U,
+        .flags = 0U
+    };
+    kira_bbox_port_bind_t bind_msg = bind_ok;
+    if (kira_bbox_validate_client_port(&bind_ok, &bind_msg) != KIRA_BBOX_OK) {
+        return -13;
+    }
+    bind_msg.reply_msg_id = 0U;
+    if (kira_bbox_validate_client_port(&bind_ok, &bind_msg) != KIRA_BBOX_ERR_PEER_CRED) {
+        return -14;
+    }
+    bind_msg = bind_ok;
+    bind_msg.client_epoch = 8ULL;
+    if (kira_bbox_validate_client_port(&bind_ok, &bind_msg) != KIRA_BBOX_ERR_PEER_CRED) {
+        return -15;
+    }
+
+    /* Overflow-safe nested data-info bounds */
+    if (kira_bbox_validate_data_info(1024ULL, 64ULL, 8U, 16U) != KIRA_BBOX_OK) {
+        return -16;
+    }
+    if (kira_bbox_validate_data_info(1024ULL, UINT64_MAX - 8ULL, 2U, 16U) != KIRA_BBOX_ERR_OVERFLOW) {
+        return -17;
+    }
+    if (kira_bbox_validate_data_info(128ULL, 64ULL, 5U, 16U) != KIRA_BBOX_ERR_TX_BOUNDS) {
+        return -18;
+    }
+
+    /* Proof replay verification: valid chain, tampered digest, non-monotonic seq, overflowed */
+    if (kira_bbox_proof_replay_verify(&proof_log) != KIRA_BBOX_OK) {
+        return -19;
+    }
+    proof_log.entries[1].digest ^= 1ULL;
+    if (kira_bbox_proof_replay_verify(&proof_log) != KIRA_BBOX_ERR_ANOMALY) {
+        return -20;
+    }
+    proof_log.entries[1].digest ^= 1ULL;
+    proof_log.entries[2].seq = proof_log.entries[1].seq;
+    if (kira_bbox_proof_replay_verify(&proof_log) != KIRA_BBOX_ERR_ANOMALY) {
+        return -21;
+    }
+    proof_log.entries[2].seq = 3ULL;
+    proof_log.overflowed = 1U;
+    if (kira_bbox_proof_replay_verify(&proof_log) != KIRA_BBOX_ERR_OVERFLOW) {
+        return -22;
+    }
+
+    /* Exact signed INT8x32 dot product parity */
+    int8_t vec_a[32];
+    int8_t vec_b[32];
+    int32_t expected_dot = 0;
+    for (size_t i = 0U; i < 32U; ++i) {
+        vec_a[i] = (i == 0U) ? (int8_t)-128 : (int8_t)((int)i - 16);
+        vec_b[i] = (i == 0U) ? (int8_t)-128 : (int8_t)(15 - (int)i);
+        expected_dot += (int32_t)vec_a[i] * (int32_t)vec_b[i];
+    }
+    if (kira_bbox_dot_i8_x32(vec_a, vec_b) != expected_dot) {
+        return -23;
     }
 
     return 0;

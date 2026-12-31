@@ -8842,6 +8842,326 @@ int kira_reg_cell_resolve(const kira_reg_hive_view_t *h, uint64_t idx,
     return KIRA_REG_OK;
 }
 
+/* =========================================================================
+ * NT5 Registry Value ('vk'), Big Data ('db'), Legacy Leaf ('li') Codecs
+ * & Read-Only WAL Proof Verifier
+ * ========================================================================= */
+
+#define KIRA_NT_HCELL_TYPE_MASK  0x80000000u /* Volatile cell index selector bit */
+#define KIRA_NT_VK_SIG           0x6B76u     /* "vk" LE */
+#define KIRA_NT_VK_INLINE_BIT    0x80000000u /* Bit 31 of DataLength: inline in DataOffset */
+#define KIRA_NT_VK_HDR_BYTES     20u
+#define KIRA_NT_DB_SIG           0x6264u     /* "db" LE (CM_BIG_DATA) */
+#define KIRA_NT_DB_HDR_BYTES     8u
+#define KIRA_NT_DB_MAX_SEG_BYTES 16344u      /* NT5 big-data segment payload ceiling */
+#define KIRA_NT_LI_SIG           0x6C69u     /* "li" LE (legacy raw leaf list) */
+#define KIRA_NT_LI_HDR_BYTES     4u
+
+typedef struct {
+    const uint8_t *name;          /* Pointer into caller cell bytes (length name_len) */
+    uint16_t       name_len;      /* Value name byte count */
+    uint16_t       flags;         /* NT value flags (bit 0: compressed ASCII name) */
+    uint32_t       value_type;    /* REG_* type identifier */
+    uint32_t       data_len;      /* Decoded payload byte length (bit 31 cleared) */
+    uint32_t       data_cell_idx; /* Cell index when !is_inline; UINT32_MAX when is_inline */
+    uint8_t        inline_data[4];/* Inline bytes copied from DataOffset when is_inline */
+    bool           is_inline;     /* True iff DataLength bit 31 was set */
+    uint8_t        reserved[3];
+} kira_nt_vk_decoded_t;
+
+/*
+ * Contract: reg_nt_bin_cell_payload
+ *   requires:   bins != NULL, bins_len >= 4, out_data != NULL, out_len != NULL.
+ *   ensures:    resolves an allocated (negative size) non-volatile NT hive cell
+ *               within [0, bins_len) using unsigned arithmetic (rejects INT32_MIN)
+ *               and returns payload pointer and byte length.
+ *   terminates: O(1).
+ *   effects:    writes *out_data and *out_len on KIRA_REG_OK.
+ */
+static int reg_nt_bin_cell_payload(const uint8_t *bins, size_t bins_len,
+                                   uint32_t cell_idx, const uint8_t **out_data,
+                                   size_t *out_len) {
+    if (!bins || !out_data || !out_len) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    *out_data = NULL;
+    *out_len = 0u;
+    if ((cell_idx & KIRA_NT_HCELL_TYPE_MASK) != 0u || (cell_idx & 3u) != 0u) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    size_t off = (size_t)cell_idx;
+    if (off > bins_len || bins_len - off < 4u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t raw_u = reg_read_le32(bins + off);
+    int32_t raw = (int32_t)raw_u;
+    if (raw >= 0) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (raw == INT32_MIN) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t mag = 0u - (uint32_t)raw;
+    if (mag < 4u || (size_t)mag > bins_len - off) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    *out_data = bins + off + 4u;
+    *out_len = (size_t)mag - 4u;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_vk_decode
+ *   requires:   cell != NULL, out != NULL.
+ *   ensures:    validates NT5 "vk" (0x6B76) header and unsigned name bounds; when
+ *               DataLength bit 31 is set, copies inline bytes (<= 4) from DataOffset
+ *               and sets data_cell_idx = UINT32_MAX so callers never dereference it.
+ *   terminates: O(1).
+ *   effects:    writes *out.
+ */
+static int reg_nt_vk_decode(const uint8_t *cell, size_t cell_len,
+                            kira_nt_vk_decoded_t *out) {
+    if (!cell || !out) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    out->data_cell_idx = UINT32_MAX;
+
+    if (cell_len < KIRA_NT_VK_HDR_BYTES) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (reg_read_le16(cell + 0u) != KIRA_NT_VK_SIG) {
+        return KIRA_REG_ERR_TYPE;
+    }
+    uint16_t name_len = reg_read_le16(cell + 2u);
+    uint32_t raw_data_len = reg_read_le32(cell + 4u);
+    uint32_t raw_data_off = reg_read_le32(cell + 8u);
+    uint32_t value_type = reg_read_le32(cell + 12u);
+    uint16_t flags = reg_read_le16(cell + 16u);
+
+    if ((size_t)name_len > cell_len - KIRA_NT_VK_HDR_BYTES) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    if ((raw_data_len & KIRA_NT_VK_INLINE_BIT) != 0u) {
+        uint32_t inline_len = raw_data_len & ~KIRA_NT_VK_INLINE_BIT;
+        if (inline_len > 4u) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        out->is_inline = true;
+        out->data_len = inline_len;
+        out->data_cell_idx = UINT32_MAX;
+        if (inline_len > 0u) {
+            memcpy(out->inline_data, cell + 8u, (size_t)inline_len);
+        }
+    } else {
+        out->is_inline = false;
+        out->data_len = raw_data_len;
+        out->data_cell_idx = raw_data_off;
+    }
+
+    out->name = cell + KIRA_NT_VK_HDR_BYTES;
+    out->name_len = name_len;
+    out->value_type = value_type;
+    out->flags = flags;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_db_read
+ *   requires:   hive_bins != NULL, out_buf != NULL, out_len != NULL, total_bytes > 0.
+ *   ensures:    decodes NT5 CM_BIG_DATA ("db" / 0x6264) segment list into a HugePage/heap
+ *               buffer (no 4 MiB cap) using unsigned bounds checks; fails closed if
+ *               reg_lsm_score_untrusted_hive_i8 >= 127 or < 0.
+ *   terminates: O(total_bytes + seg_count).
+ *   effects:    allocates *out_buf (caller frees via kira_huge_free) and writes *out_len.
+ */
+static int reg_nt_db_read(const uint8_t *hive_bins, size_t bins_len,
+                          uint32_t db_cell_idx, uint32_t total_bytes,
+                          kira_huge_buf_t *out_buf, size_t *out_len) {
+    if (!hive_bins || !out_buf || !out_len || total_bytes == 0u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    kira_huge_buf_zero(out_buf);
+    *out_len = 0u;
+
+    const uint8_t *db_data = NULL;
+    size_t db_len = 0u;
+    int rc = reg_nt_bin_cell_payload(hive_bins, bins_len, db_cell_idx, &db_data, &db_len);
+    if (rc != KIRA_REG_OK) {
+        return rc;
+    }
+    if (db_len < KIRA_NT_DB_HDR_BYTES || reg_read_le16(db_data + 0u) != KIRA_NT_DB_SIG) {
+        return KIRA_REG_ERR_TYPE;
+    }
+    uint16_t seg_count = reg_read_le16(db_data + 2u);
+    uint32_t list_cell_idx = reg_read_le32(db_data + 4u);
+    if (seg_count == 0u) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+
+    const uint8_t *list_data = NULL;
+    size_t list_len = 0u;
+    rc = reg_nt_bin_cell_payload(hive_bins, bins_len, list_cell_idx, &list_data, &list_len);
+    if (rc != KIRA_REG_OK) {
+        return rc;
+    }
+    if ((size_t)seg_count > list_len / 4u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    size_t want = (size_t)total_bytes;
+    kira_huge_tier_t min_tier = (want >= KIRA_HUGEPAGE_SIZE)
+                                    ? KIRA_HUGE_TIER_2M
+                                    : KIRA_HUGE_TIER_NONE;
+    kira_huge_buf_t hb;
+    if (!kira_huge_alloc_tier(want, min_tier, false, &hb)) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+
+    uint8_t *dst = (uint8_t *)hb.ptr;
+    size_t copied = 0u;
+    for (uint16_t i = 0u; i < seg_count && copied < want; ++i) {
+        uint32_t seg_cell_idx = reg_read_le32(list_data + ((size_t)i * 4u));
+        const uint8_t *seg_data = NULL;
+        size_t seg_len = 0u;
+        rc = reg_nt_bin_cell_payload(hive_bins, bins_len, seg_cell_idx, &seg_data, &seg_len);
+        if (rc != KIRA_REG_OK) {
+            kira_huge_free(&hb);
+            return rc;
+        }
+        size_t remain = want - copied;
+        size_t take = seg_len;
+        if (take > KIRA_NT_DB_MAX_SEG_BYTES) {
+            take = KIRA_NT_DB_MAX_SEG_BYTES;
+        }
+        if (take > remain) {
+            take = remain;
+        }
+        if (take > 0u) {
+            memcpy(dst + copied, seg_data, take);
+            copied += take;
+        }
+    }
+    if (copied != want) {
+        kira_huge_free(&hb);
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    int8_t score = reg_lsm_score_untrusted_hive_i8(dst, want);
+    if (score < 0 || score >= 127) {
+        kira_huge_free(&hb);
+        return KIRA_REG_ERR_SYNTAX;
+    }
+
+    *out_buf = hb;
+    *out_len = want;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_li_lookup
+ *   requires:   li_cell != NULL, out_subkey_cell != NULL.
+ *   ensures:    validates legacy NT "li" (0x6C69) raw subkey leaf list bounds,
+ *               rejects volatile/empty sentinel entries, and returns entry[index].
+ *   terminates: O(1).
+ *   effects:    writes *out_subkey_cell on KIRA_REG_OK.
+ */
+static int reg_nt_li_lookup(const uint8_t *li_cell, size_t li_len,
+                            uint16_t index, uint32_t *out_subkey_cell) {
+    if (!li_cell || !out_subkey_cell) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    *out_subkey_cell = UINT32_MAX;
+    if (li_len < KIRA_NT_LI_HDR_BYTES) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (reg_read_le16(li_cell + 0u) != KIRA_NT_LI_SIG) {
+        return KIRA_REG_ERR_TYPE;
+    }
+    uint16_t count = reg_read_le16(li_cell + 2u);
+    if ((size_t)count > (li_len - KIRA_NT_LI_HDR_BYTES) / 4u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (index >= count) {
+        return KIRA_REG_ERR_NOT_FOUND;
+    }
+    uint32_t subkey_cell = reg_read_le32(li_cell + KIRA_NT_LI_HDR_BYTES + ((size_t)index * 4u));
+    if (subkey_cell == UINT32_MAX || (subkey_cell & KIRA_NT_HCELL_TYPE_MASK) != 0u) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    *out_subkey_cell = subkey_cell;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_header_xor127
+ *   requires:   base_block != NULL with len >= 512 bytes.
+ *   ensures:    computes NT5 HvpHeaderCheckSum XOR over the first 127 LE uint32_t
+ *               words with sentinel remapping (0xFFFFFFFF -> 0xFFFFFFFE, 0 -> 1);
+ *               returns 0 on invalid arguments.
+ *   terminates: exactly 127 iterations.
+ *   effects:    none (pure).
+ */
+static uint32_t reg_nt_header_xor127(const uint8_t *base_block, size_t len) {
+    if (!base_block || len < 512u) {
+        return 0u;
+    }
+    uint32_t xor_sum = 0u;
+    for (size_t w = 0u; w < 127u; ++w) {
+        xor_sum ^= reg_read_le32(base_block + (w * 4u));
+    }
+    if (xor_sum == 0xFFFFFFFFu) {
+        xor_sum = 0xFFFFFFFEu;
+    } else if (xor_sum == 0u) {
+        xor_sum = 1u;
+    }
+    return xor_sum;
+}
+
+/*
+ * Contract: reg_nt_verify_wal_proof
+ *   requires:   base_block != NULL (len >= 512); dirt_payload != NULL (len >= 4).
+ *   ensures:    pure read-only verification of seq_after == seq_before + 2 (no wrap),
+ *               matching Sequence1/Sequence2, "regf" signature, XOR-127 header checksum,
+ *               "DIRT" payload CRC32C, and 0 <= lsm_score_i8 < 127.
+ *   terminates: O(dirt_len).
+ *   effects:    none (pure read-only).
+ */
+static int reg_nt_verify_wal_proof(const uint8_t *base_block, size_t base_len,
+                                   uint32_t seq_before, uint32_t seq_after,
+                                   const uint8_t *dirt_payload, size_t dirt_len,
+                                   uint32_t expected_dirt_crc32c,
+                                   int8_t lsm_score_i8) {
+    if (!base_block || base_len < 512u || !dirt_payload || dirt_len < 4u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (seq_before > UINT32_MAX - 2u || seq_after != seq_before + 2u) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (reg_read_le32(base_block + 0x00u) != KIRA_NT_REGF_MAGIC) {
+        return KIRA_REG_ERR_TYPE;
+    }
+    if (reg_read_le32(base_block + 0x04u) != seq_after ||
+        reg_read_le32(base_block + 0x08u) != seq_after) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    uint32_t computed_xor = reg_nt_header_xor127(base_block, base_len);
+    if (computed_xor == 0u || reg_read_le32(base_block + 0x1FCu) != computed_xor) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (reg_read_le32(dirt_payload + 0u) != KIRA_NT_DIRT_SIG) {
+        return KIRA_REG_ERR_TYPE;
+    }
+    if (kira_hive_crc32c(dirt_payload, dirt_len) != expected_dirt_crc32c) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (lsm_score_i8 < 0 || lsm_score_i8 >= 127) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    return KIRA_REG_OK;
+}
+
 /*
  * Contract: kira_hive_v2_selftest
  *   requires:   none.
@@ -9978,6 +10298,110 @@ int kira_hive_v2_selftest(void) {
         reg_nt_lh_index_free(&lh_idx);
         reg_nt_arena_free(&nt_arena);
         return -76;
+    }
+
+    /* NT5 'vk', 'db' (CM_BIG_DATA), 'li', XOR-127 header & WAL proof selftests */
+    uint8_t vk_cell[24];
+    memset(vk_cell, 0, sizeof(vk_cell));
+    reg_write_le16(vk_cell + 0u, KIRA_NT_VK_SIG);
+    reg_write_le16(vk_cell + 2u, 4u); /* name_len */
+    reg_write_le32(vk_cell + 4u, KIRA_NT_VK_INLINE_BIT | 4u);
+    reg_write_le32(vk_cell + 8u, 0x11223344u);
+    reg_write_le32(vk_cell + 12u, 4u); /* REG_DWORD */
+    memcpy(vk_cell + 20u, "test", 4u);
+    kira_nt_vk_decoded_t vk_dec;
+    if (reg_nt_vk_decode(vk_cell, sizeof(vk_cell), &vk_dec) != KIRA_REG_OK ||
+        !vk_dec.is_inline || vk_dec.data_len != 4u ||
+        vk_dec.data_cell_idx != UINT32_MAX ||
+        reg_read_le32(vk_dec.inline_data) != 0x11223344u ||
+        vk_dec.name_len != 4u || memcmp(vk_dec.name, "test", 4u) != 0) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -77;
+    }
+    reg_write_le32(vk_cell + 4u, KIRA_NT_VK_INLINE_BIT | 5u);
+    if (reg_nt_vk_decode(vk_cell, sizeof(vk_cell), &vk_dec) != KIRA_REG_ERR_SYNTAX) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -77;
+    }
+
+    /* Synthetic 2-segment CM_BIG_DATA ('db') buffer */
+    uint8_t db_bins[64];
+    memset(db_bins, 0, sizeof(db_bins));
+    /* cell 0: 'db' header (12 B total: 4 B size + 8 B payload) */
+    reg_write_le32(db_bins + 0u, (uint32_t)(0u - 12u));
+    reg_write_le16(db_bins + 4u, KIRA_NT_DB_SIG);
+    reg_write_le16(db_bins + 6u, 2u);  /* seg_count */
+    reg_write_le32(db_bins + 8u, 12u); /* list_cell_idx */
+    /* cell 12: segment list (12 B total: 4 B size + 8 B payload for 2 cell indices) */
+    reg_write_le32(db_bins + 12u, (uint32_t)(0u - 12u));
+    reg_write_le32(db_bins + 16u, 24u); /* seg 0 */
+    reg_write_le32(db_bins + 20u, 36u); /* seg 1 */
+    /* cell 24: seg 0 (12 B total: 4 B size + 8 B data) */
+    reg_write_le32(db_bins + 24u, (uint32_t)(0u - 12u));
+    memcpy(db_bins + 28u, "KIRA_DB_", 8u);
+    /* cell 36: seg 1 (12 B total: 4 B size + 8 B data) */
+    reg_write_le32(db_bins + 36u, (uint32_t)(0u - 12u));
+    memcpy(db_bins + 40u, "TEST_SEG", 8u);
+    kira_huge_buf_t db_out;
+    size_t db_out_len = 0u;
+    if (reg_nt_db_read(db_bins, sizeof(db_bins), 0u, 16u, &db_out, &db_out_len) != KIRA_REG_OK ||
+        db_out_len != 16u || memcmp(db_out.ptr, "KIRA_DB_TEST_SEG", 16u) != 0 ||
+        reg_nt_db_read(db_bins, sizeof(db_bins), KIRA_NT_HCELL_TYPE_MASK, 16u,
+                       &db_out, &db_out_len) != KIRA_REG_ERR_SYNTAX) {
+        kira_huge_free(&db_out);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -78;
+    }
+    kira_huge_free(&db_out);
+
+    /* Legacy 'li' leaf list lookup */
+    uint8_t li_cell[12];
+    reg_write_le16(li_cell + 0u, KIRA_NT_LI_SIG);
+    reg_write_le16(li_cell + 2u, 2u);
+    reg_write_le32(li_cell + 4u, 0x100u);
+    reg_write_le32(li_cell + 8u, KIRA_NT_HCELL_TYPE_MASK | 0x20u);
+    uint32_t li_target = 0u;
+    if (reg_nt_li_lookup(li_cell, sizeof(li_cell), 0u, &li_target) != KIRA_REG_OK ||
+        li_target != 0x100u ||
+        reg_nt_li_lookup(li_cell, sizeof(li_cell), 1u, &li_target) != KIRA_REG_ERR_SYNTAX ||
+        reg_nt_li_lookup(li_cell, sizeof(li_cell), 2u, &li_target) != KIRA_REG_ERR_NOT_FOUND) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -79;
+    }
+
+    /* Read-only XOR-127 header & DIRT WAL proof verification */
+    uint8_t wal_hdr[512];
+    memset(wal_hdr, 0, sizeof(wal_hdr));
+    reg_write_le32(wal_hdr + 0x00u, KIRA_NT_REGF_MAGIC);
+    reg_write_le32(wal_hdr + 0x04u, 12u);
+    reg_write_le32(wal_hdr + 0x08u, 12u);
+    uint32_t wal_xor = reg_nt_header_xor127(wal_hdr, sizeof(wal_hdr));
+    reg_write_le32(wal_hdr + 0x1FCu, wal_xor);
+    uint8_t wal_dirt[16];
+    memset(wal_dirt, 0x5Au, sizeof(wal_dirt));
+    reg_write_le32(wal_dirt + 0u, KIRA_NT_DIRT_SIG);
+    uint32_t dirt_crc = kira_hive_crc32c(wal_dirt, sizeof(wal_dirt));
+    if (wal_xor == 0u ||
+        reg_nt_verify_wal_proof(wal_hdr, sizeof(wal_hdr), 10u, 12u,
+                                wal_dirt, sizeof(wal_dirt), dirt_crc, 0) != KIRA_REG_OK ||
+        reg_nt_verify_wal_proof(wal_hdr, sizeof(wal_hdr), 10u, 11u,
+                                wal_dirt, sizeof(wal_dirt), dirt_crc, 0) == KIRA_REG_OK ||
+        reg_nt_verify_wal_proof(wal_hdr, sizeof(wal_hdr), 10u, 12u,
+                                wal_dirt, sizeof(wal_dirt), dirt_crc ^ 1u, 0) == KIRA_REG_OK ||
+        reg_nt_verify_wal_proof(wal_hdr, sizeof(wal_hdr), 10u, 12u,
+                                wal_dirt, sizeof(wal_dirt), dirt_crc, 127) == KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -80;
     }
 
     reg_nt_mutlog_free(&mlog);

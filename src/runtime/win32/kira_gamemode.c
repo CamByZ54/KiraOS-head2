@@ -4039,6 +4039,355 @@ int kira_gm_admit_boost(KiraGmJob *job,
 
 #ifdef KIRA_GAMEMODE_SELFTEST
 
+/*
+ * Study 162 Lane 10: Atomic two-resource job quota commit, O(1) 64-bit CPU
+ * selector with wake hint, 0-float INT8xINT8 batch scorer, and FNV-1a64
+ * proof chain replay verifier.
+ */
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+#define KIRA_GM_CPU_PICK_NONE         0u
+#define KIRA_GM_CPU_PICK_IDLE_IDEAL   1u
+#define KIRA_GM_CPU_PICK_IDLE_LAST    2u
+#define KIRA_GM_CPU_PICK_IDLE_CURRENT 3u
+#define KIRA_GM_CPU_PICK_IDLE_ANY     4u
+#define KIRA_GM_CPU_PICK_FALLBACK     5u
+#define KIRA_GM_SKIP_QUANTUM_MAX      4u
+
+typedef struct kira_gm_job_quota {
+    uint64_t cpu_ns_used;
+    uint64_t cpu_ns_limit;
+    uint64_t mem_pages_used;
+    uint64_t mem_pages_limit;
+    uint64_t commit_seq;
+    uint64_t proof_digest;
+    uint32_t denied_count;
+    uint32_t sched_class;
+} kira_gm_job_quota_t;
+
+_Static_assert(sizeof(kira_gm_job_quota_t) <= 128U,
+               "kira_gm_job_quota_t must remain <= 128 bytes");
+
+typedef struct kira_gm_cpu_pick {
+    uint32_t cpu;
+    uint8_t  reason;
+    uint8_t  wake_ipi;
+    uint8_t  starve_forced;
+    uint8_t  reserved;
+} kira_gm_cpu_pick_t;
+
+/*
+ * Contract: kira_gm_job_quota_commit_l3
+ *   requires:   q != NULL, q->sched_class <= KIRA_GM_SCHED_CLASS_MAX,
+ *               q->commit_seq < UINT64_MAX.
+ *   ensures:    atomically checks uint64_t wrap and limit bounds for both
+ *               cpu_ns_delta and mem_pages_delta; on failure returns error
+ *               with zero partial mutation to *q; on success updates both
+ *               counters, increments commit_seq, and chains proof_digest.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *q only on success; zero heap, zero float.
+ */
+static int kira_gm_job_quota_commit_l3(kira_gm_job_quota_t *q,
+                                       uint64_t cpu_ns_delta,
+                                       uint64_t mem_pages_delta) {
+    if (q == NULL ||
+        q->sched_class > KIRA_GM_SCHED_CLASS_MAX ||
+        q->commit_seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (cpu_ns_delta > (UINT64_MAX - q->cpu_ns_used) ||
+        mem_pages_delta > (UINT64_MAX - q->mem_pages_used)) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    uint64_t next_cpu = q->cpu_ns_used + cpu_ns_delta;
+    uint64_t next_mem = q->mem_pages_used + mem_pages_delta;
+    if (next_cpu > q->cpu_ns_limit || next_mem > q->mem_pages_limit) {
+        return KIRA_GM_ERR_FULL;
+    }
+
+    uint64_t next_seq = q->commit_seq + 1ULL;
+    uint64_t h = (q->commit_seq == 0ULL && q->proof_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : q->proof_digest;
+    h = kira_gm_fnv1a64_u64(h, next_seq);
+    h = kira_gm_fnv1a64_u64(h, next_cpu);
+    h = kira_gm_fnv1a64_u64(h, next_mem);
+    h = kira_gm_fnv1a64_u32(h, q->sched_class);
+
+    q->cpu_ns_used = next_cpu;
+    q->mem_pages_used = next_mem;
+    q->commit_seq = next_seq;
+    q->proof_digest = h;
+    return KIRA_GM_OK;
+}
+
+/*
+ * Contract: kira_gm_ctz64
+ *   requires:   none.
+ *   ensures:    returns index [0, 63] of the lowest set bit in x, or 64 if x == 0.
+ *   terminates: constant time (O(1)).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_gm_ctz64(uint64_t x) {
+    if (x == 0ULL) {
+        return 64u;
+    }
+    uint32_t n = 0u;
+    if ((x & 0x00000000FFFFFFFFULL) == 0ULL) { n += 32u; x >>= 32; }
+    if ((x & 0x000000000000FFFFULL) == 0ULL) { n += 16u; x >>= 16; }
+    if ((x & 0x00000000000000FFULL) == 0ULL) { n +=  8u; x >>=  8; }
+    if ((x & 0x000000000000000FULL) == 0ULL) { n +=  4u; x >>=  4; }
+    if ((x & 0x0000000000000003ULL) == 0ULL) { n +=  2u; x >>=  2; }
+    if ((x & 0x0000000000000001ULL) == 0ULL) { n +=  1u; }
+    return n;
+}
+
+/*
+ * Contract: kira_gm_select_cpu_l3
+ *   requires:   out != NULL, allowed_mask != 0, and ideal_cpu, last_cpu,
+ *               current_cpu are each < KIRA_GM_MAX_CORES (64).
+ *   ensures:    selects target CPU in O(1) using IDLE_IDEAL -> IDLE_LAST ->
+ *               IDLE_CURRENT -> IDLE_ANY priority, enforces skip_quantum
+ *               starvation bound fallback, and sets wake_ipi when chosen CPU
+ *               is sleeping or starvation-forced off current_cpu.
+ *   terminates: constant time (O(1)).
+ *   effects:    writes *out only; zero heap, zero float.
+ */
+static int kira_gm_select_cpu_l3(uint64_t allowed_mask,
+                                 uint64_t idle_mask,
+                                 uint64_t sleeping_mask,
+                                 uint32_t ideal_cpu,
+                                 uint32_t last_cpu,
+                                 uint32_t current_cpu,
+                                 uint32_t skip_quantum,
+                                 kira_gm_cpu_pick_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (out == NULL ||
+        allowed_mask == 0ULL ||
+        ideal_cpu >= KIRA_GM_MAX_CORES ||
+        last_cpu >= KIRA_GM_MAX_CORES ||
+        current_cpu >= KIRA_GM_MAX_CORES) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    uint64_t avail_idle = allowed_mask & idle_mask;
+    uint32_t chosen = 0u;
+    uint8_t reason = KIRA_GM_CPU_PICK_NONE;
+    uint8_t starve_forced = 0u;
+
+    if (((avail_idle >> ideal_cpu) & 1ULL) != 0ULL) {
+        chosen = ideal_cpu;
+        reason = KIRA_GM_CPU_PICK_IDLE_IDEAL;
+    } else if (((avail_idle >> last_cpu) & 1ULL) != 0ULL) {
+        chosen = last_cpu;
+        reason = KIRA_GM_CPU_PICK_IDLE_LAST;
+    } else if (((avail_idle >> current_cpu) & 1ULL) != 0ULL) {
+        chosen = current_cpu;
+        reason = KIRA_GM_CPU_PICK_IDLE_CURRENT;
+    } else if (avail_idle != 0ULL) {
+        chosen = kira_gm_ctz64(avail_idle);
+        reason = KIRA_GM_CPU_PICK_IDLE_ANY;
+    } else if (skip_quantum >= KIRA_GM_SKIP_QUANTUM_MAX) {
+        chosen = (((allowed_mask >> ideal_cpu) & 1ULL) != 0ULL)
+            ? ideal_cpu
+            : kira_gm_ctz64(allowed_mask);
+        reason = KIRA_GM_CPU_PICK_FALLBACK;
+        starve_forced = 1u;
+    } else if (((allowed_mask >> last_cpu) & 1ULL) != 0ULL) {
+        chosen = last_cpu;
+        reason = KIRA_GM_CPU_PICK_FALLBACK;
+    } else if (((allowed_mask >> current_cpu) & 1ULL) != 0ULL) {
+        chosen = current_cpu;
+        reason = KIRA_GM_CPU_PICK_FALLBACK;
+    } else if (((allowed_mask >> ideal_cpu) & 1ULL) != 0ULL) {
+        chosen = ideal_cpu;
+        reason = KIRA_GM_CPU_PICK_FALLBACK;
+    } else {
+        chosen = kira_gm_ctz64(allowed_mask);
+        reason = KIRA_GM_CPU_PICK_FALLBACK;
+    }
+
+    uint8_t wake_ipi = 0u;
+    if (((sleeping_mask >> chosen) & 1ULL) != 0ULL ||
+        (starve_forced != 0u && chosen != current_cpu)) {
+        wake_ipi = 1u;
+    }
+
+    out->cpu = chosen;
+    out->reason = reason;
+    out->wake_ipi = wake_ipi;
+    out->starve_forced = starve_forced;
+    return KIRA_GM_OK;
+}
+
+/*
+ * Contract: kira_gm_score_batch_i8_l3
+ *   requires:   features != NULL, weights != NULL, out_scores != NULL,
+ *               batch_count > 0, dim > 0, batch_count <= SIZE_MAX / dim.
+ *   ensures:    computes bit-exact 0-float INT8xINT8 dot product per row
+ *               clamped to [0, 126], or sentinel 127 fail-closed if any
+ *               element in the row or weight vector equals 127. No 4 MiB cap.
+ *   terminates: bounded by batch_count * dim.
+ *   effects:    writes out_scores[0..batch_count-1] only; zero heap, zero float.
+ */
+static int kira_gm_score_batch_i8_l3(const int8_t *features,
+                                     const int8_t *weights,
+                                     size_t batch_count,
+                                     size_t dim,
+                                     int8_t *out_scores) {
+    if (features == NULL || weights == NULL || out_scores == NULL ||
+        batch_count == 0u || dim == 0u ||
+        batch_count > (SIZE_MAX / dim)) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    for (size_t r = 0u; r < batch_count; ++r) {
+        const int8_t *row = features + (r * dim);
+        int32_t acc = 0;
+        bool fail_closed = false;
+        size_t k = 0u;
+
+#if defined(__AVX2__)
+        const __m256i v_sentinel = _mm256_set1_epi8(127);
+        __m256i v_acc = _mm256_setzero_si256();
+        while ((k + 32u) <= dim) {
+            __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)(row + k));
+            __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)(weights + k));
+            __m256i bad = _mm256_or_si256(_mm256_cmpeq_epi8(vf, v_sentinel),
+                                          _mm256_cmpeq_epi8(vw, v_sentinel));
+            if (_mm256_movemask_epi8(bad) != 0) {
+                fail_closed = true;
+                break;
+            }
+            __m256i f_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vf));
+            __m256i w_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vw));
+            __m256i f_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vf, 1));
+            __m256i w_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vw, 1));
+            v_acc = _mm256_add_epi32(v_acc, _mm256_madd_epi16(f_lo, w_lo));
+            v_acc = _mm256_add_epi32(v_acc, _mm256_madd_epi16(f_hi, w_hi));
+            k += 32u;
+        }
+        if (!fail_closed) {
+            __m128i lo = _mm256_castsi256_si128(v_acc);
+            __m128i hi = _mm256_extracti128_si256(v_acc, 1);
+            __m128i sum4 = _mm_add_epi32(lo, hi);
+            __m128i shuf = _mm_shuffle_epi32(sum4, _MM_SHUFFLE(1, 0, 3, 2));
+            sum4 = _mm_add_epi32(sum4, shuf);
+            shuf = _mm_shuffle_epi32(sum4, _MM_SHUFFLE(2, 3, 0, 1));
+            sum4 = _mm_add_epi32(sum4, shuf);
+            acc = _mm_cvtsi128_si32(sum4);
+        }
+#endif
+
+        if (!fail_closed) {
+            for (; k < dim; ++k) {
+                int8_t fv = row[k];
+                int8_t wv = weights[k];
+                if (fv == 127 || wv == 127) {
+                    fail_closed = true;
+                    break;
+                }
+                acc += (int32_t)fv * (int32_t)wv;
+            }
+        }
+
+        if (fail_closed) {
+            out_scores[r] = 127;
+        } else if (acc < 0) {
+            out_scores[r] = 0;
+        } else if (acc > 126) {
+            out_scores[r] = 126;
+        } else {
+            out_scores[r] = (int8_t)acc;
+        }
+    }
+
+    return KIRA_GM_OK;
+}
+
+/*
+ * Contract: kira_gm_verify_proof_chain_l3
+ *   requires:   entries != NULL, count > 0, out_bad_index != NULL.
+ *   ensures:    replays FNV-1a64 proof chain matching kira_gm_admit_boost,
+ *               verifies strictly monotonic seq (+1), non-decreasing now_ns,
+ *               and per-class boost ceilings; returns KIRA_GM_OK with
+ *               *out_bad_index == count, or KIRA_GM_ERR_INVALID with
+ *               *out_bad_index set to the first offending entry index.
+ *   terminates: bounded by count.
+ *   effects:    writes *out_bad_index only; pure read-only verification.
+ */
+static int kira_gm_verify_proof_chain_l3(const KiraGmProof *entries,
+                                         size_t count,
+                                         uint64_t initial_digest,
+                                         size_t *out_bad_index) {
+    static const uint8_t k_class_boost_cap[KIRA_GM_SCHED_CLASS_MAX + 1u] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 7u, 9u, 12u, 15u
+    };
+
+    if (entries == NULL || count == 0u || out_bad_index == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    *out_bad_index = count;
+    uint64_t chain_h = initial_digest;
+    uint64_t prev_seq = 0ULL;
+    uint64_t prev_now_ns = 0ULL;
+
+    for (size_t i = 0u; i < count; ++i) {
+        const KiraGmProof *e = &entries[i];
+        if (e->sched_class > KIRA_GM_SCHED_CLASS_MAX ||
+            e->granted_boost > k_class_boost_cap[e->sched_class] ||
+            e->granted_boost > KIRA_GM_BOOST_CEIL) {
+            *out_bad_index = i;
+            return KIRA_GM_ERR_INVALID;
+        }
+        if (i == 0u) {
+            if (e->seq == 0ULL) {
+                *out_bad_index = i;
+                return KIRA_GM_ERR_INVALID;
+            }
+        } else {
+            if (e->seq != (prev_seq + 1ULL) || e->now_ns < prev_now_ns) {
+                *out_bad_index = i;
+                return KIRA_GM_ERR_INVALID;
+            }
+        }
+
+        uint64_t h = (i == 0u && e->seq == 1ULL && initial_digest == 0ULL)
+            ? KIRA_GM_FNV1A64_OFFSET
+            : chain_h;
+        h = kira_gm_fnv1a64_u64(h, e->seq);
+        h = kira_gm_fnv1a64_u64(h, e->job_id);
+        h = kira_gm_fnv1a64_u64(h, e->thread_id);
+        h = kira_gm_fnv1a64_u64(h, e->now_ns);
+        h = kira_gm_fnv1a64_u32(h, e->boosts_in_window);
+        h = kira_gm_fnv1a64_u32(h, e->boost_quota);
+        h = kira_gm_fnv1a64_byte(h, e->sched_class);
+        h = kira_gm_fnv1a64_byte(h, e->granted_boost);
+        h = kira_gm_fnv1a64_byte(h, e->admitted);
+        h = kira_gm_fnv1a64_byte(h, e->reason);
+        h = kira_gm_fnv1a64_byte(h, (uint8_t)e->lsm_guard_i8);
+
+        if (h != e->proof_digest) {
+            *out_bad_index = i;
+            return KIRA_GM_ERR_INVALID;
+        }
+
+        chain_h = h;
+        prev_seq = e->seq;
+        prev_now_ns = e->now_ns;
+    }
+
+    return KIRA_GM_OK;
+}
+
+
+
 #define GM_ST_ASSERT(cond) do {                                             \
     if (!(cond)) {                                                          \
         fprintf(stderr, "SELFTEST FAIL %s:%d: %s\n",                      \
@@ -4741,6 +5090,95 @@ int main(void) {
         thr.starve_risk_i8 = 127;
         GM_ST_ASSERT(kira_gm_admit_boost(&job, &thr, 25000000ULL, &pf) == KIRA_GM_OK);
         GM_ST_ASSERT(pf.admitted == 0u && pf.reason == KIRA_GM_ADMIT_REASON_LSM_GUARD);
+    }
+
+    /* 15. Study 162 Lane 10: quota rollback, CPU selector, INT8 scorer, proof replay */
+    {
+        /* Atomic two-resource job quota commit & zero-mutation rollback */
+        kira_gm_job_quota_t q = {
+            .cpu_ns_used = 100ULL,
+            .cpu_ns_limit = 500ULL,
+            .mem_pages_used = 10u,
+            .mem_pages_limit = 32u,
+            .commit_seq = 0ULL,
+            .proof_digest = 0ULL,
+            .denied_count = 0u,
+            .sched_class = 5u
+        };
+        GM_ST_ASSERT(kira_gm_job_quota_commit_l3(NULL, 10ULL, 1ULL) == KIRA_GM_ERR_INVALID);
+        kira_gm_job_quota_t snap = q;
+        GM_ST_ASSERT(kira_gm_job_quota_commit_l3(&q, 500ULL, 1ULL) == KIRA_GM_ERR_FULL);
+        GM_ST_ASSERT(memcmp(&q, &snap, sizeof(q)) == 0);
+        GM_ST_ASSERT(kira_gm_job_quota_commit_l3(&q, 10ULL, 25ULL) == KIRA_GM_ERR_FULL);
+        GM_ST_ASSERT(memcmp(&q, &snap, sizeof(q)) == 0);
+        GM_ST_ASSERT(kira_gm_job_quota_commit_l3(&q, UINT64_MAX - 50ULL, 1ULL) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(memcmp(&q, &snap, sizeof(q)) == 0);
+        GM_ST_ASSERT(kira_gm_job_quota_commit_l3(&q, 150ULL, 12ULL) == KIRA_GM_OK);
+        GM_ST_ASSERT(q.cpu_ns_used == 250ULL && q.mem_pages_used == 22u &&
+                     q.commit_seq == 1ULL && q.proof_digest != 0ULL);
+
+        /* O(1) CPU selector: IDLE_IDEAL -> IDLE_LAST -> IDLE_CURRENT -> IDLE_ANY + wake_ipi */
+        kira_gm_cpu_pick_t pick;
+        GM_ST_ASSERT(kira_gm_select_cpu_l3(0ULL, 0xFFULL, 0ULL, 2u, 1u, 0u, 0u, &pick) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_select_cpu_l3(0xFFULL, 0x0FULL, 0x04ULL, 2u, 1u, 0u, 0u, &pick) == KIRA_GM_OK);
+        GM_ST_ASSERT(pick.cpu == 2u && pick.reason == KIRA_GM_CPU_PICK_IDLE_IDEAL && pick.wake_ipi == 1u);
+        GM_ST_ASSERT(kira_gm_select_cpu_l3(0xFFULL, 0x0BULL, 0ULL, 2u, 1u, 0u, 0u, &pick) == KIRA_GM_OK);
+        GM_ST_ASSERT(pick.cpu == 1u && pick.reason == KIRA_GM_CPU_PICK_IDLE_LAST && pick.wake_ipi == 0u);
+        GM_ST_ASSERT(kira_gm_select_cpu_l3(0xFFULL, 0x09ULL, 0ULL, 2u, 1u, 0u, 0u, &pick) == KIRA_GM_OK);
+        GM_ST_ASSERT(pick.cpu == 0u && pick.reason == KIRA_GM_CPU_PICK_IDLE_CURRENT);
+        GM_ST_ASSERT(kira_gm_select_cpu_l3(0xFFULL, 0x40ULL, 0x40ULL, 2u, 1u, 0u, 0u, &pick) == KIRA_GM_OK);
+        GM_ST_ASSERT(pick.cpu == 6u && pick.reason == KIRA_GM_CPU_PICK_IDLE_ANY && pick.wake_ipi == 1u);
+        GM_ST_ASSERT(kira_gm_select_cpu_l3(0xFFULL, 0ULL, 0ULL, 2u, 1u, 0u, KIRA_GM_SKIP_QUANTUM_MAX, &pick) == KIRA_GM_OK);
+        GM_ST_ASSERT(pick.cpu == 2u && pick.reason == KIRA_GM_CPU_PICK_FALLBACK &&
+                     pick.starve_forced == 1u && pick.wake_ipi == 1u);
+
+        /* 0-float INT8xINT8 batch scorer (nominal, clamp, sentinel 127) */
+        int8_t feat[3 * 36];
+        int8_t wts[36];
+        int8_t scores[3];
+        memset(feat, 0, sizeof(feat));
+        memset(wts, 0, sizeof(wts));
+        for (size_t k = 0u; k < 36u; ++k) {
+            feat[k] = 1;
+            wts[k] = 2;
+            feat[36u + k] = 10;
+            feat[72u + k] = 1;
+        }
+        feat[72u + 33u] = 127; /* tail sentinel */
+        GM_ST_ASSERT(kira_gm_score_batch_i8_l3(feat, wts, 3u, 36u, scores) == KIRA_GM_OK);
+        GM_ST_ASSERT(scores[0] == 72 && scores[1] == 126 && scores[2] == 127);
+        GM_ST_ASSERT(kira_gm_score_batch_i8_l3(NULL, wts, 1u, 36u, scores) == KIRA_GM_ERR_INVALID);
+
+        /* FNV-1a64 proof chain replay verifier */
+        KiraGmJob vj = {
+            .job_id = 42ULL,
+            .window_ns = 10000000ULL,
+            .cooldown_ns = 0ULL,
+            .boost_quota = 4u,
+            .peer_waiting_count = 0u,
+            .peer_starve_limit = 4u,
+            .sched_class = 5u,
+            .lsm_guard_i8 = 5
+        };
+        KiraGmThread vt = {
+            .thread_id = 77ULL,
+            .cooldown_ns = 0ULL,
+            .base_prio = 8u,
+            .cur_prio = 8u,
+            .requested_boost = 4u,
+            .starve_risk_i8 = 5
+        };
+        KiraGmProof chain[3];
+        size_t bad_idx = 0u;
+        GM_ST_ASSERT(kira_gm_admit_boost(&vj, &vt, 100ULL, &chain[0]) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_admit_boost(&vj, &vt, 200ULL, &chain[1]) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_admit_boost(&vj, &vt, 300ULL, &chain[2]) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_verify_proof_chain_l3(chain, 3u, 0ULL, &bad_idx) == KIRA_GM_OK && bad_idx == 3u);
+        chain[1].granted_boost = 6u; /* exceeds class 5 cap (5) */
+        GM_ST_ASSERT(kira_gm_verify_proof_chain_l3(chain, 3u, 0ULL, &bad_idx) == KIRA_GM_ERR_INVALID && bad_idx == 1u);
+        chain[1].granted_boost = 4u;
+        chain[2].now_ns = 150ULL; /* non-monotonic clock */
+        GM_ST_ASSERT(kira_gm_verify_proof_chain_l3(chain, 3u, 0ULL, &bad_idx) == KIRA_GM_ERR_INVALID && bad_idx == 2u);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",

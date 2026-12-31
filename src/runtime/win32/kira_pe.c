@@ -2714,23 +2714,26 @@ static uint32_t kira_pe_effective_page_floor(uint32_t page_size, bool strict_16k
 }
 
 /*
- * Contract: kira_pe_build_map_plan
+ * Contract: kira_pe_build_map_plan_ex
  *   requires:   info != NULL && plan != NULL.
  *   ensures:    constructs a deterministic strict-W^X mapping plan in *plan
- *               (~3.1 KiB) with non-overlapping regions; rejects any W+X
- *               section or non-isolated executable IAT with
- *               KIRA_PE_ERR_WX_VIOLATION and satisfies pe_truss_plan_valid(plan).
+ *               (~3.1 KiB) with non-overlapping regions aligned to the effective
+ *               page floor (max(page_size, 16384U) when strict_16k is true for
+ *               Android 15-17 16 KiB alignment, else page_size defaulting 0U to
+ *               4096U); rejects any W+X section or non-isolated executable IAT
+ *               with KIRA_PE_ERR_WX_VIOLATION and satisfies
+ *               pe_truss_plan_valid(plan).
  *   terminates: bounded by O(section_count^2) with section_count <= 64.
  *   effects:    writes *plan; zero heap allocation, zero syscalls.
  */
-int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
-                           kira_pe_map_plan_t *plan) {
+int kira_pe_build_map_plan_ex(const kira_pe_info_t *info, uint32_t page_size,
+                              bool strict_16k, kira_pe_map_plan_t *plan) {
     if (info == NULL || plan == NULL) {
         return KIRA_PE_ERR_ARGS;
     }
     memset(plan, 0, sizeof(*plan));
 
-    page_size = kira_pe_effective_page_floor(page_size, false);
+    page_size = kira_pe_effective_page_floor(page_size, strict_16k);
     if (page_size == 0U) {
         return KIRA_PE_ERR_ARGS;
     }
@@ -2887,6 +2890,20 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
         return KIRA_PE_ERR_SECTIONS;
     }
     return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_build_map_plan
+ *   requires:   info != NULL && plan != NULL.
+ *   ensures:    constructs a deterministic strict-W^X mapping plan in *plan
+ *               by delegating to kira_pe_build_map_plan_ex with
+ *               strict_16k = false (defaulting 0U page_size to 4096U).
+ *   terminates: bounded by O(section_count^2) with section_count <= 64.
+ *   effects:    writes *plan; zero heap allocation, zero syscalls.
+ */
+int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
+                           kira_pe_map_plan_t *plan) {
+    return kira_pe_build_map_plan_ex(info, page_size, false, plan);
 }
 
 /*
@@ -4992,6 +5009,81 @@ static bool kira_pe_verify_section_proof_record(
 }
 
 /*
+ * Contract: kira_pe_section_proof_fold_lsm_digest
+ *   requires:   io_crc32 != NULL && io_chain != NULL.
+ *   ensures:    folds the 8-byte little-endian lsm_digest into *io_crc32
+ *               (IEEE 802.3 CRC-32) and *io_chain (64-bit FNV-1a)
+ *               deterministically without altering struct layout.
+ *   terminates: constant time (8 bytes).
+ *   effects:    updates *io_crc32 and *io_chain; 0 heap, 0 float.
+ */
+static void kira_pe_section_proof_fold_lsm_digest(uint64_t lsm_digest,
+                                                  uint32_t *io_crc32,
+                                                  uint64_t *io_chain) {
+    uint8_t digest_bytes[8];
+    wr_u64_le(digest_bytes, 0U, lsm_digest);
+    uint32_t crc = kira_pe_crc32_update(*io_crc32 ^ 0xFFFFFFFFU,
+                                        digest_bytes, sizeof(digest_bytes)) ^ 0xFFFFFFFFU;
+    uint64_t fnv = *io_chain;
+    for (size_t i = 0U; i < sizeof(digest_bytes); i++) {
+        fnv ^= (uint64_t)digest_bytes[i];
+        fnv *= 1099511628211ULL;
+    }
+    *io_crc32 = crc;
+    *io_chain = fnv;
+}
+
+/*
+ * Contract: kira_pe_verify_section_proof_record_with_lsm
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff rec satisfies all structural, W^X, INT8 score,
+ *               and pre/post CRC-32 checks of kira_pe_verify_section_proof_record
+ *               with lsm_digest folded into record_crc32 and chain_digest.
+ *   terminates: bounded by rec->section_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    none (pure).
+ */
+static bool kira_pe_verify_section_proof_record_with_lsm(
+    const kira_pe_section_proof_record_t *rec,
+    uint64_t lsm_digest) {
+    if (rec == NULL) {
+        return false;
+    }
+    if (rec->magic != KIRA_PE_PROOF_MAGIC ||
+        rec->version != KIRA_PE_SEC_PROOF_VERSION ||
+        rec->section_count > KIRA_PE_MAX_SECTIONS ||
+        rec->sealed_region_count > rec->section_count) {
+        return false;
+    }
+    if (rec->wx_frozen != 1U ||
+        rec->reserved[0] != 0U || rec->reserved[1] != 0U ||
+        rec->anomaly_score_i8 < 0 || rec->anomaly_score_i8 >= 64 ||
+        rec->pressure_score_i8 < 0) {
+        return false;
+    }
+    if (!kira_huge_truss_is_pow2((size_t)rec->page_size) ||
+        rec->page_size < 4096U ||
+        rec->aligned_image_bytes == 0U) {
+        return false;
+    }
+    for (uint16_t i = 0U; i < rec->section_count; i++) {
+        const kira_pe_section_crc_record_t *e = &rec->sections[i];
+        if ((e->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
+            (e->final_prot & PROT_READ) == 0U) {
+            return false;
+        }
+        if ((e->flags & KIRA_PE_REGION_DISCARDABLE) == 0U &&
+            e->crc32_pre_seal != e->crc32_post_seal) {
+            return false;
+        }
+    }
+    uint32_t exp_crc = 0U;
+    uint64_t exp_chain = 0ULL;
+    kira_pe_section_proof_compute_digests(rec, &exp_crc, &exp_chain);
+    kira_pe_section_proof_fold_lsm_digest(lsm_digest, &exp_crc, &exp_chain);
+    return rec->record_crc32 == exp_crc && rec->chain_digest == exp_chain;
+}
+
+/*
  * Contract: kira_pe_freeze_post_reloc_wx_mseal
  *   requires:   info != NULL && plan != NULL && image_base_ptr != NULL &&
  *               out_proof != NULL && image_bytes >= plan->image_size.
@@ -5103,7 +5195,6 @@ static int kira_pe_freeze_post_reloc_wx_mseal(
         memset(out_proof, 0, sizeof(*out_proof));
         return lsm_rc;
     }
-    (void)lsm_digest;
 
     int rc = kira_pe_apply_map_plan(plan, image_base_ptr, image_bytes, apply_mseal);
     if (rc != KIRA_PE_OK) {
@@ -5146,6 +5237,9 @@ static int kira_pe_freeze_post_reloc_wx_mseal(
     out_proof->mseal_applied       = plan->mseal_applied ? 1U : 0U;
     out_proof->sealed_region_count = plan->sealed_region_count;
     kira_pe_section_proof_compute_digests(out_proof,
+                                          &out_proof->record_crc32,
+                                          &out_proof->chain_digest);
+    kira_pe_section_proof_fold_lsm_digest(lsm_digest,
                                           &out_proof->record_crc32,
                                           &out_proof->chain_digest);
     return KIRA_PE_OK;
@@ -6725,13 +6819,45 @@ static void kira_pe_sha256_final(kira_pe_sha256_ctx_t *ctx, uint8_t out[32]) {
 }
 
 /*
+ * Contract: compute_highadj_fixup
+ *   requires:   image_buf != NULL && out_val != NULL && range_ok(image_bytes, target_rva, 2U).
+ *   ensures:    computes the relocated 16-bit high half for IMAGE_REL_BASED_HIGHADJ (4)
+ *               with signed 16-bit companion adjustment and non-negative delta,
+ *               matching PE rounding (+0x8000) and failing closed with -EOVERFLOW
+ *               if delta > UINT32_MAX or result falls outside [0, 0xFFFF].
+ *   terminates: constant time.
+ *   effects:    reads image_buf[target_rva .. target_rva + 1] and writes *out_val on 0.
+ */
+static int compute_highadj_fixup(const uint8_t *image_buf,
+                                 size_t target_rva,
+                                 uint64_t delta,
+                                 int16_t adj,
+                                 uint16_t *out_val) {
+    if (delta > (uint64_t)UINT32_MAX) {
+        return -EOVERFLOW;
+    }
+    uint16_t hi16 = rd_u16_le(image_buf, target_rva);
+    int64_t full = ((int64_t)hi16 << 16) + (int64_t)adj + (int64_t)delta + 0x8000LL;
+    if (full < 0 || (full >> 16) > 0xFFFFLL) {
+        return -EOVERFLOW;
+    }
+    *out_val = (uint16_t)(full >> 16);
+    return 0;
+}
+
+/*
  * Contract: kira_pe_apply_reloc_stream
  *   requires:   fp != NULL, img != NULL, img_sz > 0, proof_out != NULL.
  *   ensures:    streams rloc_cnt 8-byte relocation records (target_rva, type_flags)
  *               from fp starting at rloc_off using a 16 KiB heap buffer with
  *               checked uint64_t arithmetic (no 4 MiB cap) and a 0-float INT8
  *               relocation-density guard ([0..126] allow, 127 fail-closed).
- *               Validates every entry before mutating img (zero partial commit),
+ *               Supports ABSOLUTE (0), HIGH (1), LOW (2), HIGHLOW (3), paired
+ *               HIGHADJ (4, companion signed 16-bit adjustment in low 16 bits of
+ *               next record's first word), and DIR64 (10), reusing
+ *               compute_reloc_fixup and compute_highadj_fixup for overflow-safe
+ *               validation. Rejects unpaired/EOF-wrapping HIGHADJ entries and
+ *               overflow/underflow before mutating img (zero partial commit),
  *               emits a streaming FIPS 180-4 SHA-256 digest in proof_out, and
  *               returns 0 on success or negative errno on failure.
  *   terminates: two bounded passes of rloc_cnt entries in 16 KiB chunks.
@@ -6804,6 +6930,8 @@ int kira_pe_apply_reloc_stream(FILE *fp, uint8_t *img, size_t img_sz,
     /* Pass 1: validate every relocation entry and accumulate SHA-256 (no mutation) */
     uint64_t remaining = (uint64_t)rloc_cnt;
     uint64_t img_u64 = (uint64_t)img_sz;
+    bool pending_highadj = false;
+    uint64_t pending_rva = 0ULL;
     if (remaining > 0U && fseeko(fp, (off_t)rloc_off, SEEK_SET) != 0) {
         free(chunk);
         return -EIO;
@@ -6822,17 +6950,58 @@ int kira_pe_apply_reloc_stream(FILE *fp, uint8_t *img, size_t img_sz,
             size_t off = i * (size_t)KIRA_PE_RELOC_ENTRY_SZ;
             uint64_t target_rva = (uint64_t)rd_u32_le(chunk, off + 0U);
             uint32_t type_flags = rd_u32_le(chunk, off + 4U);
+            if (pending_highadj) {
+                int16_t adj = (int16_t)(uint16_t)(target_rva & 0xFFFFULL);
+                uint16_t new_hi = 0U;
+                int hrc = compute_highadj_fixup(img, (size_t)pending_rva, delta, adj, &new_hi);
+                if (hrc != 0) {
+                    free(chunk);
+                    return hrc;
+                }
+                pending_highadj = false;
+                continue;
+            }
             if (type_flags == 0U) {
                 continue;
+            } else if (type_flags == 1U || type_flags == 2U) {
+                if (target_rva > img_u64 || (img_u64 - target_rva) < 2ULL) {
+                    free(chunk);
+                    return -ERANGE;
+                }
+                uint64_t new_val = 0ULL;
+                if (compute_reloc_fixup(img, (size_t)target_rva, (uint16_t)type_flags,
+                                        delta, 0ULL, &new_val) != KIRA_PE_OK) {
+                    free(chunk);
+                    return -EOVERFLOW;
+                }
+            } else if (type_flags == 4U) {
+                if (target_rva > img_u64 || (img_u64 - target_rva) < 2ULL) {
+                    free(chunk);
+                    return -ERANGE;
+                }
+                pending_highadj = true;
+                pending_rva = target_rva;
             } else if (type_flags == 3U) {
                 if (target_rva > img_u64 || (img_u64 - target_rva) < 4ULL) {
                     free(chunk);
                     return -ERANGE;
                 }
+                uint64_t new_val = 0ULL;
+                if (compute_reloc_fixup(img, (size_t)target_rva, 3U,
+                                        delta, 0ULL, &new_val) != KIRA_PE_OK) {
+                    free(chunk);
+                    return -EOVERFLOW;
+                }
             } else if (type_flags == 10U) {
                 if (target_rva > img_u64 || (img_u64 - target_rva) < 8ULL) {
                     free(chunk);
                     return -ERANGE;
+                }
+                uint64_t new_val = 0ULL;
+                if (compute_reloc_fixup(img, (size_t)target_rva, 10U,
+                                        delta, 0ULL, &new_val) != KIRA_PE_OK) {
+                    free(chunk);
+                    return -EOVERFLOW;
                 }
             } else {
                 free(chunk);
@@ -6841,9 +7010,15 @@ int kira_pe_apply_reloc_stream(FILE *fp, uint8_t *img, size_t img_sz,
         }
         remaining -= (uint64_t)batch;
     }
+    if (pending_highadj) {
+        free(chunk);
+        return -EINVAL;
+    }
 
     /* Pass 2: apply validated relocations (guaranteed zero partial commit) */
     remaining = (uint64_t)rloc_cnt;
+    pending_highadj = false;
+    pending_rva = 0ULL;
     if (remaining > 0U && fseeko(fp, (off_t)rloc_off, SEEK_SET) != 0) {
         free(chunk);
         return -EIO;
@@ -6860,12 +7035,44 @@ int kira_pe_apply_reloc_stream(FILE *fp, uint8_t *img, size_t img_sz,
             size_t off = i * (size_t)KIRA_PE_RELOC_ENTRY_SZ;
             size_t target_rva = (size_t)rd_u32_le(chunk, off + 0U);
             uint32_t type_flags = rd_u32_le(chunk, off + 4U);
-            if (type_flags == 3U) {
-                uint32_t cur = rd_u32_le(img, target_rva);
-                wr_u32_le(img, target_rva, cur + (uint32_t)delta);
+            if (pending_highadj) {
+                int16_t adj = (int16_t)(uint16_t)(target_rva & 0xFFFFU);
+                uint16_t new_hi = 0U;
+                if (compute_highadj_fixup(img, (size_t)pending_rva, delta, adj, &new_hi) != 0) {
+                    free(chunk);
+                    return -EOVERFLOW;
+                }
+                wr_u16_le(img, (size_t)pending_rva, new_hi);
+                pending_highadj = false;
+                continue;
+            }
+            if (type_flags == 1U || type_flags == 2U) {
+                uint64_t new_val = 0ULL;
+                if (compute_reloc_fixup(img, target_rva, (uint16_t)type_flags,
+                                        delta, 0ULL, &new_val) != KIRA_PE_OK) {
+                    free(chunk);
+                    return -EOVERFLOW;
+                }
+                wr_u16_le(img, target_rva, (uint16_t)new_val);
+            } else if (type_flags == 4U) {
+                pending_highadj = true;
+                pending_rva = (uint64_t)target_rva;
+            } else if (type_flags == 3U) {
+                uint64_t new_val = 0ULL;
+                if (compute_reloc_fixup(img, target_rva, 3U,
+                                        delta, 0ULL, &new_val) != KIRA_PE_OK) {
+                    free(chunk);
+                    return -EOVERFLOW;
+                }
+                wr_u32_le(img, target_rva, (uint32_t)new_val);
             } else if (type_flags == 10U) {
-                uint64_t cur = rd_u64_le(img, target_rva);
-                wr_u64_le(img, target_rva, cur + delta);
+                uint64_t new_val = 0ULL;
+                if (compute_reloc_fixup(img, target_rva, 10U,
+                                        delta, 0ULL, &new_val) != KIRA_PE_OK) {
+                    free(chunk);
+                    return -EOVERFLOW;
+                }
+                wr_u64_le(img, target_rva, new_val);
             }
         }
         remaining -= (uint64_t)batch;
@@ -7081,6 +7288,7 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
      * be rejected under 16 KiB and 2 MiB page sizes, while non-overlapping
      * 16 KiB- and 2 MiB-aligned sections must succeed. */
     if (kira_pe_build_map_plan(&info, 16384U, &plan) != KIRA_PE_ERR_SECTIONS ||
+        kira_pe_build_map_plan_ex(&info, 4096U, true, &plan) != KIRA_PE_ERR_SECTIONS ||
         kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &plan) != KIRA_PE_ERR_SECTIONS) {
         return -8;
     }
@@ -7103,6 +7311,11 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
     info.size_of_image               = 0xC000U;
     info.iat_rva                     = 0x8180U;
     if (kira_pe_build_map_plan(&info, 16384U, &plan) != KIRA_PE_OK ||
+        plan.page_size != 16384U || plan.region_count != 2U ||
+        plan.regions[0].virt_size != 16384U || plan.regions[1].virt_size != 16384U) {
+        return -8;
+    }
+    if (kira_pe_build_map_plan_ex(&info, 4096U, true, &plan) != KIRA_PE_OK ||
         plan.page_size != 16384U || plan.region_count != 2U ||
         plan.regions[0].virt_size != 16384U || plan.regions[1].virt_size != 16384U) {
         return -8;
@@ -7627,10 +7840,16 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         }
 
         /* Positive: freeze W^X + mseal hook (apply_mseal=false keeps test VMA freeable) */
-        if (kira_pe_freeze_post_reloc_wx_mseal(&big_info, &big_plan,
+        int8_t exp_lsm_score = 0;
+        uint64_t exp_lsm_digest = 0ULL;
+        if (kira_pe_lsm_guard_i8(&big_info, (const uint8_t *)big_arena.ptr,
+                                 big_arena_bytes, &exp_lsm_score, &exp_lsm_digest) != KIRA_PE_OK ||
+            kira_pe_freeze_post_reloc_wx_mseal(&big_info, &big_plan,
                                                big_arena.ptr, big_arena_bytes,
                                                0U, 1U, false, &sec_proof) != KIRA_PE_OK ||
-            !kira_pe_verify_section_proof_record(&sec_proof) ||
+            !kira_pe_verify_section_proof_record_with_lsm(&sec_proof, exp_lsm_digest) ||
+            kira_pe_verify_section_proof_record_with_lsm(&sec_proof, exp_lsm_digest ^ 1ULL) ||
+            (exp_lsm_digest != 0ULL && kira_pe_verify_section_proof_record(&sec_proof)) ||
             sec_proof.hugepage_aligned != 1U ||
             sec_proof.iat_sealed_ro != 1U ||
             sec_proof.wx_frozen != 1U ||
@@ -7644,19 +7863,19 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         kira_pe_section_proof_record_t *bad_rec_p = &ctx->bad_rec;
 #define bad_rec (*bad_rec_p)
         bad_rec.sections[0].crc32_post_seal ^= 0x01U;
-        if (kira_pe_verify_section_proof_record(&bad_rec)) {
+        if (kira_pe_verify_section_proof_record_with_lsm(&bad_rec, exp_lsm_digest)) {
             kira_huge_free(&big_arena);
             return -50;
         }
         bad_rec = sec_proof;
         bad_rec.wx_frozen = 0U;
-        if (kira_pe_verify_section_proof_record(&bad_rec)) {
+        if (kira_pe_verify_section_proof_record_with_lsm(&bad_rec, exp_lsm_digest)) {
             kira_huge_free(&big_arena);
             return -51;
         }
         bad_rec = sec_proof;
         bad_rec.record_crc32 ^= 0x80U;
-        if (kira_pe_verify_section_proof_record(&bad_rec)) {
+        if (kira_pe_verify_section_proof_record_with_lsm(&bad_rec, exp_lsm_digest)) {
             kira_huge_free(&big_arena);
             return -52;
         }
@@ -8354,6 +8573,90 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         if (nonzero == 0U) {
             return -100;
         }
+    }
+
+    /* Streaming reloc checks: HIGH(1), LOW(2), paired HIGHADJ(4), unpaired EOF, overflow */
+    {
+        uint8_t img_h[4096];
+        memset(img_h, 0, sizeof(img_h));
+        wr_u16_le(img_h, 0x100U, 0x1000U); /* HIGH */
+        wr_u16_le(img_h, 0x110U, 0x2000U); /* LOW */
+        wr_u16_le(img_h, 0x120U, 0x3000U); /* HIGHADJ */
+        uint8_t proof_h[32];
+        memset(proof_h, 0, sizeof(proof_h));
+
+        /* Positive: HIGH + LOW + paired HIGHADJ (delta = 0x00023456, adj = 0x5000 -> rounds up) */
+        uint8_t recs_h[32];
+        wr_u32_le(recs_h, 0U, 0x100U);
+        wr_u32_le(recs_h, 4U, 1U);     /* HIGH */
+        wr_u32_le(recs_h, 8U, 0x110U);
+        wr_u32_le(recs_h, 12U, 2U);    /* LOW */
+        wr_u32_le(recs_h, 16U, 0x120U);
+        wr_u32_le(recs_h, 20U, 4U);    /* HIGHADJ */
+        wr_u32_le(recs_h, 24U, 0x5000U);
+        wr_u32_le(recs_h, 28U, 0U);    /* companion adjustment */
+        FILE *hfp = tmpfile();
+        if (hfp == NULL || fwrite(recs_h, 1U, sizeof(recs_h), hfp) != sizeof(recs_h) || fflush(hfp) != 0) {
+            if (hfp != NULL) {
+                fclose(hfp);
+            }
+            return -101;
+        }
+        /* expected:
+         *   HIGH: 0x1000 + (0x00023456 >> 16) = 0x1002
+         *   LOW:  0x2000 + (0x00023456 & 0xFFFF) = 0x5456
+         *   HIGHADJ: ((0x3000 << 16) + 0x5000 + 0x00023456 + 0x8000) >> 16 = 0x3003
+         */
+        if (kira_pe_apply_reloc_stream(hfp, img_h, sizeof(img_h), 0U, 4U, 0x00023456ULL, proof_h) != 0 ||
+            rd_u16_le(img_h, 0x100U) != 0x1002U ||
+            rd_u16_le(img_h, 0x110U) != 0x5456U ||
+            rd_u16_le(img_h, 0x120U) != 0x3003U) {
+            fclose(hfp);
+            return -102;
+        }
+        fclose(hfp);
+
+        /* Negative: unpaired HIGHADJ at EOF must fail with zero partial mutation */
+        uint8_t recs_unpaired[16];
+        wr_u32_le(recs_unpaired, 0U, 0x100U);
+        wr_u32_le(recs_unpaired, 4U, 1U);   /* valid HIGH */
+        wr_u32_le(recs_unpaired, 8U, 0x120U);
+        wr_u32_le(recs_unpaired, 12U, 4U);  /* unpaired HIGHADJ at EOF */
+        FILE *ufp = tmpfile();
+        if (ufp == NULL || fwrite(recs_unpaired, 1U, sizeof(recs_unpaired), ufp) != sizeof(recs_unpaired) || fflush(ufp) != 0) {
+            if (ufp != NULL) {
+                fclose(ufp);
+            }
+            return -103;
+        }
+        uint16_t orig_hi = rd_u16_le(img_h, 0x100U);
+        if (kira_pe_apply_reloc_stream(ufp, img_h, sizeof(img_h), 0U, 2U, 0x00010000ULL, proof_h) >= 0 ||
+            rd_u16_le(img_h, 0x100U) != orig_hi) {
+            fclose(ufp);
+            return -104;
+        }
+        fclose(ufp);
+
+        /* Negative: arithmetic overflow on HIGHLOW must fail with zero partial mutation */
+        wr_u32_le(img_h, 0x200U, 0xFFFFFFF0U);
+        uint8_t recs_ovf[16];
+        wr_u32_le(recs_ovf, 0U, 0x100U);
+        wr_u32_le(recs_ovf, 4U, 1U);    /* valid HIGH */
+        wr_u32_le(recs_ovf, 8U, 0x200U);
+        wr_u32_le(recs_ovf, 12U, 3U);   /* overflowing HIGHLOW */
+        FILE *ofp = tmpfile();
+        if (ofp == NULL || fwrite(recs_ovf, 1U, sizeof(recs_ovf), ofp) != sizeof(recs_ovf) || fflush(ofp) != 0) {
+            if (ofp != NULL) {
+                fclose(ofp);
+            }
+            return -105;
+        }
+        if (kira_pe_apply_reloc_stream(ofp, img_h, sizeof(img_h), 0U, 2U, 0x00010000ULL, proof_h) >= 0 ||
+            rd_u16_le(img_h, 0x100U) != orig_hi) {
+            fclose(ofp);
+            return -106;
+        }
+        fclose(ofp);
     }
 
     return 0;
