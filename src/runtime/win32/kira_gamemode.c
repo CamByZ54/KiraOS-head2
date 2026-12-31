@@ -3964,18 +3964,22 @@ int kira_gm_admit_boost(KiraGmJob *job,
         eff_lsm = t->starve_risk_i8;
     }
 
-    if (eff_lsm < 0 || eff_lsm >= 127) {
+    if (eff_lsm < 0 || job->lsm_guard_i8 < 0 || t->starve_risk_i8 < 0 || eff_lsm >= 127) {
+        if (eff_lsm < 0) {
+            eff_lsm = 127;
+        }
         reason = KIRA_GM_ADMIT_REASON_LSM_GUARD;
     } else if (class_cap == 0u ||
                (job->peer_starve_limit > 0u &&
                 job->peer_waiting_count > job->peer_starve_limit)) {
         reason = KIRA_GM_ADMIT_REASON_STARVATION;
     } else if (job->has_boosted != 0u && job->cooldown_ns > 0ULL &&
-               (now_ns - job->last_boost_ns) < job->cooldown_ns) {
+               (now_ns < job->last_boost_ns ||
+                (now_ns - job->last_boost_ns) < job->cooldown_ns)) {
         reason = KIRA_GM_ADMIT_REASON_COOLDOWN;
     } else if (t->has_boosted != 0u && t->cooldown_ns > 0ULL &&
-               now_ns >= t->last_boost_ns &&
-               (now_ns - t->last_boost_ns) < t->cooldown_ns) {
+               (now_ns < t->last_boost_ns ||
+                (now_ns - t->last_boost_ns) < t->cooldown_ns)) {
         reason = KIRA_GM_ADMIT_REASON_COOLDOWN;
     } else if (job->boosts_in_window >= job->boost_quota) {
         reason = KIRA_GM_ADMIT_REASON_CLASS_QUOTA;

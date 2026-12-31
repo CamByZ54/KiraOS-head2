@@ -248,16 +248,16 @@ kira_dxvk_status_t kira_dxvk_validate_env_str(const char *s) {
     if (s == NULL || s[0] == '\0') {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
-    for (size_t i = 0U; s[i] != '\0'; ++i) {
-        if (i >= KIRA_DXVK_ENV_STR_MAX) {
-            return KIRA_DXVK_ERR_INVALID_VALUE;
+    for (size_t i = 0U; i < KIRA_DXVK_ENV_STR_MAX; ++i) {
+        if (s[i] == '\0') {
+            return KIRA_DXVK_OK;
         }
         unsigned char c = (unsigned char)s[i];
         if (c < 0x20U || c == 0x7FU || is_shell_metachar(c)) {
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
     }
-    return KIRA_DXVK_OK;
+    return KIRA_DXVK_ERR_INVALID_VALUE;
 }
 
 /*
@@ -340,6 +340,13 @@ int kira_dxvk_build_launch_env(const char *cache_dir,
 
 /* ========================================================================== */
 /* RFC 3174 / FIPS 180-4 SHA-1 Implementation                                 */
+/*                                                                            */
+/* Security Contract:                                                         */
+/*   SHA-1 in this file is retained STRICTLY for non-cryptographic legacy     */
+/*   DXVK state-cache key compatibility. It is collision-vulnerable and MUST  */
+/*   NOT be used for trust boundaries, authentication, signing, or security   */
+/*   integrity verification. Any trust-boundary digest or proof-chain check   */
+/*   MUST use SHA-256 (or a keyed MAC such as SipHash-2-4/BLAKE3).            */
 /* ========================================================================== */
 
 /*
@@ -2084,8 +2091,8 @@ kira_dxvk_status_t kira_dxvk_conf_set(kira_dxvk_conf_t *conf,
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
 
-    size_t klen = strlen(key);
-    size_t vlen = strlen(value);
+    size_t klen = strnlen(key, KIRA_DXVK_CONF_KEY_MAX);
+    size_t vlen = strnlen(value, KIRA_DXVK_CONF_VAL_MAX);
     if (klen == 0U || klen >= KIRA_DXVK_CONF_KEY_MAX ||
         vlen == 0U || vlen >= KIRA_DXVK_CONF_VAL_MAX) {
         return KIRA_DXVK_ERR_INVALID_ARG;
@@ -2367,6 +2374,11 @@ kira_dxvk_status_t kira_dxvk_conf_serialize(const kira_dxvk_conf_t *conf,
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
         /* "key = value\n" -> klen + 3 + vlen + 1 */
+        if (pos >= out_cap || klen > (SIZE_MAX - 4U) ||
+            (klen + 4U) > (SIZE_MAX - vlen)) {
+            out_buf[0] = '\0';
+            return KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
+        }
         size_t line_len = klen + 3U + vlen + 1U;
         if (line_len >= (out_cap - pos)) {
             out_buf[0] = '\0';
@@ -3247,10 +3259,16 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
     if (verify_hashes) {
         size_t check_off = KIRA_DXVK_CACHE_HEADER_SIZE;
         while (check_off < len) {
+            if ((len - check_off) < (size_t)hdr.entry_size) {
+                return KIRA_DXVK_ERR_TRUNCATED;
+            }
             const uint8_t *eh = buf + check_off;
             uint32_t data_size = read_u32_le(eh + 4U);
             const uint8_t *entry_sha1 = eh + 8U;
             check_off += (size_t)hdr.entry_size;
+            if ((len - check_off) < (size_t)data_size) {
+                return KIRA_DXVK_ERR_TRUNCATED;
+            }
             const uint8_t *payload = buf + check_off;
             uint8_t computed[KIRA_DXVK_SHA1_DIGEST_SIZE];
             st = kira_dxvk_sha1(payload, (size_t)data_size, computed);

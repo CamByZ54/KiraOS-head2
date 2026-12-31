@@ -1809,11 +1809,11 @@ static int8_t reg_lsm_score_untrusted_hive_i8(const uint8_t *data, size_t len) {
         }
         uint32_t raw_sz = (uint32_t)data[off] | ((uint32_t)data[off + 1u] << 8) |
                           ((uint32_t)data[off + 2u] << 16) | ((uint32_t)data[off + 3u] << 24);
-        if (raw_sz == 0u) {
+        if (raw_sz == 0u || raw_sz == 0x80000000u) {
             return 127;
         }
         int32_t ssz = (int32_t)raw_sz;
-        uint32_t mag = (ssz < 0) ? (uint32_t)(-(int64_t)ssz) : (uint32_t)ssz;
+        uint32_t mag = (ssz < 0) ? (0u - raw_sz) : raw_sz;
         if (mag < 4u || (size_t)mag > (size_t)hbin_size - off) {
             return 127;
         }
@@ -2514,7 +2514,7 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
             }
             goto fail_fd;
         }
-        if (n == 0) {
+        if (n == 0 || (size_t)n > len - written) {
             goto fail_fd;
         }
         written += (size_t)n;
@@ -3687,9 +3687,11 @@ static void reg_nt_receipt_seal(kira_nt_recovery_receipt_t *r) {
     r->receipt_fnv1a = h;
 }
 
+static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const char *path);
+
 /*
- * Contract: kira_nt_hive_recover_and_verify
- *   requires:   hive_buf may be NULL; log_buf may be NULL; out_receipt may be NULL.
+ * Contract: kira_nt_hive_recover_impl
+ *   requires:   hive_buf may be NULL; log_buf may be NULL; out_stage may be NULL; out_receipt may be NULL.
  *   ensures:    never mutates caller hive_buf or log_buf; stages hive_buf into a fresh
  *               kira_huge_alloc_tier() buffer (KIRA_HUGE_TIER_2M when >= 2 MiB, else
  *               KIRA_HUGE_TIER_64K; NO 4 MiB cap, 0 >= 64 KiB stack frames).
@@ -3709,10 +3711,8 @@ static void reg_nt_receipt_seal(kira_nt_recovery_receipt_t *r) {
  *               receipt_fnv1a sealed with KIRA_NT_RECOVERY_RECEIPT_MAGIC ("KRGR").
  *   terminates: bounded by hive_len, stage_len, and log_len (two-pass log check + single hbin pass).
  *   effects:    allocates and releases temporary staged buffer via kira_huge_alloc_tier /
- *               kira_huge_free; writes optional *out_receipt. Zero mutation of caller buffers.
+ *               kira_huge_free; optionally writes persist_path atomically; writes optional *out_stage and *out_receipt.
  */
-static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const char *path);
-
 static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
                                      const uint8_t *log_buf, size_t log_len,
                                      kira_huge_buf_t *out_stage,
@@ -4145,7 +4145,7 @@ static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const cha
         return KIRA_REG_ERR_IO;
     }
     size_t path_len = strlen(path);
-    if (path_len > SIZE_MAX - 64u) {
+    if (path_len == 0u || path_len > SIZE_MAX - 64u) {
         return KIRA_REG_ERR_OVERFLOW;
     }
     size_t tmp_cap = path_len + 64u;
@@ -4192,7 +4192,7 @@ static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const cha
             rc = KIRA_REG_ERR_IO;
             break;
         }
-        if (w == 0) {
+        if (w == 0 || (size_t)w > rem) {
             rc = KIRA_REG_ERR_IO;
             break;
         }
@@ -7183,8 +7183,12 @@ static void reg_nt_arena_tx_release(kira_nt_arena_tx_t *tx) {
  *   effects:    allocates new undo ring, copies live entries, frees old ring.
  */
 static int reg_nt_tx_grow_undo(kira_nt_arena_tx_t *tx) {
-    if (!tx || tx->undo_cap == 0u || tx->undo_cap > UINT32_MAX / 2u) {
+    if (!tx || tx->undo_cap == 0u || tx->undo_cap > UINT32_MAX / 2u ||
+        tx->undo_count > tx->undo_cap) {
         return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (tx->undo_count > 0u && !tx->undo_buf.ptr) {
+        return KIRA_REG_ERR_ARGS;
     }
     size_t cur_bytes = tx->undo_buf.mapped_len;
     if (cur_bytes == 0u) {
@@ -7197,18 +7201,26 @@ static int reg_nt_tx_grow_undo(kira_nt_arena_tx_t *tx) {
     if (next_bytes == 0u || next_bytes < cur_bytes) {
         return KIRA_REG_ERR_OVERFLOW;
     }
+    size_t next_cap = next_bytes / sizeof(kira_nt_tx_undo_entry_t);
+    if (next_cap <= (size_t)tx->undo_cap || next_cap > (size_t)UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t cur_cap = cur_bytes / sizeof(kira_nt_tx_undo_entry_t);
+    if ((size_t)tx->undo_count > cur_cap || (size_t)tx->undo_count > next_cap) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t copy_bytes = (size_t)tx->undo_count * sizeof(kira_nt_tx_undo_entry_t);
     kira_huge_buf_t next_buf;
     if (!kira_huge_alloc_tier(next_bytes, KIRA_HUGE_TIER_2M, false, &next_buf) ||
         !next_buf.ptr) {
         return KIRA_REG_ERR_NOMEM;
     }
-    size_t copy_bytes = (size_t)tx->undo_count * sizeof(kira_nt_tx_undo_entry_t);
     if (copy_bytes > 0u) {
         memcpy(next_buf.ptr, tx->undo_buf.ptr, copy_bytes);
     }
     kira_huge_free(&tx->undo_buf);
     tx->undo_buf = next_buf;
-    tx->undo_cap = (uint32_t)(next_bytes / sizeof(kira_nt_tx_undo_entry_t));
+    tx->undo_cap = (uint32_t)next_cap;
     return KIRA_REG_OK;
 }
 
@@ -7281,6 +7293,18 @@ static int reg_nt_tx_snapshot_range(const kira_nt_hive_arena_t *arena,
     if (!arena || !arena->buf.ptr || !tx || !tx->active || byte_len == 0u) {
         return (!tx || !tx->active) ? KIRA_REG_ERR_ARGS : KIRA_REG_OK;
     }
+    if (!tx->dirty_bm_buf.ptr || !tx->undo_buf.ptr) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (tx->base_bins_size < KIRA_NT_TX_SECTOR_BYTES) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (arena->buf.mapped_len > 0u) {
+        if (arena->buf.mapped_len < (size_t)KIRA_NT_HIVE_BLOCK_BYTES ||
+            (size_t)tx->base_bins_size > arena->buf.mapped_len - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+    }
     if (rel_off >= tx->base_bins_size) {
         return KIRA_REG_OK;
     }
@@ -7306,12 +7330,18 @@ static int reg_nt_tx_snapshot_range(const kira_nt_hive_arena_t *arena,
             if (grc != KIRA_REG_OK) {
                 return grc;
             }
+            if (!tx->undo_buf.ptr || tx->undo_count >= tx->undo_cap) {
+                return KIRA_REG_ERR_OVERFLOW;
+            }
+        }
+        size_t src_off = (size_t)sec * (size_t)KIRA_NT_TX_SECTOR_BYTES;
+        if (src_off > (size_t)tx->base_bins_size - (size_t)KIRA_NT_TX_SECTOR_BYTES) {
+            return KIRA_REG_ERR_OVERFLOW;
         }
         kira_nt_tx_undo_entry_t *entries = (kira_nt_tx_undo_entry_t *)tx->undo_buf.ptr;
         kira_nt_tx_undo_entry_t *e = &entries[tx->undo_count];
         e->sector_idx = sec;
         e->prev_seq1 = tx->base_seq1;
-        size_t src_off = (size_t)sec * (size_t)KIRA_NT_TX_SECTOR_BYTES;
         memcpy(e->prev_bytes, bins + src_off, KIRA_NT_TX_SECTOR_BYTES);
         bm[bm_byte] |= bm_mask;
         tx->undo_count++;
@@ -7357,10 +7387,15 @@ static int reg_nt_arena_tx_begin(kira_nt_hive_arena_t *arena,
         return KIRA_REG_ERR_NOMEM;
     }
     uint32_t sector_count = arena->bins_size / KIRA_NT_TX_SECTOR_BYTES;
-    size_t bm_bytes = (size_t)((sector_count + 7u) / 8u);
-    if (bm_bytes < 64u) {
-        bm_bytes = 64u;
+    uint64_t bm_u64 = ((uint64_t)sector_count + 7u) / 8u;
+    if (bm_u64 < 64u) {
+        bm_u64 = 64u;
     }
+    if (bm_u64 > (uint64_t)SIZE_MAX) {
+        reg_nt_arena_tx_release(tx);
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t bm_bytes = (size_t)bm_u64;
     if (!kira_huge_alloc_tier(bm_bytes, kira_huge_select_tier(bm_bytes), true,
                               &tx->dirty_bm_buf) ||
         !tx->dirty_bm_buf.ptr) {
@@ -7371,7 +7406,12 @@ static int reg_nt_arena_tx_begin(kira_nt_hive_arena_t *arena,
     size_t undo_mapped = (tx->undo_buf.mapped_len > 0u)
                              ? tx->undo_buf.mapped_len
                              : KIRA_HUGEPAGE_SIZE;
-    tx->undo_cap = (uint32_t)(undo_mapped / sizeof(kira_nt_tx_undo_entry_t));
+    size_t cap_sz = undo_mapped / sizeof(kira_nt_tx_undo_entry_t);
+    if (cap_sz == 0u || cap_sz > (size_t)UINT32_MAX) {
+        reg_nt_arena_tx_release(tx);
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    tx->undo_cap = (uint32_t)cap_sz;
     tx->dirty_bm_bytes = bm_bytes;
     tx->base_seq1 = arena->seq1;
     tx->base_seq2 = arena->seq2;
@@ -8717,6 +8757,13 @@ typedef struct {
     uint64_t       epoch;
 } kira_reg_hive_view_t;
 
+/*
+ * Contract: reg_hive_hash_u64
+ *   requires:   any 64-bit accumulator h and value val.
+ *   ensures:    mixes all 8 little-endian bytes of val into h using FNV-1a 64-bit prime.
+ *   terminates: O(1) (exactly 8 iterations).
+ *   effects:    none (pure).
+ */
 static uint64_t reg_hive_hash_u64(uint64_t h, uint64_t val) {
     for (unsigned i = 0u; i < 8u; ++i) {
         h ^= (val >> (i * 8u)) & 0xFFu;

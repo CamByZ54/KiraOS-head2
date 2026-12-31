@@ -6579,10 +6579,26 @@ typedef struct {
     size_t   buf_len;
 } kira_pe_sha256_ctx_t;
 
+/*
+ * Contract: kira_pe_rotr32
+ *   requires:   1U <= n && n <= 31U.
+ *   ensures:    returns 32-bit circular right rotation of x by n bits.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 static uint32_t kira_pe_rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32U - n));
 }
 
+/*
+ * Contract: kira_pe_sha256_transform
+ *   requires:   st != NULL (8 readable/writable uint32_t words) and
+ *               blk != NULL (64 readable bytes).
+ *   ensures:    applies one FIPS 180-4 SHA-256 compression round over blk
+ *               and accumulates the resulting 8-word digest state into st.
+ *   terminates: fixed bounds (16 + 48 schedule words, 64 compression rounds).
+ *   effects:    mutates st[0 .. 7]; reads blk[0 .. 63].
+ */
 static void kira_pe_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -6633,6 +6649,14 @@ static void kira_pe_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
 }
 
+/*
+ * Contract: kira_pe_sha256_init
+ *   requires:   ctx != NULL.
+ *   ensures:    initializes ctx->state to the FIPS 180-4 SHA-256 IV and zeroes
+ *               ctx->bit_len and ctx->buf_len.
+ *   terminates: constant time.
+ *   effects:    mutates *ctx.
+ */
 static void kira_pe_sha256_init(kira_pe_sha256_ctx_t *ctx) {
     ctx->state[0] = 0x6a09e667U;
     ctx->state[1] = 0xbb67ae85U;
@@ -6646,6 +6670,15 @@ static void kira_pe_sha256_init(kira_pe_sha256_ctx_t *ctx) {
     ctx->buf_len = 0U;
 }
 
+/*
+ * Contract: kira_pe_sha256_update
+ *   requires:   ctx != NULL, ctx->buf_len < 64U, and (len == 0U || data != NULL).
+ *   ensures:    absorbs len bytes from data into ctx, invoking
+ *               kira_pe_sha256_transform for each completed 64-byte block and
+ *               preserving ctx->buf_len < 64U on return.
+ *   terminates: bounded by len loop iterations (O(len)).
+ *   effects:    mutates *ctx; reads data[0 .. len - 1].
+ */
 static void kira_pe_sha256_update(kira_pe_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
     for (size_t i = 0U; i < len; i++) {
         ctx->buf[ctx->buf_len++] = data[i];
@@ -6657,6 +6690,15 @@ static void kira_pe_sha256_update(kira_pe_sha256_ctx_t *ctx, const uint8_t *data
     }
 }
 
+/*
+ * Contract: kira_pe_sha256_final
+ *   requires:   ctx != NULL, ctx->buf_len < 64U, and out != NULL (32 writable bytes).
+ *   ensures:    appends FIPS 180-4 0x80 padding, zero fill, and 64-bit big-endian
+ *               total bit length, executes the final transform(s), and writes
+ *               the 32-byte big-endian SHA-256 digest to out.
+ *   terminates: bounded (at most two 64-byte block transforms and 8-word encode).
+ *   effects:    mutates *ctx and out[0 .. 31].
+ */
 static void kira_pe_sha256_final(kira_pe_sha256_ctx_t *ctx, uint8_t out[32]) {
     uint64_t total_bits = ctx->bit_len + (uint64_t)ctx->buf_len * 8ULL;
     ctx->buf[ctx->buf_len++] = 0x80U;

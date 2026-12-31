@@ -5160,7 +5160,8 @@ static bool kira_vkpipe_replay_fuzz_records(kira_vkpipe_slab_store_t *dst) {
     size_t loaded = 0u;
     kira_vkpipe_header_t parsed_hdr;
 
-    /* 1. Truncated Khronos header and NULL input must fail closed. */
+    /* 1. Truncated Khronos header, NULL input, and invalid header size/version
+     *    must fail closed. */
     if (kira_vkpipe_hdr_parse(frame, KIRA_VKPIPE_HEADER_SIZE - 1u, &parsed_hdr) !=
             KIRA_VKPIPE_ERR_TRUNCATED ||
         kira_vkpipe_hdr_parse(NULL, KIRA_VKPIPE_HEADER_SIZE, &parsed_hdr) !=
@@ -5168,14 +5169,29 @@ static bool kira_vkpipe_replay_fuzz_records(kira_vkpipe_slab_store_t *dst) {
         return false;
     }
 
+    uint8_t bad_hdr[KIRA_VKPIPE_HEADER_SIZE];
+    memcpy(bad_hdr, frame, sizeof(bad_hdr));
+    kira_vkpipe_write_le32(bad_hdr + 0u, KIRA_VKPIPE_HEADER_SIZE + 4u);
+    if (kira_vkpipe_hdr_parse(bad_hdr, sizeof(bad_hdr), &parsed_hdr) !=
+        KIRA_VKPIPE_ERR_BAD_HEADER_SIZE) {
+        return false;
+    }
+    memcpy(bad_hdr, frame, sizeof(bad_hdr));
+    kira_vkpipe_write_le32(bad_hdr + 4u, KIRA_VKPIPE_HEADER_VERSION_ONE + 1u);
+    if (kira_vkpipe_hdr_parse(bad_hdr, sizeof(bad_hdr), &parsed_hdr) !=
+        KIRA_VKPIPE_ERR_BAD_HEADER_VER) {
+        return false;
+    }
+
     /* 2. Deterministic replay/fuzz mutations of magic, version, count, reserved,
-     *    record size, and HMAC tag bytes. */
+     *    record size, truncation, stage mask, and HMAC tag bytes. */
     uint8_t work[sizeof(frame)];
-    for (uint32_t v = 0u; v < 8u; ++v) {
+    for (uint32_t v = 0u; v < 11u; ++v) {
         memcpy(work, frame, sizeof(frame));
         uint8_t *wp = work + KIRA_VKPIPE_HEADER_SIZE;
         uint8_t *wr = wp + KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE;
         size_t test_len = buf_cap;
+        loaded = 99u;
         switch (v) {
             case 0u:
                 kira_vkpipe_write_le32(wp + 0u, KIRA_VKPIPE_BLOB_MAGIC ^ 0xFFu);
@@ -5199,22 +5215,51 @@ static bool kira_vkpipe_replay_fuzz_records(kira_vkpipe_slab_store_t *dst) {
                 kira_vkpipe_write_le32(wr + 36u, (uint32_t)(6u * 1024u * 1024u));
                 break;
             case 7u:
-            default:
                 wp[16u] ^= 0xA5u;
+                break;
+            case 8u:
+                test_len = min_frame - 1u;
+                break;
+            case 9u:
+                kira_vkpipe_write_le32(
+                    wr + 32u,
+                    KIRA_VKPIPE_STAGE_VERTEX | KIRA_VKPIPE_STAGE_MESH);
+                break;
+            case 10u:
+            default:
+                kira_vkpipe_write_le32(wr + 32u, 0u);
                 break;
         }
         if (kira_vkpipe_slab_deserialize(dst, work, test_len, true, &loaded) ==
-            KIRA_VKPIPE_OK) {
+                KIRA_VKPIPE_OK ||
+            loaded != 0u) {
             return false;
         }
     }
 
-    /* 3. Overflow-safe range validation must allow >4 MiB records (no 4 MiB cap)
-     *    and reject integer wraparound / out-of-bounds lengths. */
+    /* 3. Stage-family validation must reject zero, unknown, and mixed families. */
+    if (!kira_vkpipe_stage_mask_valid(KIRA_VKPIPE_STAGE_VERTEX |
+                                      KIRA_VKPIPE_STAGE_FRAGMENT) ||
+        !kira_vkpipe_stage_mask_valid(KIRA_VKPIPE_STAGE_COMPUTE) ||
+        kira_vkpipe_stage_mask_valid(0u) ||
+        kira_vkpipe_stage_mask_valid(UINT32_C(1) << 31) ||
+        kira_vkpipe_stage_mask_valid(KIRA_VKPIPE_STAGE_VERTEX |
+                                     KIRA_VKPIPE_STAGE_MESH) ||
+        kira_vkpipe_stage_mask_valid(KIRA_VKPIPE_STAGE_VERTEX |
+                                     KIRA_VKPIPE_STAGE_COMPUTE)) {
+        return false;
+    }
+
+    /* 4. Overflow-safe range and 2 MiB HugePage arena bound validation must
+     *    allow >4 MiB records (no 4 MiB cap) and reject wraparound or invalid
+     *    buffer descriptors. */
     const size_t six_mib = 6u * 1024u * 1024u;
+    kira_huge_buf_t empty_buf = { 0 };
     if (!kira_vkpipe_range_valid(min_frame, six_mib, min_frame + six_mib) ||
         kira_vkpipe_range_valid(min_frame, six_mib, min_frame + six_mib - 1u) ||
-        kira_vkpipe_range_valid(SIZE_MAX - 15u, 32u, SIZE_MAX)) {
+        kira_vkpipe_range_valid(SIZE_MAX - 15u, 32u, SIZE_MAX) ||
+        kira_huge_align_up(SIZE_MAX, KIRA_HUGEPAGE_SIZE) != 0u ||
+        kira_huge_truss_buf_valid(&empty_buf, KIRA_HUGEPAGE_SIZE)) {
         return false;
     }
 

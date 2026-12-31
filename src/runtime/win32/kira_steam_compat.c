@@ -358,8 +358,9 @@ static int kira_nt_resolve_beneath(const char *input_path,
         }
         if (out_norm != NULL) {
             size_t need_slash = (out_len > 0U) ? 1U : 0U;
-            if (seg_len >= out_norm_sz ||
-                out_len > out_norm_sz - 1U - need_slash - seg_len) {
+            if (seg_len > out_norm_sz - 1U ||
+                need_slash > out_norm_sz - 1U - seg_len ||
+                out_len > out_norm_sz - 1U - seg_len - need_slash) {
                 out_norm[0] = '\0';
                 return KIRA_STEAM_ERR_BUFSIZE;
             }
@@ -5050,6 +5051,10 @@ static int kira_dos_buf_append(char **buf_io,
                                size_t *cap_io,
                                const char *data,
                                size_t data_len) {
+    if (buf_io == NULL || len_io == NULL || cap_io == NULL ||
+        (data_len > 0U && data == NULL)) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
     size_t next_len = 0U;
     size_t need = 0U;
     if (!kira_env_checked_add(*len_io, data_len, &next_len) ||

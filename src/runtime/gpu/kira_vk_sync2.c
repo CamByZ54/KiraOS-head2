@@ -2822,6 +2822,9 @@ static kira_vksync_status_t kahn_topo_sort(
         }
 
         uint32_t next_pass = vksync_ctz64(ready_mask);
+        if (next_pass >= n) {
+            return KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+        }
         ready_mask &= (ready_mask - UINT64_C(1));
         visited[next_pass] = true;
         out_rank[next_pass] = ordered_count;
@@ -3371,9 +3374,19 @@ kira_vksync_status_t kira_vksync_graph_compile(
     /* Sort emitted barriers by topological execution rank of dst_pass */
     for (uint32_t i = 1u; i < out_schedule->barrier_count; ++i) {
         kira_vksync_barrier2_t key = out_schedule->barriers[i];
+        if (key.dst_pass >= n) {
+            { ws_ret_st = KIRA_VKSYNC_ERR_INVALID_ARG; goto compile_out; }
+        }
         uint32_t key_rank = topo_rank[key.dst_pass];
         uint32_t j = i;
-        while (j > 0u && topo_rank[out_schedule->barriers[j - 1u].dst_pass] > key_rank) {
+        while (j > 0u) {
+            uint32_t prev_dst = out_schedule->barriers[j - 1u].dst_pass;
+            if (prev_dst >= n) {
+                { ws_ret_st = KIRA_VKSYNC_ERR_INVALID_ARG; goto compile_out; }
+            }
+            if (topo_rank[prev_dst] <= key_rank) {
+                break;
+            }
             out_schedule->barriers[j] = out_schedule->barriers[j - 1u];
             j--;
         }
@@ -3433,6 +3446,9 @@ kira_vksync_status_t kira_vksync_graph_compile(
                             kira_vksync_sem_query(sem_pool, sig->sem_id, &cur_val);
                         if (qst != KIRA_VKSYNC_OK) {
                             { ws_ret_st = qst; goto compile_out; }
+                        }
+                        if (sig->sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES) {
+                            { ws_ret_st = KIRA_VKSYNC_ERR_NOT_FOUND; goto compile_out; }
                         }
                         if (sig->value <= cur_val ||
                             sig->value <= sem_pool->slots[sig->sem_id].materialized_value) {

@@ -2349,7 +2349,8 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
                                            size_t *buf_len,
                                            size_t needed_bytes,
                                            bool *out_eof) {
-    if (fd < 0 || ring == NULL || buf_pos == NULL || buf_len == NULL || out_eof == NULL ||
+    if (fd < 0 || ring == NULL || ring_cap < KIRA_SPV_HEADER_BYTES ||
+        buf_pos == NULL || buf_len == NULL || out_eof == NULL ||
         *buf_pos > *buf_len || *buf_len > ring_cap) {
         return KIRA_SPV_ERR_INVALID_ARG;
     }
@@ -2368,7 +2369,8 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
         *buf_len = avail;
     }
     while (*buf_len < needed_bytes) {
-        ssize_t r = read(fd, ring + *buf_len, ring_cap - *buf_len);
+        size_t rem = ring_cap - *buf_len;
+        ssize_t r = read(fd, ring + *buf_len, rem);
         if (r < 0) {
             if (errno == EINTR) {
                 continue;
@@ -2378,6 +2380,9 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
         if (r == 0) {
             *out_eof = true;
             break;
+        }
+        if ((size_t)r > rem) {
+            return KIRA_SPV_ERR_IO;
         }
         *buf_len += (size_t)r;
     }
@@ -2389,7 +2394,10 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
  *   requires:   fd >= 0, out != NULL.
  *   ensures:    streams SPIR-V binary from fd using a caller-owned 2 MiB
  *               MADV_HUGEPAGE staging arena (or stack-bounded fallback),
- *               validating header and all instructions without loading whole file into RAM.
+ *               validating header and all instructions without loading whole file
+ *               into RAM; rejects wc == 0, truncation, unaligned trailing bytes,
+ *               malformed/out-of-bound IDs, and total_words * sizeof(uint32_t)
+ *               overflow; zeroes *out on any error.
  *   terminates: strictly advancing stream reads until EOF or error.
  *   effects:    reads fd, acquires/releases caller-owned 2 MiB HugePage ring,
  *               writes *out; zero static/BSS state.
@@ -2509,7 +2517,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
             }
         }
 
-        if ((size_t)wc > SIZE_MAX - total_words) {
+        if ((size_t)wc > (SIZE_MAX / sizeof(uint32_t)) - total_words) {
             st = KIRA_SPV_ERR_OVERFLOW;
             break;
         }

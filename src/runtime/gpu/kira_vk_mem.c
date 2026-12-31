@@ -403,7 +403,12 @@ static void kira_vkmem_checked_free(void *ptr) {
     if (ptr == NULL) {
         return;
     }
-    size_t hdr_stride = KIRA_VKMEM_HUGE_HDR_STRIDE;
+    const size_t hdr_stride = KIRA_VKMEM_HUGE_HDR_STRIDE;
+    const uintptr_t addr = (uintptr_t)ptr;
+    const uintptr_t align_mask = (uintptr_t)(_Alignof(max_align_t) - 1u);
+    if (addr < (uintptr_t)hdr_stride || (addr & align_mask) != 0u) {
+        return;
+    }
     uint8_t *base = (uint8_t *)ptr - hdr_stride;
     kira_vkmem_huge_hdr_t *hdr = (kira_vkmem_huge_hdr_t *)base;
     if (hdr->magic != KIRA_VKMEM_HUGE_HDR_MAGIC) {
@@ -2863,14 +2868,18 @@ static bool kira_vkmem_vpn_tree_validate(
  * Contract: kira_vkmem_ext_node_alloc
  *   requires:   ep != NULL.
  *   ensures:    returns zero-initialized node with KIRA_VKMEM_EXT_MAGIC_LIVE from
- *               free list, active 2 MiB arena, newly chained 2 MiB arena, or
- *               checked fallback; NULL on OOM.
+ *               free list (requiring KIRA_VKMEM_EXT_MAGIC_FREED), active 2 MiB
+ *               arena, newly chained 2 MiB arena, or checked fallback; NULL on
+ *               corruption or OOM.
  *   terminates: O(1).
  *   effects:    may allocate/chain a new 2 MiB HugePage arena.
  */
 static kira_vkmem_ext_node_t *kira_vkmem_ext_node_alloc(kira_vkmem_extpool_t *ep) {
     if (ep->node_free_list != NULL) {
         kira_vkmem_ext_node_t *n = ep->node_free_list;
+        if (n->magic != KIRA_VKMEM_EXT_MAGIC_FREED) {
+            return NULL;
+        }
         ep->node_free_list = n->pool_next;
         memset(n, 0, sizeof(*n));
         n->magic = KIRA_VKMEM_EXT_MAGIC_LIVE;
@@ -3313,6 +3322,9 @@ static kira_vkmem_status_t kira_vkmem_extpool_init_with_shift(
     memset(ep, 0, sizeof(*ep));
     ep->page_shift = page_shift;
     const uint64_t tier_align = kira_vkmem_ext_mthp_tier_align(ep, total_size);
+    if (!kira_vkmem_is_power_of_two(tier_align)) {
+        return KIRA_VKMEM_ERR_INVALID_ALIGNMENT;
+    }
     const uint64_t align_mask = tier_align - 1u;
     if (total_size == 0u || (base_vaddr & align_mask) != 0u ||
         (total_size & align_mask) != 0u || total_size > UINT64_MAX - base_vaddr) {
@@ -3475,6 +3487,9 @@ static kira_vkmem_status_t kira_vkmem_extpool_alloc(
     }
     const uint8_t pshift = kira_vkmem_ext_page_shift(ep);
     const uint64_t tier_align = kira_vkmem_ext_mthp_tier_align(ep, size);
+    if (!kira_vkmem_is_power_of_two(tier_align)) {
+        return KIRA_VKMEM_ERR_INVALID_ALIGNMENT;
+    }
     const uint64_t tier_mask = tier_align - 1u;
     uint64_t aligned_sz = 0u;
     if (!kira_vkmem_align_up(size, tier_align, &aligned_sz) ||
@@ -3539,6 +3554,9 @@ static kira_vkmem_status_t kira_vkmem_extpool_alloc(
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
     uint64_t lead_size = best_alloc_start - orig_start;
+    if (lead_size > orig_size || (orig_size - lead_size) < aligned_sz) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
     uint64_t rem_size = orig_size - lead_size - aligned_sz;
     uint64_t extra_free = (lead_size > 0u ? 1u : 0u) + (rem_size > 0u ? 1u : 0u);
     if (extra_free > 0u && ep->free_extents > UINT64_MAX - extra_free) {

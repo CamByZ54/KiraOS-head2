@@ -3397,7 +3397,7 @@ static int kira_shimdb_map_file_nofollow(const char *path,
         huge_hint = kira_huge_advise_tier(addr, fsize, kira_huge_select_tier(fsize));
     }
 #ifdef MADV_HUGEPAGE
-    if (!huge_hint && fsize >= (2ULL * 1024ULL * 1024ULL)) {
+    if (!huge_hint && fsize >= KIRA_HUGEPAGE_SIZE) {
         if (madvise(addr, fsize, MADV_HUGEPAGE) == 0) {
             huge_hint = true;
         }
@@ -3464,7 +3464,8 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
     }
 
     kira_shimdb_blob_hdr_t hdr;
-    if (shimdb_blob_anomaly_score_i8(blob, blob_len, &hdr) >= 64) {
+    int8_t blob_anom = shimdb_blob_anomaly_score_i8(blob, blob_len, &hdr);
+    if (blob_anom < 0 || blob_anom >= 64) {
         return -1;
     }
     uint64_t rec_count = (uint64_t)hdr.record_count;
