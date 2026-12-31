@@ -4253,13 +4253,14 @@ static int kira_gm_score_batch_i8_l3(const int8_t *features,
 
     for (size_t r = 0u; r < batch_count; ++r) {
         const int8_t *row = features + (r * dim);
-        int32_t acc = 0;
+        int64_t acc = 0;
         bool fail_closed = false;
         size_t k = 0u;
 
 #if defined(__AVX2__)
         const __m256i v_sentinel = _mm256_set1_epi8(127);
         __m256i v_acc = _mm256_setzero_si256();
+        size_t chunk_iters = 0u;
         while ((k + 32u) <= dim) {
             __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)(row + k));
             __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)(weights + k));
@@ -4276,16 +4277,16 @@ static int kira_gm_score_batch_i8_l3(const int8_t *features,
             v_acc = _mm256_add_epi32(v_acc, _mm256_madd_epi16(f_lo, w_lo));
             v_acc = _mm256_add_epi32(v_acc, _mm256_madd_epi16(f_hi, w_hi));
             k += 32u;
-        }
-        if (!fail_closed) {
-            __m128i lo = _mm256_castsi256_si128(v_acc);
-            __m128i hi = _mm256_extracti128_si256(v_acc, 1);
-            __m128i sum4 = _mm_add_epi32(lo, hi);
-            __m128i shuf = _mm_shuffle_epi32(sum4, _MM_SHUFFLE(1, 0, 3, 2));
-            sum4 = _mm_add_epi32(sum4, shuf);
-            shuf = _mm_shuffle_epi32(sum4, _MM_SHUFFLE(2, 3, 0, 1));
-            sum4 = _mm_add_epi32(sum4, shuf);
-            acc = _mm_cvtsi128_si32(sum4);
+            chunk_iters++;
+            if (chunk_iters == 1024u || (k + 32u) > dim) {
+                int32_t lanes[8];
+                _mm256_storeu_si256((__m256i *)(void *)lanes, v_acc);
+                for (size_t li = 0u; li < 8u; ++li) {
+                    acc += (int64_t)lanes[li];
+                }
+                v_acc = _mm256_setzero_si256();
+                chunk_iters = 0u;
+            }
         }
 #endif
 
@@ -4297,7 +4298,7 @@ static int kira_gm_score_batch_i8_l3(const int8_t *features,
                     fail_closed = true;
                     break;
                 }
-                acc += (int32_t)fv * (int32_t)wv;
+                acc += (int64_t)fv * (int64_t)wv;
             }
         }
 
@@ -4357,7 +4358,7 @@ static int kira_gm_verify_proof_chain_l3(const KiraGmProof *entries,
                 return KIRA_GM_ERR_INVALID;
             }
         } else {
-            if (e->seq != (prev_seq + 1ULL) || e->now_ns < prev_now_ns) {
+            if (prev_seq == UINT64_MAX || e->seq != (prev_seq + 1ULL) || e->now_ns < prev_now_ns) {
                 *out_bad_index = i;
                 return KIRA_GM_ERR_INVALID;
             }

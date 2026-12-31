@@ -8854,7 +8854,7 @@ int kira_reg_cell_resolve(const kira_reg_hive_view_t *h, uint64_t idx,
 #define KIRA_NT_DB_SIG           0x6264u     /* "db" LE (CM_BIG_DATA) */
 #define KIRA_NT_DB_HDR_BYTES     8u
 #define KIRA_NT_DB_MAX_SEG_BYTES 16344u      /* NT5 big-data segment payload ceiling */
-#define KIRA_NT_LI_SIG           0x6C69u     /* "li" LE (legacy raw leaf list) */
+#define KIRA_NT_LI_SIG           0x696Cu     /* "li" LE (CM_KEY_INDEX_LEAF) */
 #define KIRA_NT_LI_HDR_BYTES     4u
 
 typedef struct {
@@ -10362,7 +10362,8 @@ int kira_hive_v2_selftest(void) {
 
     /* Legacy 'li' leaf list lookup */
     uint8_t li_cell[12];
-    reg_write_le16(li_cell + 0u, KIRA_NT_LI_SIG);
+    li_cell[0u] = (uint8_t)'l';
+    li_cell[1u] = (uint8_t)'i';
     reg_write_le16(li_cell + 2u, 2u);
     reg_write_le32(li_cell + 4u, 0x100u);
     reg_write_le32(li_cell + 8u, KIRA_NT_HCELL_TYPE_MASK | 0x20u);

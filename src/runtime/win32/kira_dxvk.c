@@ -7961,12 +7961,16 @@ static int8_t dxvk_vmh_score_block_i8(const kira_dxvk_vmh_block_t *blk,
     memset(weight, 0, sizeof(weight));
 
     uint64_t waste = (avail_after_pad >= req_size) ? (avail_after_pad - req_size) : 0ULL;
-    uint64_t waste_q = (avail_after_pad > 0ULL)
-                           ? ((waste * 63ULL) / avail_after_pad)
-                           : 63ULL;
-    uint64_t pad_q = (avail_after_pad > 0ULL)
-                         ? ((pad_bytes * 32ULL) / avail_after_pad)
-                         : 32ULL;
+    uint64_t waste_q = 63ULL;
+    uint64_t pad_q = 32ULL;
+    if (avail_after_pad > 0ULL) {
+        waste_q = (waste <= (UINT64_MAX / 63ULL))
+                      ? ((waste * 63ULL) / avail_after_pad)
+                      : (waste / ((avail_after_pad / 63ULL) + 1ULL));
+        pad_q = (pad_bytes <= (UINT64_MAX / 32ULL))
+                    ? ((pad_bytes * 32ULL) / avail_after_pad)
+                    : (pad_bytes / ((avail_after_pad / 32ULL) + 1ULL));
+    }
 
     feat[0] = (int8_t)((waste_q > 63ULL) ? 63ULL : waste_q);
     feat[1] = (int8_t)((pad_q > 32ULL) ? 32ULL : pad_q);
@@ -8154,6 +8158,9 @@ static int kira_dxvk_vmh_alloc_aligned(kira_dxvk_vmh_t *vmh,
     if (vmh->log_count >= vmh->log_cap) {
         return -ENOSPC;
     }
+    if (vmh->seq == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
 
     kira_dxvk_vmh_block_t *blocks = (kira_dxvk_vmh_block_t *)vmh->meta_arena.ptr;
     uint32_t best_idx = UINT32_MAX;
@@ -8199,10 +8206,10 @@ static int kira_dxvk_vmh_alloc_aligned(kira_dxvk_vmh_t *vmh,
     }
 
     uint32_t extra_splits = (best_pad > 0ULL ? 1U : 0U) + (best_tail > 0ULL ? 1U : 0U);
-    if (extra_splits > 0U && vmh->block_count > vmh->block_cap - extra_splits) {
+    if (extra_splits > vmh->block_cap || vmh->block_count > vmh->block_cap - extra_splits) {
         return -ENOSPC;
     }
-    if (vmh->next_gen == UINT64_MAX) {
+    if (vmh->next_gen > UINT64_MAX - (uint64_t)(extra_splits + 1U)) {
         return -EOVERFLOW;
     }
 
@@ -8307,6 +8314,9 @@ static int kira_dxvk_vmh_free_and_reclaim(kira_dxvk_vmh_t *vmh,
     if (vmh->log_count >= vmh->log_cap) {
         return -ENOSPC;
     }
+    if (vmh->seq == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
 
     kira_dxvk_vmh_block_t *blocks = (kira_dxvk_vmh_block_t *)vmh->meta_arena.ptr;
     kira_dxvk_vmh_block_t *blk = &blocks[block_idx];
@@ -8349,7 +8359,9 @@ static int kira_dxvk_vmh_free_and_reclaim(kira_dxvk_vmh_t *vmh,
             uint64_t end = freed_off + freed_size;
             if (end > start) {
                 uint64_t len = (end - start) & ~(page_sz - 1ULL);
-                if (len >= page_sz && start + len <= (uint64_t)vmh->vram_arena.mapped_len) {
+                if (len >= page_sz &&
+                    start <= (uint64_t)vmh->vram_arena.mapped_len &&
+                    len <= (uint64_t)vmh->vram_arena.mapped_len - start) {
                     (void)kira_huge_dontneed(
                         (uint8_t *)vmh->vram_arena.ptr + (size_t)start, (size_t)len);
                 }
