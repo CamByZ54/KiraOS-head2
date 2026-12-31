@@ -2487,7 +2487,10 @@ kira_mvm_err_t kira_mvm_rdt_alloc_2m(kira_mvm_rdt_t *rdt,
     for (uint32_t i = 0u; i < rdt->ext_count; ++i) {
         kira_mvm_rdt_ext_t *e = &rdt->exts[i];
         if (e->offset > rdt->total_bytes ||
-            (uint64_t)e->length > rdt->total_bytes - e->offset) {
+            (uint64_t)e->length > rdt->total_bytes - e->offset ||
+            (e->offset & (KIRA_MVM_PAGE_SIZE - 1ULL)) != 0ULL ||
+            (e->length & page_mask) != 0u ||
+            (e->flags & ~KIRA_MVM_RDT_EXT_VALID_MASK) != 0u) {
             return KIRA_MVM_ERR_INVALID;
         }
         if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) != 0u || e->length < alloc_len) {
@@ -2581,6 +2584,7 @@ kira_mvm_err_t kira_mvm_rdt_free_coalesce(kira_mvm_rdt_t *rdt,
 
     const uint32_t freed_len = e->length;
     if (freed_len == 0u ||
+        (e->offset & (KIRA_MVM_PAGE_SIZE - 1ULL)) != 0ULL ||
         (freed_len & (uint32_t)(KIRA_MVM_PAGE_SIZE - 1ULL)) != 0u ||
         e->offset > rdt->total_bytes ||
         (uint64_t)freed_len > rdt->total_bytes - e->offset ||
@@ -2628,6 +2632,8 @@ kira_mvm_err_t kira_mvm_rdt_free_coalesce(kira_mvm_rdt_t *rdt,
         kira_mvm_rdt_ext_t *prv = &rdt->exts[idx - 1u];
         kira_mvm_rdt_ext_t *cur = &rdt->exts[idx];
         if ((prv->flags & KIRA_MVM_RDT_EXT_ALLOC) == 0u &&
+            prv->offset <= rdt->total_bytes &&
+            (uint64_t)prv->length <= rdt->total_bytes - prv->offset &&
             prv->offset + (uint64_t)prv->length == cur->offset &&
             prv->length <= UINT32_MAX - cur->length) {
             prv->length += cur->length;
@@ -2692,6 +2698,10 @@ int8_t kira_mvm_rdt_age_and_bins(kira_mvm_rdt_t *rdt,
     uint64_t sum_free = 0u;
     for (uint32_t i = 0u; i < rdt->ext_count; ++i) {
         const kira_mvm_rdt_ext_t *e = &rdt->exts[i];
+        if (e->offset > rdt->total_bytes ||
+            (uint64_t)e->length > rdt->total_bytes - e->offset) {
+            return 127;
+        }
         if ((e->flags & KIRA_MVM_RDT_EXT_ALLOC) != 0u) {
             uint8_t b = (e->age_bin < KIRA_MVM_WS_BINS) ? e->age_bin : 3u;
             bins[b] = sat_add_u64(bins[b], (uint64_t)e->length);

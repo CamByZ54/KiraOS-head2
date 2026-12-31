@@ -586,12 +586,21 @@ static bool has_dotdot_segment(const char *path) {
     return false;
 }
 
+static bool has_path_control_chars(const char *path) {
+    for (const unsigned char *p = (const unsigned char *)path; *p != '\0'; p++) {
+        if (*p < 0x20u || *p == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /*
  * Read an ELF64 regular file from disk and parse its dynamic metadata.
  *
  * Contract:
  *   requires:   path == NULL || path is NUL-terminated; out == NULL || *out is writable.
- *   ensures:    Rejects '..' traversal segments; opens with O_NOFOLLOW | O_NONBLOCK (except "/proc/self/exe"),
+ *   ensures:    Rejects control chars and '..' traversal segments; opens with O_NOFOLLOW | O_NONBLOCK (except "/proc/self/exe"),
  *               verifies S_ISREG via fstat and bounds read to KIRA_ELFDYN_MAX_FILE_BYTES;
  *               returns KIRA_ELFDYN_OK and populates *out on success, or KIRA_ELFDYN_ERR_*.
  *   terminates: Always terminates bounded by KIRA_ELFDYN_MAX_FILE_BYTES.
@@ -602,7 +611,7 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
         return KIRA_ELFDYN_ERR_ARGS;
     }
     memset(out, 0, sizeof(*out));
-    if (!path || path[0] == '\0' || has_dotdot_segment(path)) {
+    if (!path || path[0] == '\0' || has_path_control_chars(path) || has_dotdot_segment(path)) {
         return KIRA_ELFDYN_ERR_ARGS;
     }
 

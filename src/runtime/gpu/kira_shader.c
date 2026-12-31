@@ -1213,21 +1213,35 @@ int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
     put_u32_le(hdr + 56u, crc);
     put_u32_le(hdr + 60u, 0u);
 
-    char tmp_path[1024];
-    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp",
-                      path, (unsigned long)getpid());
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+    struct stat dst_st;
+    if (lstat(path, &dst_st) == 0) {
+        if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
+            kira_huge_free(&payload_buf);
+            return -4;
+        }
+    } else if (errno != ENOENT) {
         kira_huge_free(&payload_buf);
         return -4;
     }
 
-    struct stat dst_st;
-    if (lstat(path, &dst_st) == 0 && (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode))) {
-        kira_huge_free(&payload_buf);
-        return -4;
+    char tmp_path[1024];
+    int fd = -1;
+    for (unsigned int attempt = 0u; attempt < 32u; ++attempt) {
+        int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.%u.tmp",
+                          path, (unsigned long)getpid(), attempt);
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+            kira_huge_free(&payload_buf);
+            return -4;
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            kira_huge_free(&payload_buf);
+            return -4;
+        }
     }
-    (void)unlink(tmp_path);
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         kira_huge_free(&payload_buf);
         return -4;
